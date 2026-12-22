@@ -47,7 +47,8 @@ spec:
   add a mount at `/etc/resolv.conf` (mounts go on parents first, whatever order they are listed in).
   A container that ran with such a mount before fails at its next start. An alias of `/etc` made inside the image is not seen.
 - Mounts nest: a Volume at `/data/db` beside a scratch or another Volume at `/data` is mounted under it, not hidden by it,
-  whatever order the template lists them in.
+  whatever order the template lists them in. If the parent is read-only, the child directory must already exist
+  inside it. Files previously written there stay on the parent, hidden while the child is mounted.
 - A Volume named like a claim is what the claim's workloads mount, even if the claim is bound to
   another Volume. The claim's `status.message` says so, naming the Volume.
 - Not yet: `subvolume: true` makes a plain directory; `size` is no quota; an `exec` unit and a
