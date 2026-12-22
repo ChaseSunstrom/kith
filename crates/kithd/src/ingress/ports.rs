@@ -62,7 +62,7 @@ impl Ports {
 
     /// The ingress is gone, or goes without: the ports are the proxy's.
     pub fn give(&self) {
-        self.ingress.send_if_modified(|ingress| std::mem::take(ingress));
+        self.ingress.send_if_modified(std::mem::take);
     }
 
     /// What the proxy listens on now, of all its keys: the ingress waits until none is one of its ports.
@@ -107,16 +107,22 @@ impl Ports {
                 self.wait(format!("port {}: another process listens on {at}", at.port()));
                 continue;
             }
+            // (Nor where this process may not bind them at all, which its letting go does not change.)
+            match self.bind().await {
+                Ok(listeners) => return self.had(listeners),
+                Err(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                    self.wait(e.to_string());
+                    continue;
+                }
+                Err(_) => {}
+            }
             self.ask();
             let mut proxy = self.proxy.subscribe();
             let _ = tokio::time::timeout(LET_GO, proxy.wait_for(BTreeSet::is_empty)).await;
             let until = Instant::now() + DROPPED;
             loop {
                 match self.bind().await {
-                    Ok(listeners) => {
-                        self.waiting.send_replace(None);
-                        return listeners;
-                    }
+                    Ok(listeners) => return self.had(listeners),
                     Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < until => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
@@ -127,6 +133,13 @@ impl Ports {
                 }
             }
         }
+    }
+
+    /// The ingress has its ports: the proxy listens on neither from now on, and nothing is waited for.
+    fn had(&self, listeners: [TcpListener; 2]) -> [TcpListener; 2] {
+        self.ask();
+        self.waiting.send_replace(None);
+        listeners
     }
 
     /// Where a listener that is not the proxy's keeps the ingress from one of the ports, if one does.
@@ -160,8 +173,8 @@ fn listeners(table: &str) -> Vec<SocketAddr> {
             8 => IpAddr::from(Ipv4Addr::from(word(0)?)),
             32 => {
                 let mut octets = [0; 16];
-                for (at, part) in octets.chunks_exact_mut(4).enumerate() {
-                    part.copy_from_slice(&word(at)?);
+                for (at, part) in octets.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *part = word(at)?;
                 }
                 IpAddr::from(octets)
             }
@@ -250,6 +263,24 @@ mod tests {
             .unwrap();
         assert_eq!(had.map(|listener| listener.local_addr().unwrap().port()), at);
         assert!(*asked.borrow_and_update() && ports.waiting.borrow().is_none());
+    }
+
+    /// A process that may not bind the ports at all goes on trying (it may be given the right), and the
+    /// proxy is never asked to let go of its own for it.
+    #[tokio::test]
+    async fn the_proxy_keeps_its_ports_where_the_ingress_may_not_have_them() {
+        let ports = Ports::new(false);
+        if ports.bind().await.is_ok() {
+            eprintln!("skipped: this process may bind ports 443 and 80");
+            return;
+        }
+        let asked = ports.ingress();
+        let taken = tokio::time::timeout(10 * SOON, ports.take(SOON)).await;
+        assert!(taken.is_err() && ports.waiting.borrow().is_some());
+        assert!(
+            !asked.has_changed().unwrap(),
+            "asked for ports the ingress may not have"
+        );
     }
 
     /// The proxy took the ports at the Services' addresses while the ingress went without: it is asked to
