@@ -532,6 +532,28 @@ fn node_disk_list_asks_its_route_and_shows_the_disks() {
 /// kithd that answers `101` to the ask and then holds the tunnel (`hold`) or closes it. Starts
 /// `kith run` against them, with its temp dir in the sandbox; the receiver says when the tunnel
 /// is up.
+/// The interpreter the carrier runs under: what the `python3` on PATH says it is, resolved. A
+/// python3 on PATH may be a wrapper; one that answers with itself falls back to /usr/bin/python3.
+fn real_python3() -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let first = std::env::split_paths(&path)
+        .map(|dir| dir.join("python3"))
+        .find(|python| python.is_file())
+        .and_then(|python| std::fs::canonicalize(python).ok());
+    let asked = std::process::Command::new("python3")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| std::fs::canonicalize(text.trim()).ok());
+    let fallback = std::path::Path::new("/usr/bin/python3");
+    match asked {
+        Some(python) if Some(&python) != first.as_ref() => python,
+        _ if fallback.is_file() => fallback.into(),
+        _ => first.unwrap_or_else(|| "python3".into()),
+    }
+}
+
 fn kith_run(
     sb: &Sandbox,
     tmp: &Path,
@@ -578,7 +600,8 @@ fn kith_run(
     });
     let carrier = sb.path().join("carrier");
     let script = format!(
-        "#!/usr/bin/env python3\nimport os, socket, sys, time\nargs = sys.argv[1:]\nif args[0] == \"--secctx\":\n    args = args[2:]\nopen(sys.argv[0] + \".pid\", \"w\").write(str(os.getpid()))\ns = socket.socket(socket.AF_UNIX)\ns.bind(args[1])\ns.listen(1)\ns.accept()\n{after}\n"
+        "#!{}\nimport os, socket, sys, time\nargs = sys.argv[1:]\nif args[0] == \"--secctx\":\n    args = args[2:]\nopen(sys.argv[0] + \".pid\", \"w\").write(str(os.getpid()))\ns = socket.socket(socket.AF_UNIX)\ns.bind(args[1])\ns.listen(1)\ns.accept()\n{after}\n",
+        real_python3().display()
     );
     write_executable(&carrier, &script);
     let child = Command::new(env!("CARGO_BIN_EXE_kith"))

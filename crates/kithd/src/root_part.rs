@@ -2346,6 +2346,8 @@ mod tests {
         loopbacks: Mutex<Vec<(BTreeSet<Ipv6Addr>, BTreeSet<Ipv4Addr>)>>,
         /// The tables put on the cgroup, each time: (IPv4 program, entries).
         tables: Mutex<Vec<(bool, Vec<Entry>)>>,
+        /// How long a mesh call takes (thirty milliseconds unless a test says otherwise).
+        took: Option<std::time::Duration>,
     }
 
     const NETNS: &str = "/proc/1/fd/3";
@@ -2372,7 +2374,7 @@ mod tests {
             self.said(what);
             let now = self.inside.fetch_add(1, Ordering::SeqCst) + 1;
             self.most.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(self.took.unwrap_or(std::time::Duration::from_millis(30)));
             self.inside.fetch_sub(1, Ordering::SeqCst);
             match self.failing.lock().unwrap().contains(&what) {
                 true => Err(format!("{what} failed")),
@@ -5393,9 +5395,18 @@ mod tests {
     #[test]
     fn root_part_socket_a_request_that_waited_past_its_deadline_is_refused_unread() {
         let (book, prefix) = meshed("a cluster");
-        let root = Direct::with(Fake::default(), &book);
+        // The first call runs at once, and takes longer than the wait, so the two behind it wait past
+        // it. The wait is a generous second, not the time a loaded machine may take to start the first.
+        let took = Duration::from_millis(1500);
+        let root = Direct::with(
+            Fake {
+                took: Some(took),
+                ..Fake::default()
+            },
+            &book,
+        );
         let limits = Limits {
-            wait: Duration::from_millis(10),
+            wait: Duration::from_secs(1),
             ..Limits::default()
         };
         let up = as_call(Request::MeshUp {
@@ -5409,7 +5420,7 @@ mod tests {
             }
             (1..=3).map(|_| raw_back(&end).unwrap().0).collect::<Vec<_>>()
         });
-        // (Each takes thirty milliseconds: the second and the third waited longer than ten.)
+        // (The second and the third waited behind the first's one and a half seconds: past the second.)
         for back in &backs[1..] {
             assert!(refusal(back).contains("past its deadline"), "{back}");
         }

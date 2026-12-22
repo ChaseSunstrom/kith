@@ -35,6 +35,14 @@ fn delete_does_not_wait_for_an_init_held_by_a_tenants_zombie() {
         made => made.unwrap(),
     };
     handle.start().unwrap();
+    // Wait for exec before entering. Until then the init's namespaces can still
+    // be inaccessible, especially on a busy runner.
+    let until = Instant::now() + Duration::from_secs(10);
+    while !fs::read_link(format!("/proc/{}/exe", handle.pid())).is_ok_and(|exe| exe.ends_with("sleep"))
+        && Instant::now() < until
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // A tenant that ended, with no one to take its status: a zombie of the init's pid namespace.
     let tenant = enter(&root.join("runtime"), "enterdel1", &["/bin/true".into()]).unwrap();
     let pid = tenant.pid();
