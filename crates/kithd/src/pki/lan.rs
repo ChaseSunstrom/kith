@@ -190,9 +190,21 @@ impl Ca {
                         );
                         self.made_root(Some((key.as_str(), cert.as_str())))?
                     }
-                    // (A key that is not its certificate's: a replacement cut between its two writes. The pair
-                    // kept as `.old` is left as it is, and a new root is made with the clock confirmed.)
+                    // (A key that is not its certificate's heals only where a replacement was cut short between its
+                    // two writes: that leaves the certificate in use equal to the one kept as `.old` (`keep_pair`
+                    // writes it before any key). Any other mismatch is the owner's to settle: refused, the key left
+                    // as it is. A completed replacement leaves `.old` as the older root, which is not equal.)
                     (false, _) => {
+                        let cut_short = self
+                            .dir
+                            .as_deref()
+                            .map(|dir| read_optional(Some(dir), "lan.crt.old"))
+                            .transpose()?
+                            .flatten()
+                            .is_some_and(|old| old.trim() == cert.trim());
+                        if !cut_short {
+                            return Err(MISMATCHED.into());
+                        }
                         if !confirmed {
                             return Err(UNCONFIRMED.into());
                         }
@@ -205,24 +217,12 @@ impl Ca {
             }
             // (No root yet: one is made whatever the clock says; there is nothing to lose.)
             (None, None) => self.made_root(None)?,
-            // (One file of the two. Only a replacement cut short leaves one with its `.old` beside it: then the
-            // root is made again, as above. Without `.old` nothing of a root is kept, and the one left is refused,
-            // as before: it may be the owner's key.)
+            // (One file of the two is refused, whether or not `.old` is there: no write of a replacement leaves
+            // one file missing, and the one left may be the owner's key.)
             _ => {
-                let cut_replacement = self.dir.as_deref().is_some_and(|dir| dir.join("lan.crt.old").exists());
-                if !cut_replacement {
-                    return Err(
-                        "the LAN root's key and certificate are not both there: remove the one left to make a root"
-                            .into(),
-                    );
-                }
-                if !confirmed {
-                    return Err(UNCONFIRMED.into());
-                }
-                eprintln!(
-                    "kithd: the mDNS CA's key or certificate is missing (a replacement was cut short): a new root is made, and every client that trusts the old one must be given the new one"
+                return Err(
+                    "the LAN root's key and certificate are not both there: remove the one left to make a root".into(),
                 );
-                self.made_root(None)?
             }
         };
         let root = Arc::new(root);
@@ -238,8 +238,15 @@ impl Ca {
     fn made_root(&self, replacing: Option<(&str, &str)>) -> Fallible<Lan> {
         let made = Lan::create()?;
         if let Some(dir) = &self.dir {
-            if let Some((key, cert)) = replacing {
-                keep_pair(dir, key, cert)?;
+            match replacing {
+                Some((key, cert)) => keep_pair(dir, key, cert)?,
+                // (A key written over with nothing kept of its root is kept beside it first, whole.)
+                None => {
+                    if let Some(key) = read_optional(Some(dir), "lan.key")? {
+                        write_whole(&dir.join("lan.key.stray"), key.as_bytes())
+                            .map_err(|e| format!("keeping lan.key beside its replacement: {e}"))?;
+                    }
+                }
             }
             let put = |file: &str, text: &str| {
                 write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
@@ -275,6 +282,9 @@ impl Ca {
 /// What a start that may not replace the root says (where the clock is not confirmed): the owner's way out.
 const UNCONFIRMED: &str = "the mDNS CA's root cannot be replaced: this node's clock is not confirmed. Where kithd keeps the clock, name a time server (kith.ntp on the kernel command line, or spec.ntp in the Cluster) so the clock is set from it; otherwise move lan.key and lan.crt out of the CA directory to make a new root";
 
+/// What a start says of a key that is not its certificate's, and no replacement was cut short to leave it so.
+const MISMATCHED: &str = "the mDNS CA's key is not its certificate's, and no replacement was cut short to leave it so: the key is left as it is; move lan.key and lan.crt away by hand to make a new root";
+
 /// Keeps the pair in use before it is replaced: its certificate in `lan.history` (every root replaced, for
 /// `held_roots`), then `lan.crt.old` and `lan.key.old` (the last pair, for a return by hand). Each file is
 /// whole and synced; run again after a cut, it keeps the same.
@@ -282,7 +292,24 @@ fn keep_pair(dir: &std::path::Path, key: &str, cert: &str) -> Fallible<()> {
     let put = |file: &str, text: &str| {
         write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("keeping {file}: {e}"))
     };
-    let mut history = read_optional(Some(dir), "lan.history")?.unwrap_or_default();
+    // (A history that cannot be read (damaged on disk, not UTF-8) is moved aside and started anew: it only says
+    // which released leaves are this node's to take away, and must not stop a new root.)
+    let mut history = match read_optional(Some(dir), "lan.history") {
+        Ok(text) => text.unwrap_or_default(),
+        Err(e) => {
+            let aside = dir.join(format!("lan.history.damaged-{}", kith_api::store::now()));
+            match std::fs::rename(dir.join("lan.history"), &aside) {
+                Ok(()) => eprintln!(
+                    "kithd: the mDNS CA's history cannot be read ({e}): moved to {}",
+                    aside.display()
+                ),
+                Err(r) => {
+                    eprintln!("kithd: the mDNS CA's history cannot be read ({e}) nor moved aside ({r}): replaced")
+                }
+            }
+            String::new()
+        }
+    };
     if !history.contains(cert.trim()) {
         history.push_str(cert.trim());
         history.push('\n');
@@ -499,12 +526,10 @@ mod tests {
         let other = Lan::create().unwrap();
         std::fs::write(dir.join("lan.key"), other.key_pem()).unwrap();
         std::fs::write(dir.join("lan.crt"), &root.cert).unwrap();
-        let mismatched = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
-        let (leaf, _) = mismatched.issue("web").unwrap();
-        assert!(
-            verified_under(&mismatched.cert, &leaf, "web.kith.local"),
-            "a leaf verifies under the root kept"
-        );
+        // (Not a replacement cut short: `.old` is the root replaced before, not this certificate. Refused, and the
+        // key by hand left as it is.)
+        assert!(Ca::create().unwrap().keep_in(&dir).lan_root_when(true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("lan.key")).unwrap(), other.key_pem());
     }
 
     #[test]
@@ -621,6 +646,26 @@ mod tests {
                     "state {state}: no root is made on an unconfirmed clock"
                 ),
             }
+            if state >= 5 {
+                // (A file missing is refused, `.old` or not: nothing is written over the one left.)
+                let files = |dir: &std::path::Path| {
+                    (
+                        std::fs::read(dir.join("lan.key")).ok(),
+                        std::fs::read(dir.join("lan.crt")).ok(),
+                    )
+                };
+                let before = files(&dir);
+                assert!(
+                    ca.lan_root_when(true).is_err(),
+                    "state {state}: one file missing is refused"
+                );
+                assert_eq!(
+                    files(&dir),
+                    before,
+                    "state {state}: the files left are not written over"
+                );
+                continue;
+            }
             let root = ca
                 .lan_root_when(true)
                 .unwrap_or_else(|e| panic!("state {state}: the start heals: {e}"));
@@ -641,6 +686,93 @@ mod tests {
                 soon.cert.trim(),
                 "state {state}: the replaced certificate is kept as lan.crt.old"
             );
+            if state == 4 {
+                // (The key a cut left in use is kept beside the new one before it is written over.)
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("lan.key.stray")).unwrap(),
+                    fresh_key,
+                    "state {state}: the key written over is kept"
+                );
+            }
         }
+    }
+
+    /// After a completed replacement `lan.crt.old` stays: it proves nothing about a cut. With one file of
+    /// the pair missing, the start refuses, `.old` or not, and writes over neither file.
+    #[test]
+    fn a_completed_replacements_old_root_does_not_let_a_missing_file_heal() {
+        let dir = crate::scratch::Scratch::new("kithd-lan-missing-after-done");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        std::fs::write(dir.join("lan.key"), soon.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &soon.cert).unwrap();
+        Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
+        assert!(
+            dir.join("lan.crt.old").exists(),
+            "a completed replacement keeps its old root"
+        );
+        let (key, crt) = (
+            std::fs::read(dir.join("lan.key")).unwrap(),
+            std::fs::read(dir.join("lan.crt")).unwrap(),
+        );
+        std::fs::remove_file(dir.join("lan.crt")).unwrap();
+        assert!(Ca::create().unwrap().keep_in(&dir).lan_root_when(true).is_err());
+        assert_eq!(
+            std::fs::read(dir.join("lan.key")).unwrap(),
+            key,
+            "the key left is not written over"
+        );
+        std::fs::write(dir.join("lan.crt"), &crt).unwrap();
+        std::fs::remove_file(dir.join("lan.key")).unwrap();
+        assert!(Ca::create().unwrap().keep_in(&dir).lan_root_when(true).is_err());
+        assert_eq!(
+            std::fs::read(dir.join("lan.crt")).unwrap(),
+            crt,
+            "the certificate left is not written over"
+        );
+    }
+
+    /// A key that is not its certificate's, where no replacement was cut short (the certificate in use is not
+    /// the one kept as `.old`), is refused, and the key is left as it is: it may be the owner's (audit).
+    #[test]
+    fn a_mismatch_no_replacement_cut_short_leaves_is_refused_and_its_key_kept() {
+        let dir = crate::scratch::Scratch::new("kithd-lan-mismatch-by-hand");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        let older = Lan::create().unwrap();
+        let working = Lan::create().unwrap();
+        let by_hand = Lan::create().unwrap();
+        std::fs::write(dir.join("lan.crt.old"), &older.cert).unwrap();
+        std::fs::write(dir.join("lan.key"), by_hand.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &working.cert).unwrap();
+        let ca = Ca::create().unwrap().keep_in(&dir);
+        assert!(ca.lan_root_when(true).is_err(), "refused: no replacement was cut short");
+        assert_eq!(std::fs::read_to_string(dir.join("lan.key")).unwrap(), by_hand.key_pem());
+        assert!(!dir.join("lan.key.stray").exists(), "nothing is written over it");
+    }
+
+    /// A history that cannot be read is moved aside, and the replacement goes on: it only says which released
+    /// leaves are this node's, and must not stop a new root (audit).
+    #[test]
+    fn a_damaged_history_is_moved_aside_and_the_replacement_goes_on() {
+        let dir = crate::scratch::Scratch::new("kithd-lan-damaged-history");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        std::fs::write(dir.join("lan.key"), soon.key_pem()).unwrap();
+        std::fs::write(dir.join("lan.crt"), &soon.cert).unwrap();
+        std::fs::write(dir.join("lan.history"), [0xff_u8, 0xfe, 0x00]).unwrap();
+        let ca = Ca::create().unwrap().keep_in(&dir);
+        let root = ca
+            .lan_root_when(true)
+            .expect("a damaged history does not stop the replacement");
+        assert_ne!(root.cert.trim(), soon.cert.trim(), "the root is replaced");
+        let moved = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("lan.history.damaged-"));
+        assert!(moved, "the damaged history is moved aside");
+        assert!(
+            ca.held_roots().iter().any(|kept| kept.trim() == soon.cert.trim()),
+            "the replaced root is still held"
+        );
     }
 }
