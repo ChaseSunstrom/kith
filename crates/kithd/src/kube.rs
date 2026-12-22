@@ -2790,12 +2790,12 @@ async fn write(
                 let held = live.and_then(raw).map(|(_, object)| object);
                 for at in ["/spec/clusterIP", "/spec/clusterIPs", "/spec/volumeName"] {
                     let given = patched.pointer(at).is_some() && patched.pointer(at) == served.pointer(at);
-                    if given && patched.pointer(at) != held.as_ref().and_then(|held| held.pointer(at)) {
-                        if let Some((parent, field)) = at.rsplit_once('/') {
-                            if let Some(map) = patched.pointer_mut(parent).and_then(Value::as_object_mut) {
-                                map.remove(field);
-                            }
-                        }
+                    if given
+                        && patched.pointer(at) != held.as_ref().and_then(|held| held.pointer(at))
+                        && let Some((parent, field)) = at.rsplit_once('/')
+                        && let Some(map) = patched.pointer_mut(parent).and_then(Value::as_object_mut)
+                    {
+                        map.remove(field);
                     }
                 }
                 patched
@@ -2863,7 +2863,16 @@ async fn write(
         }
         match undo {
             Some(_) => Ok(((Vec::new(), Vec::new()), revision)),
-            None => held_as(&state.store, kind, place, &name, &sent).map(|held| (held, revision)),
+            None => held_as(&state.store, kind, place, &name, &sent).map(|(mut held, hints)| {
+                // The other resources this write sends (an Ingress's Services) are held to the revision each
+                // was read at, as the one written is: a change that lands before this is applied is a conflict,
+                // not written over. (A resource that is not there was read at none, which is revision 0.)
+                for sibling in held.iter_mut().filter(|sibling| sibling.key() != primary) {
+                    let read = state.store.get(&sibling.key()).and_then(|live| live.metadata.revision);
+                    sibling.metadata.revision = Some(read.unwrap_or(0));
+                }
+                ((held, hints), revision)
+            }),
         }
     };
     let ((mut resources, hints), revision) = read.map_err(|refused| invalid(refused.join("; ")))?;
@@ -2871,7 +2880,7 @@ async fn write(
         // Sent back to what was read: a write that lands after the lock was let go is not
         // written over, the store answers a conflict (kubectl shows a 409).
         #[cfg(test)]
-        tests::pause_before_undo(&call.shared).await;
+        tests::pause_before_write(&call.shared).await;
         let base = Some(revision.unwrap_or(0));
         let back = api::rolled_back(&call.shared, &call.caller, primary, to, base).await;
         let object = back.map_err(refusal)?.after;
@@ -2890,6 +2899,9 @@ async fn write(
             _ => revision,
         };
     }
+    // (A test holds a write here, after the resources it is sent with were read, to change one of them.)
+    #[cfg(test)]
+    tests::pause_before_write(&call.shared).await;
     let done = match call.asked.contains_key("dryRun") {
         true => api::plan(&call.shared, &call.caller, resources).await,
         false => api::applied(&call.shared, &call.caller, resources).await,
@@ -3606,12 +3618,12 @@ async fn pod_decision(
 mod tests {
     use super::*;
 
-    /// Where a test holds an undo (by its `Shared`) between its read of the head and its apply:
+    /// Where a test holds a write (by its `Shared`) between its read of what it changes and its apply:
     /// it says it is there, then waits to be let go.
     type Hold = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
     static HELD: std::sync::Mutex<Vec<(usize, Hold)>> = std::sync::Mutex::new(Vec::new());
 
-    pub(super) async fn pause_before_undo(shared: &Arc<crate::Shared>) {
+    pub(super) async fn pause_before_write(shared: &Arc<crate::Shared>) {
         let me = Arc::as_ptr(shared) as usize;
         let hold = {
             let mut held = HELD.lock().unwrap();
@@ -3896,6 +3908,60 @@ spec: {role: rooter, subjects: [dana]}
             .spec
             .clone();
         assert!(stored.get("volumeName").is_none(), "what is held is {stored}");
+    }
+
+    /// An Ingress is written with the Services of its namespace as it read them. A Service that changes
+    /// between that read and the write is not written over: the Ingress's write is a conflict.
+    #[tokio::test]
+    async fn an_ingress_write_does_not_overwrite_a_service_that_changed_after_it_was_read() {
+        let dir = std::env::temp_dir().join(format!("kithd-kube-ingress-race-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        served_service(&shared, "web", None, None).await;
+        let ingress = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": { "name": "front" },
+            "spec": { "rules": [{ "host": "web.example.com", "http": { "paths": [{
+                "path": "/", "pathType": "Prefix",
+                "backend": { "service": { "name": "web", "port": { "number": 80 } } },
+            }] } }] },
+        });
+        let ops = json!([{ "op": "replace", "path": "/spec/ports/0/port", "value": 81 }]);
+        // The Ingress write says it has read the Services, then waits for the change to land.
+        let (there, paused) = tokio::sync::oneshot::channel();
+        let (release, go) = tokio::sync::oneshot::channel();
+        HELD.lock().unwrap().push((Arc::as_ptr(&shared) as usize, (there, go)));
+        let writing = sent_as(
+            &shared,
+            "POST",
+            "application/json",
+            "namespaces/default/ingresses",
+            &[],
+            ingress,
+        );
+        let changing = async {
+            tokio::time::timeout(Duration::from_secs(20), paused)
+                .await
+                .expect("the Ingress write to reach its apply")
+                .unwrap();
+            let rest = format!("{SERVICES}/web");
+            let (code, done) = sent_as(&shared, "PATCH", "application/json-patch+json", &rest, &[], ops).await;
+            assert_eq!(code, StatusCode::OK, "{done}");
+            release.send(()).unwrap();
+        };
+        let ((code, said), ()) = tokio::join!(writing, changing);
+        let (_, served) = sent_as(
+            &shared,
+            "GET",
+            "application/json",
+            &format!("{SERVICES}/web"),
+            &[],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            served["spec"]["ports"][0]["port"], 81,
+            "the Ingress wrote over the change: {served}"
+        );
+        assert_eq!(code, StatusCode::CONFLICT, "{said}");
     }
 
     /// A Service as the Kubernetes API serves it: what was sent (`extra` merged into its
@@ -5961,6 +6027,8 @@ spec: {role: writer, subjects: [carol]}
         let asked: Asked = asked.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let group = if rest.contains("deployments") || rest.contains("replicasets") {
             "apps"
+        } else if rest.contains("ingresses") {
+            "networking.k8s.io"
         } else {
             ""
         };
