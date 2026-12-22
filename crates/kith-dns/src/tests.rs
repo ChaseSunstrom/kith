@@ -1745,6 +1745,28 @@ async fn cache_is_cleared_when_the_resolvers_change_and_the_new_ones_are_asked()
     assert_eq!((old_asked.load(SeqCst), new_asked.load(SeqCst)), (1, 1));
 }
 
+/// A set refused by `add_all` takes back everything it added, the name it made too: the name still
+/// answers as it did (not as a name with no records, which would be NODATA) (K-05 review).
+#[test]
+fn a_refused_add_all_leaves_no_entry_for_a_new_name() {
+    let mut records = zones().records;
+    let before = records.lookup("fresh.default.kith", A);
+    assert!(
+        before.as_ref().is_some_and(|f| f.rcode == 3),
+        "{before:?}: a name the zone does not hold"
+    );
+    // 101 A records for one name: the 101st is over the cap, so the whole set is refused.
+    let refused: Vec<Record> = (0..=100u8)
+        .map(|n| rec("fresh.default.kith", Rdata::A(Ipv4Addr::new(192, 0, 2, n))))
+        .collect();
+    assert!(records.add_all(refused).is_err());
+    assert_eq!(
+        records.lookup("fresh.default.kith", A),
+        before,
+        "nothing of the refused set is left behind"
+    );
+}
+
 /// A reply asked before a clear is not kept after it: the resolvers it was asked of may be gone.
 #[test]
 fn a_reply_asked_before_a_clear_is_not_kept_after_it() {

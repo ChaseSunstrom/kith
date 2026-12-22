@@ -127,18 +127,25 @@ impl Records {
     /// Adds all of `records`, or none: one refused (as [`Records::add`] refuses it) takes back those
     /// added before it, so a refused record leaves no value of its own behind.
     pub fn add_all(&mut self, records: Vec<Record>) -> Result<(), String> {
-        // The length of each name's records before this, to cut back to.
-        let mut before: BTreeMap<String, usize> = BTreeMap::new();
+        // Each name's records before this (none: the name is new, and the call makes its entry).
+        let mut before: BTreeMap<String, Option<usize>> = BTreeMap::new();
         for r in &records {
             let name = key(&r.name);
-            let len = self.by_name.get(&name).map_or(0, Vec::len);
+            let len = self.by_name.get(&name).map(Vec::len);
             before.entry(name).or_insert(len);
         }
         for r in records {
             if let Err(e) = self.add(r) {
                 for (name, len) in before {
-                    if let Some(set) = self.by_name.get_mut(&name) {
-                        set.truncate(len);
+                    match len {
+                        Some(len) => {
+                            if let Some(set) = self.by_name.get_mut(&name) {
+                                set.truncate(len);
+                            }
+                        }
+                        None => {
+                            self.by_name.remove(&name);
+                        }
                     }
                 }
                 return Err(e);
