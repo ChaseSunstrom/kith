@@ -11,7 +11,7 @@ its `spec` has `node`, `class` and the device node as `path`. The class is `gpu`
 - **Labels** (a selector can name them). All: `kith.dev/node`, `class`, `kith.dev/discovered:
   "true"`. GPUs and USB devices also `vendor`, `model`; a GPU `driver` and, where known, `vram`
   in bytes, and `dmem`, the region of its memory where its driver gives the kernel's dmem cgroup
-  one and kithd can give its containers the controller (`drm/0000:03:00.0/vram`); inputs and sound cards `model`. An input, a camera, a sound card, a GPU and a `pci` device also `identity`: a hash of its serial where it has one (which tells it wherever it is plugged), else of its ids and its place on the bus, with the USB bus numbers left out and each root hub named by its USB version (`2.00`, `3.10`). Two devices of one class that report the same serial and ids both get their place in it, so a swap of them is seen. Another device behind the same kernel name (`event3`, `video0`, a card) is taken from its holder: a labelled Device is then listed again for `kith-system` alone, and an unlabelled one is deleted. Two identical devices with no serial behind the same root hub version and port cannot be told apart by it. A USB
+  one and kithd can give its containers the controller (`drm/0000:03:00.0/vram`); inputs and sound cards `model`. An input, a camera, a sound card, a GPU and a `pci` device also `identity`: a hash of its serial where it has one (which tells it wherever it is plugged, unless a twin in another place says the same serial), else of its ids and its place on the bus, with the USB bus numbers left out and each root hub named by its USB version (`2.00`, `3.10`). Two devices of one class that report the same serial and ids both get their place in it, so a swap of them is seen. Another device behind the same kernel name (`event3`, `video0`, a card) is taken from its holder: a labelled Device is then listed again for `kith-system` alone, and an unlabelled one is deleted. Two identical devices with no serial behind the same root hub version and port cannot be told apart by it. A USB
   device also `bus`, its port (`1-2`), and `serial`, a hash of its serial where it says one:
   its ids are the stick's own to say, so name one stick by `serial` or `bus` with
   `kith.dev/node`; another serial (or none) in its port takes it from its holder.
@@ -102,8 +102,9 @@ reaches it only if the label lists N, or N is `kith-system`, the cluster's own. 
 `display`, `usb`, `pci`, `other`) and every `Seat` is `kith-system`'s alone. A seat claim also needs
 each of the Seat's labelled Devices to be given to N. The label is an admin's
 (`metadata.labels`, `kith apply -f`): discovery keeps it, except when the Device's identity
-changes (another device is behind its name): a labelled GPU is then listed for `kith-system` alone,
-and any other labelled Device is listed again without it. A worker cannot add, change or drop it. Removing it refuses a claim at the next pass; its `status.message` says why. A
+changes (another device is behind its name): a labelled GPU, or any other labelled Device, is then listed for
+`kith-system` alone until an admin labels it again. That is the one change of the label a worker may make; it cannot
+add, change or drop it otherwise. Removing it refuses a claim at the next pass; its `status.message` says why. A
 labelled `Device` or `Seat` whose hardware is gone is kept, so the label is there when it comes
 back, and marked `kith.dev/absent: "true"` until then: a claim naming it is refused ("is
 absent") and a selector passes over it.

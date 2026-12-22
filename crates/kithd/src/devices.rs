@@ -50,7 +50,8 @@ fn identity(device: &Path) -> String {
 
 /// Who the device of a kernel class directory's `device` link is, for a label that tells it from
 /// another at the same kernel name (a `video0`, a card): its serial where it has one, which tells it
-/// wherever it is plugged; else its place on the bus, with the bus numbers a boot may give
+/// wherever it is plugged (unless a twin, another device in another place, says the same: then its place
+/// is in it too, see [`same_identities`]); else its place on the bus, with the bus numbers a boot may give
 /// differently taken out. Its ids go in either way. A USB device's ids and serial are its
 /// parent's, its interface being the directory the link names.
 fn identity_of(device: &Path) -> (String, String) {
@@ -69,19 +70,27 @@ fn identity_of(device: &Path) -> (String, String) {
 }
 
 /// Two devices of one class that say the same serial and ids are told apart by their place, both of
-/// them: with neither's place in its identity, a swap of the two at a boot would not be seen.
+/// them: with neither's place in its identity, a swap of the two at a boot would not be seen. Nodes of one
+/// device (a camera's capture and metadata nodes, one `device` link) are one place, so they are not
+/// twins: a device's identity changes only when another device in another place says the same.
 fn same_identities(found: &mut [Found], places: &BTreeMap<(&str, String), String>) {
-    let mut same: BTreeMap<(&str, String), usize> = BTreeMap::new();
-    for (class, _, _, labels) in found.iter() {
+    let mut same: BTreeMap<(&str, String), BTreeSet<String>> = BTreeMap::new();
+    for (class, name, _, labels) in found.iter() {
         if let Some((_, identity)) = labels.iter().find(|(key, _)| *key == "identity") {
-            *same.entry((*class, identity.clone())).or_default() += 1;
+            let place = places
+                .get(&(*class, name.clone()))
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            same.entry((*class, identity.clone())).or_default().insert(place);
         }
     }
     for (class, name, _, labels) in found.iter_mut() {
         let Some((_, identity)) = labels.iter_mut().find(|(key, _)| *key == "identity") else {
             continue;
         };
-        if same.get(&(*class, identity.clone())).is_some_and(|n| *n > 1)
+        if same
+            .get(&(*class, identity.clone()))
+            .is_some_and(|places| places.len() > 1)
             && let Some(place) = places.get(&(*class, name.clone()))
         {
             *identity = hashed(&format!("{identity}\0{place}"));
@@ -714,6 +723,7 @@ pub(crate) fn relabelled_to_system(live: &Resource, new: &Resource) -> bool {
     };
     live.kind == "Device"
         && new.kind == "Device"
+        && live.metadata.labels.contains_key(crate::claims::NAMESPACES)
         && identity_changed(live, new)
         && new.metadata.labels.get(crate::claims::NAMESPACES).map(String::as_str) == Some(crate::volumes::SYSTEM)
         && others(live) == others(new)
@@ -799,12 +809,21 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>, dmem:
             let at = kith_api::store::now();
             if let Err(e) = shared.submit_node(Command::Apply { resources, at }).await {
                 eprintln!("kithd: devices: listing this node's hardware: {e}");
+                // (A refusal is about that batch; any other failure is the leader's, and the rest would each
+                // wait out its own: the next pass tries them.)
+                if !matches!(e, kith_api::store::Error::Invalid(_)) {
+                    break;
+                }
             }
         }
         for key in gone {
             if let Err(e) = shared.submit_node(Command::Delete { key: key.clone() }).await {
-                // (One key's refusal is about that key: the others go on.)
+                // (One key's refusal is about that key: the others go on. Any other failure is the leader's:
+                // the rest wait for the next pass, not for their own timeouts.)
                 eprintln!("kithd: devices: taking {key} away: {e}");
+                if !matches!(e, kith_api::store::Error::Invalid(_)) {
+                    break;
+                }
                 continue;
             }
             // (So that one that went can be traced: the hardware is gone, its node is, or the
@@ -2070,6 +2089,54 @@ mod tests {
         let swapped = scan(&root, "n1");
         assert_ne!(get(&swapped, "n1-camera-video0").metadata.labels["identity"], id0);
         assert_eq!(get(&swapped, "n1-camera-video0").metadata.labels["identity"], id1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A worker relabels to kith-system only a Device an admin labelled: one with no admin label is not given
+    /// it by a worker, even when its identity changed (K-04 review: the worker may only change a label).
+    #[test]
+    fn a_worker_relabels_only_a_device_an_admin_labelled() {
+        let device = |labels: &str| {
+            let source = format!(
+                "apiVersion: kith.dev/v1\nkind: Device\nmetadata:\n  name: n1-camera-video0\n  labels: {{{labels}}}\nspec: {{node: n1, class: camera}}\n"
+            );
+            Resource::from_source(&source).unwrap().remove(0).unwrap()
+        };
+        let labelled = device("identity: old, kith.dev/namespaces: default");
+        let swapped = device("identity: new, kith.dev/namespaces: kith-system");
+        assert!(relabelled_to_system(&labelled, &swapped));
+        let unlabelled = device("identity: old");
+        let given = device("identity: new, kith.dev/namespaces: kith-system");
+        assert!(
+            !relabelled_to_system(&unlabelled, &given),
+            "a worker adds the admin's label"
+        );
+    }
+
+    /// The two nodes of one camera (its capture and metadata nodes, one `device` link and one serial) are one
+    /// place: a second node does not change the identity of the first, as a twin's would (K-04 review).
+    #[test]
+    fn two_nodes_of_one_device_are_not_twins() {
+        let root = tree("one-camera-two-nodes");
+        let cam = root.join("devices/pci0000:00/0000:00:14.0/cam-a");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/serial", "SAME\n");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/idVendor", "046d\n");
+        put(&root, "devices/pci0000:00/0000:00:14.0/cam-a/idProduct", "0825\n");
+        std::fs::create_dir_all(cam.join("1-2:1.0")).unwrap();
+        let point = |video: &str| {
+            let link = root.join(format!("class/video4linux/{video}/device"));
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(cam.join("1-2:1.0"), &link).unwrap();
+        };
+        point("video0");
+        let alone = get(&scan(&root, "n1"), "n1-camera-video0").metadata.labels["identity"].clone();
+        point("video1");
+        let found = scan(&root, "n1");
+        assert_eq!(
+            get(&found, "n1-camera-video0").metadata.labels["identity"],
+            alone,
+            "a second node of one device is not a twin"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
