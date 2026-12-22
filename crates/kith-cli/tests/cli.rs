@@ -2506,3 +2506,41 @@ fn a_failed_stdout_write_is_an_error_not_a_success() {
     );
     assert!(err.contains("stdout"), "the failed write is said on stderr: {err}");
 }
+
+/// The private key of `kith identity cert` is in a file of its owner's alone, whatever was at its
+/// name: one that others may read, or a link to somebody's file, gets nothing of it.
+#[test]
+fn identity_cert_writes_its_key_for_the_owner_alone_over_what_is_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::short("cert-mode");
+    let (socket, _) = fake_kithd(&sb, |_, _, _| r#"{"cert":"CERT","ca":"CA"}"#.into());
+    let out = sb.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let key = out.join("alice.key");
+    std::fs::write(&key, "old").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut reader = std::fs::File::open(&key).unwrap();
+    let theirs = sb.path().join("theirs");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::os::unix::fs::symlink(&theirs, out.join("alice.crt")).unwrap();
+    let to = out.display().to_string();
+    let (code, _, err) = kith_at(&socket.0, &["identity", "cert", "alice", "--out", &to]);
+    assert_eq!(code, 0, "{err}");
+    let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{mode:o}");
+    assert!(std::fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+    let mut held = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut held).unwrap();
+    assert_eq!(held, "old", "who had the old file open reads the new key");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).unwrap(),
+        "theirs",
+        "a link was followed"
+    );
+    let left: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "a draft was left: {left:?}");
+}

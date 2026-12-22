@@ -2747,8 +2747,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if !node_key && made["key"].as_str().is_some_and(|key| !key.is_empty()) {
                 eprintln!("kith: kithd made this key itself (an older kithd): its private half was on the node");
             }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
             let files = [
                 (format!("{name}.key"), key.as_str()),
                 (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
@@ -2757,10 +2755,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for (file, text) in files {
                 let path = out.join(file);
                 // (The mode is for the key; it does the others no harm.)
-                let mut options = std::fs::OpenOptions::new();
-                let opened = options.write(true).create(true).truncate(true).mode(0o600).open(&path);
-                let written = opened.and_then(|mut file| file.write_all(text.as_bytes()));
-                written.map_err(|e| format!("error: writing {}: {e}", path.display()))?;
+                context::write_private(&path, text).map_err(|e| format!("error: writing {}: {e}", path.display()))?;
             }
             let out = out.display();
             println!(

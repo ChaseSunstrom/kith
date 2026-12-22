@@ -135,25 +135,29 @@ fn save(file: &Path, held: &File) -> Result<(), String> {
         Value::Object(held.contexts.iter().map(each).collect()),
     );
     let text = kith_yaml::to_string(&Value::Object(top));
-    let mut draft = file.to_path_buf().into_os_string();
+    write_private(file, &text).map_err(wrong)
+}
+
+/// `text` as the file at `path`, for its owner alone (0600), put in place whole: a file of its own
+/// is made and renamed over what is there. So a file at `path` that others may read, or hold open,
+/// or a link there, gets nothing of it.
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut draft = path.to_path_buf().into_os_string();
     draft.push(format!(".{}", std::process::id()));
     let draft = PathBuf::from(draft);
-    let written = std::fs::OpenOptions::new()
+    // (What a crash left from an earlier process of this number, or somebody put there, is not written to.)
+    match std::fs::remove_file(&draft) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&draft)
-        .and_then(|mut f| {
-            std::io::Write::write_all(&mut f, text.as_bytes())?;
-            // (A draft a crash left from an earlier process of this number keeps its mode.)
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        })
-        .and_then(|()| std::fs::rename(&draft, file));
-    written.map_err(|e| {
-        let _ = std::fs::remove_file(&draft);
-        wrong(e)
-    })
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+        .and_then(|()| std::fs::rename(&draft, path))
+        .inspect_err(|_| drop(std::fs::remove_file(&draft)))
 }
 
 fn known<'a>(held: &'a mut File, file: &Path, name: &str) -> Result<&'a mut File, String> {
