@@ -62,6 +62,7 @@ const FIELDS: &[&str] = &[
     "handover-error",
     "move",
     "move-error",
+    SHORTFALL,
 ];
 
 /// A new primary epoch for `primary`: its name and the time now, which no earlier epoch of the
@@ -114,6 +115,10 @@ pub const SYNCED: &str = "synced-";
 pub fn is_copy_field(field: &str) -> bool {
     FIELDS.contains(&field) || field.starts_with(SYNCED)
 }
+
+/// The Volume's status field that says it has fewer copies than it asks for, and why: null when
+/// it has them all.
+pub const SHORTFALL: &str = "short";
 
 fn names(value: &Value) -> Vec<String> {
     let names = value.as_array().into_iter().flatten().filter_map(Value::as_str);
@@ -193,6 +198,11 @@ pub fn writes(
         }
         replicas.truncate(copies as usize - 1);
         replicas.sort();
+        // (Said once, while the Volume asks for more copies than the nodes there can hold.)
+        let held = 1 + replicas.len();
+        let short = (held < copies as usize)
+            .then(|| format!("{held} of {copies} copies: no other node for the rest"))
+            .map_or(Value::Null, Value::from);
         let mut was = names(&status["replicas"]);
         was.sort();
         // (When a node synced counts only while it is a replica: one picked again starts over.)
@@ -207,8 +217,13 @@ pub fn writes(
             .filter(|field| !replicas.iter().any(|node| format!("{SYNCED}{node}") == **field))
             .collect();
         let promoted = status["primary"].as_str() != Some(&primary);
-        if promoted || was != replicas || synced.len() != before || !stale.is_empty() {
-            let fields = json!({ "primary": primary, "replicas": replicas, "synced": synced });
+        if promoted
+            || was != replicas
+            || synced.len() != before
+            || !stale.is_empty()
+            || status[SHORTFALL] != short
+        {
+            let fields = json!({ "primary": primary, "replicas": replicas, "synced": synced, (SHORTFALL): short });
             let mut fields = fields.as_object().expect("an object").clone();
             // (A new primary is a new epoch: what was synced under the old one is not a copy of this now.)
             if promoted {
@@ -480,10 +495,9 @@ pub fn epoch_of(store: &Store, dir: &Dir) -> String {
         .unwrap_or_default()
 }
 
-/// Puts the directory at `new` in the place of `dir`. What was in `dir` goes, unless it is
-/// not a copy this node was sent (`aside`): then it is kept beside it as `.NAME.was-AT`.
-fn swap(new: &Path, target: &Destination, aside: Option<u64>) -> std::io::Result<()> {
-    let dir = &target.path;
+/// Where what is in the directory `dir` goes when a copy replaces it: `.NAME.old`, or
+/// `.NAME.was-AT` for a copy that is not this node's to replace (`aside`).
+fn beside_copy(dir: &Path, aside: Option<u64>) -> std::io::Result<PathBuf> {
     // (A dot name, as `backups::beside` gives `.NAME.restoring`: `NAME.old` may be another Volume's.)
     let mut name = std::ffi::OsString::from(".");
     name.push(
@@ -491,18 +505,46 @@ fn swap(new: &Path, target: &Destination, aside: Option<u64>) -> std::io::Result
             .ok_or_else(|| std::io::Error::other("a directory with no name"))?,
     );
     name.push(aside.map_or(".old".to_string(), |at| format!(".was-{at}")));
-    let old = dir.with_file_name(name);
+    Ok(dir.with_file_name(name))
+}
+
+/// The copy a swap that died between its renames left beside `target`, removed once `target` is
+/// there with data in it. With no `target`, or an empty one that may have just been made, the
+/// copy beside it may be the only one, and stays.
+fn clear_leftover(target: &Path) -> std::io::Result<()> {
+    let filled = match std::fs::read_dir(target) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if !filled {
+        return Ok(());
+    }
+    let old = beside_copy(target, None)?;
+    match crate::controller::storage::remove_tree(&old, &|| false) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What a sync does before it asks for anything: the copy a swap left beside the Volume that
+/// `open` names is removed.
+fn leftover_before_sync(open: impl FnOnce() -> Result<std::path::PathBuf, String>) -> Result<(), String> {
+    let target = open()?;
+    clear_leftover(&target).map_err(|e| e.to_string())
+}
+
+/// Puts the directory at `new` in the place of `target`: renames only. What was in `target` is
+/// set beside it, and returned when it is to go (it is not kept: no `aside`, or it was empty);
+/// the caller removes it once the store is let go.
+fn swap(new: &Path, target: &Destination, aside: Option<u64>) -> std::io::Result<Option<PathBuf>> {
+    let dir = &target.path;
+    let old = beside_copy(dir, aside)?;
     let empty = match target.empty() {
         Ok(empty) => empty,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => return Err(e),
     };
-    // (One left here makes the rename below fail, so it is said.)
-    if let Err(e) = crate::controller::storage::remove_tree(&old, &|| false)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("kithd: removing {}: {e}", old.display());
-    }
     match target.rename(dir, &old) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -512,13 +554,7 @@ fn swap(new: &Path, target: &Destination, aside: Option<u64>) -> std::io::Result
         let _ = target.rename(&old, dir);
         return Err(e);
     }
-    if (aside.is_none() || empty)
-        && let Err(e) = crate::controller::storage::remove_tree(&old, &|| false)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("kithd: removing {}: {e}", old.display());
-    }
-    Ok(())
+    Ok((aside.is_none() || empty).then_some(old))
 }
 
 #[derive(serde::Deserialize)]
@@ -626,10 +662,11 @@ fn place(
 
 /// Puts the unpacked copy `new` in place of `into`, unless this node was made the primary
 /// while it came: what is here is the volume itself then, in use, and stays, and `new` is
-/// given to `remove`. The store is held for the two renames only: that is decided under it,
-/// and the removal runs after it is let go. (Nothing leans on `new` being gone before the
-/// store is let go: syncs run one at a time from `run`, and this one does not return before
-/// the removal is done, so the next sync of the Volume finds the directory gone.)
+/// given to `remove`. The store is held for the renames only, and what they replace is given to
+/// `remove` after it is let go: a copy of many files takes long to remove, and every other part
+/// of this node waits for the store. (Nothing leans on the copy being gone before the store is
+/// let go: syncs run one at a time from `run`, and this one does not return before the removal
+/// is done, so the next sync of the Volume finds the directory gone.)
 #[allow(clippy::too_many_arguments)]
 fn put_in(
     store: &std::sync::Mutex<kith_store::State>,
@@ -642,6 +679,13 @@ fn put_in(
     epoch: &str,
     remove: impl FnOnce(&Path),
 ) -> Result<(), String> {
+    // (A leftover of an earlier swap goes before the store is held: it is no part of the Volume.)
+    let leftover = beside_copy(&into.path, aside).map_err(|e| format!("{}: {e}", into.path.display()))?;
+    if let Err(e) = crate::controller::storage::remove_tree(&leftover, &|| false)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("kithd: removing {}: {e}", leftover.display());
+    }
     let held = store.lock().expect("a handler panicked holding the store");
     if !replica(&held.store, dir, me) {
         drop(held);
@@ -656,7 +700,13 @@ fn put_in(
     }
     // (No marker while the two are changing places: a crash there starts over.)
     let _ = std::fs::remove_file(marker);
-    swap(new, into, aside).map_err(|e| format!("{}: {e}", into.path.display()))
+    let replaced = swap(new, into, aside);
+    drop(held);
+    let replaced = replaced.map_err(|e| format!("{}: {e}", into.path.display()))?;
+    if let Some(old) = replaced {
+        remove(&old);
+    }
+    Ok(())
 }
 
 /// Brings this node's copy of `dir` up to date from the node at `address`. The hash of what
@@ -669,6 +719,21 @@ async fn sync(
     dir: &Dir,
     now: u64,
 ) -> Result<String, String> {
+    // (A swap that died between its renames left the copy it replaced beside the Volume: that goes
+    // now, once the Volume is there with data in it, not only at the next changed copy.)
+    let (state_path, volume) = (state.to_path_buf(), dir.clone());
+    let leftover = tokio::task::spawn_blocking(move || {
+        leftover_before_sync(|| {
+            let into = crate::root_part::open(&state_path, &volume)?;
+            Ok(Destination::for_volume(&into)?.path)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|done| done);
+    if let Err(e) = leftover {
+        eprintln!("kithd: a copy left by a swap of {} was not removed: {e}", dir.name);
+    }
     let epoch = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         epoch_of(&state.store, dir)
@@ -1273,6 +1338,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// `put_in`'s part after the store is let go: a swap, and the copy it sets aside removed.
+    fn swap_and_remove(new: &Path, dir: &Path, aside: Option<u64>) -> std::io::Result<()> {
+        let target = Destination::open(dir)?;
+        if let Some(gone) = swap(new, &target, aside)? {
+            let _ = crate::controller::storage::remove_tree(&gone, &|| false);
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_replica_swaps_in_what_it_was_sent_and_sets_aside_what_it_was_not() {
         let root = std::env::temp_dir().join(format!("kith-replica-swap-{}", std::process::id()));
@@ -1284,15 +1358,15 @@ mod tests {
         };
         // The first copy, where there was nothing; then the next, in its place.
         fill(&new, "one");
-        swap(&new, &Destination::open(&dir).unwrap(), Some(7)).unwrap();
+        swap_and_remove(&new, &dir, Some(7)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "one");
         fill(&new, "two");
-        swap(&new, &Destination::open(&dir).unwrap(), None).unwrap();
+        swap_and_remove(&new, &dir, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "two");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         // What was this node's own (it was the primary) is kept beside the copy.
         fill(&new, "three");
-        swap(&new, &Destination::open(&dir).unwrap(), Some(9)).unwrap();
+        swap_and_remove(&new, &dir, Some(9)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "three");
         assert_eq!(std::fs::read_to_string(root.join(".d.was-9/file")).unwrap(), "two");
         let _ = std::fs::remove_dir_all(&root);
@@ -1314,7 +1388,7 @@ mod tests {
         fill(&root.join("data.was-1"), "sibling was");
         fill(&dir, "copy");
         fill(&new, "sent");
-        swap(&new, &Destination::open(&dir).unwrap(), None).unwrap();
+        swap_and_remove(&new, &dir, None).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "sent");
         assert_eq!(
             std::fs::read_to_string(root.join("data.old/file")).unwrap(),
@@ -1327,7 +1401,7 @@ mod tests {
         assert!(!root.join(".data.old").exists());
         // What was this node's own is kept as `.data.was-9`, and the sibling is still there.
         fill(&new, "kept");
-        swap(&new, &Destination::open(&dir).unwrap(), Some(9)).unwrap();
+        swap_and_remove(&new, &dir, Some(9)).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "kept");
         assert_eq!(std::fs::read_to_string(root.join(".data.was-9/file")).unwrap(), "sent");
         assert!(!root.join("data.was-9").exists());
@@ -1456,6 +1530,145 @@ mod tests {
     }
 
     #[test]
+    fn replica_put_in_lets_go_of_the_store_before_it_removes_the_copy_it_replaces() {
+        let root = std::env::temp_dir().join(format!("kith-replica-letgo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (into, new, marker) = (root.join("d"), root.join(".d.restoring"), root.join("marker"));
+        std::fs::create_dir_all(&into).unwrap();
+        std::fs::write(into.join("file"), b"old").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("file"), b"new").unwrap();
+        // This node, "b", is a replica of the Volume that "a" has: the copy it has is replaced.
+        let mut state = kith_store::State::default();
+        state.store = store(json!({ "replicas": ["b"] }));
+        let state = std::sync::Mutex::new(state);
+        let dir = Dir {
+            namespace: "default".into(),
+            name: "data".into(),
+            path: String::new(),
+            node: "a".into(),
+            encrypted: false,
+        };
+        let (running, running_in) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (state, dir, new, into, marker) = (&state, &dir, &new, &into, &marker);
+        let (removing, free) = std::thread::scope(|scope| {
+            let put = scope.spawn(move || {
+                put_in(
+                    state,
+                    dir,
+                    "b",
+                    new,
+                    &Destination::open(into).unwrap(),
+                    marker,
+                    None,
+                    |old| {
+                        running.send(()).unwrap();
+                        released.recv().unwrap();
+                        std::fs::remove_dir_all(old).unwrap();
+                    },
+                )
+            });
+            // (A bounded wait: a removal that never comes is the failure, not a hang.)
+            let removing = running_in.recv_timeout(Duration::from_secs(20)).is_ok();
+            let free = state.try_lock().is_ok();
+            let _ = release.send(());
+            put.join().unwrap().unwrap();
+            (removing, free)
+        });
+        assert!(removing, "the copy it replaces is not removed");
+        assert!(free, "the store is held while the copy it replaces is removed");
+        assert_eq!(std::fs::read_to_string(into.join("file")).unwrap(), "new");
+        assert!(!root.join(".d.old").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_a_swap_left_beside_a_volume_goes_once_the_volume_is_there() {
+        let root = std::env::temp_dir().join(format!("kith-replica-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, old, own) = (root.join("d"), root.join(".d.old"), root.join(".d.was-9"));
+        let fill = |at: &Path, text: &str| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("file"), text).unwrap();
+        };
+        fill(&old, "replaced");
+        fill(&own, "own");
+        // No Volume, or one just made empty: the copy beside it may be the only one, and stays.
+        clear_leftover(&dir).unwrap();
+        assert!(old.exists(), "the only copy was removed");
+        std::fs::create_dir_all(&dir).unwrap();
+        clear_leftover(&dir).unwrap();
+        assert!(old.exists(), "the only copy was removed beside an empty Volume");
+        // The Volume is there: what the swap replaced goes; what was this node's own stays.
+        fill(&dir, "volume");
+        clear_leftover(&dir).unwrap();
+        assert!(!old.exists(), "the replaced copy is left behind");
+        assert!(own.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sync_takes_the_copy_a_swap_left_out_before_it_asks_for_anything() {
+        let root = std::env::temp_dir().join(format!("kith-replica-sync-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, old) = (root.join("d"), root.join(".d.old"));
+        for (at, text) in [(&dir, "volume"), (&old, "replaced")] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("file"), text).unwrap();
+        }
+        // (The call sync makes: the Volume's directory as `root_part` names it.)
+        leftover_before_sync(|| Ok(dir.clone())).unwrap();
+        assert!(
+            !old.exists(),
+            "the copy a swap left is still there at the start of a sync"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
+        // A Volume that cannot be opened is said, not taken for an empty one.
+        assert!(leftover_before_sync(|| Err("no such Volume".to_string())).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_volume_with_fewer_copies_than_asked_says_so_until_a_node_is_there_for_them() {
+        let alone = |status: Value| {
+            let mut store = Store::default();
+            let resources = [
+                json!({ "apiVersion": "kith.dev/v1", "kind": "Node", "metadata": { "name": "a" }, "spec": {} }),
+                json!({ "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "data" },
+                        "spec": { "node": "a", "path": "d", "replicas": 2 } }),
+            ];
+            let resources = resources
+                .into_iter()
+                .map(|r| serde_json::from_value(r).unwrap())
+                .collect();
+            kith_store::run(&mut store, Command::Apply { resources, at: 0 }).unwrap();
+            if !status.is_null() {
+                let statuses = vec![(KEY.to_string(), status.as_object().unwrap().clone())];
+                kith_store::run(&mut store, Command::Patch { statuses }).unwrap();
+            }
+            store
+        };
+        // Round one writes the primary and the shortfall together.
+        let mut store = alone(Value::Null);
+        let round = |store: &Store| writes(store, &|_| None, GRACE).pop().map(|(_, fields)| fields);
+        let first = round(&store).expect("the first round writes");
+        assert_eq!(first["short"], "1 of 2 copies: no other node for the rest");
+        // Written as it is, a second round writes nothing.
+        let statuses = vec![(KEY.to_string(), first.clone())];
+        kith_store::run(&mut store, Command::Patch { statuses }).unwrap();
+        assert!(round(&store).is_none(), "a second round writes nothing");
+        // A node comes: the copy goes there and the shortfall is cleared.
+        let node_b = json!({ "apiVersion": "kith.dev/v1", "kind": "Node", "metadata": { "name": "b" }, "spec": {} });
+        let resources = vec![serde_json::from_value(node_b).unwrap()];
+        kith_store::run(&mut store, Command::Apply { resources, at: 0 }).unwrap();
+        let later = round(&store).expect("a node is there: written");
+        assert_eq!(later["short"], Value::Null);
+        assert_eq!(names(&later["replicas"]), ["b"]);
+    }
+
+    #[test]
     fn replica_capped_keeps_the_copy_it_had_when_what_is_sent_unpacks_past_the_size() {
         let root = std::env::temp_dir().join(format!("kith-replica-capped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1463,7 +1676,14 @@ mod tests {
         std::fs::create_dir_all(&into).unwrap();
         std::fs::write(into.join("old"), "before").unwrap();
         let target = Destination::open(&into).unwrap();
-        let swapped = |new: PathBuf| swap(&new, &target, None).map_err(|e| e.to_string());
+        // (As `put_in` does: what the swap sets aside is removed after it, not by it.)
+        let swapped = |new: PathBuf| {
+            let gone = swap(&new, &target, None).map_err(|e| e.to_string())?;
+            if let Some(gone) = gone {
+                let _ = crate::controller::storage::remove_tree(&gone, &|| false);
+            }
+            Ok(())
+        };
         let refused = place(sent(&temp, 98_304), &temp, &target, 98_303, swapped).unwrap_err();
         assert!(refused.contains("more than 98303 bytes"), "{refused}");
         // The copy as it was, nothing beside it and no archive left.

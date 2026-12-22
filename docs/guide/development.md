@@ -272,7 +272,8 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
   `size: 20Gi`, all of it taken from the start. For copies on other nodes set `replicas` to 2 or
   more **knowingly**: each copy is plain on its node's disk, so a token under HOME is readable on
   every one (keep tokens in a Secret you mount, not in `/work`). A cluster of one node has no node
-  for a second copy: the Volume then runs with the one. Each sync resends the whole Volume, so
+  for a second copy: the Volume then runs with the one, and its status says so in `short` (`1 of 2
+  copies: no other node for the rest`) until a node is there for the copy. Each sync resends the whole Volume, so
   `sync` is long (`6h`) and **`target/`, the cargo registry and rustup's toolchains are off it**:
   the pod sets `CARGO_TARGET_DIR`, `CARGO_HOME` and `RUSTUP_HOME` to `scratch` (`/var/tmp`, the
   container's own disk, which a restart clears). A toolchain the image keeps elsewhere is not

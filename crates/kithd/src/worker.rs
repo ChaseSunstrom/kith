@@ -34,6 +34,12 @@ fn refused(what: impl std::fmt::Display, why: impl std::fmt::Display) -> String 
     format!("{what}: {why}: a worker writes only what it says of itself")
 }
 
+/// The status fields a worker may write on an Image or a Backup of its own Volume: every field
+/// the loops that write them send is one of these, or `oversize` on a Backup (joined by a test).
+pub(crate) const IMAGE_BACKUP_FIELDS: &[&str] = &[
+    "digest", "size", "blobs", "of", "backups", "message", "tried", "failures",
+];
+
 /// Are all of `fields`' names among `allowed`?
 fn only(key: &str, fields: &Fields, allowed: &[&str]) -> Result<(), String> {
     match fields.keys().find(|field| !allowed.contains(&field.as_str())) {
@@ -548,13 +554,19 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             }
         }
         "Image" | "Backup" if of_its_volume(store, live, node) => {
-            only(
-                key,
-                fields,
-                &[
-                    "digest", "size", "blobs", "of", "backups", "message", "tried", "failures",
-                ],
-            )?;
+            let mut allowed = IMAGE_BACKUP_FIELDS.to_vec();
+            if live.kind == "Backup" {
+                allowed.push("oversize");
+            }
+            only(key, fields, &allowed)?;
+            if let Some(oversize) = fields.get("oversize")
+                && !(oversize.is_null() || oversize.is_boolean())
+            {
+                return Err(refused(
+                    key,
+                    "`oversize` is whether a Backup's archive is too big, or null",
+                ));
+            }
             if let Some(n) = fields.get("failures")
                 && (live.kind != "Image" || !(n.is_null() || n.as_u64().is_some_and(|v| u32::try_from(v).is_ok())))
             {
@@ -1106,6 +1118,66 @@ spec: { volume: there, every: 1d }
             "spec": { "size": 9 },
         });
         serde_json::from_value(blob).unwrap()
+    }
+
+    #[test]
+    fn every_field_a_loop_sends_on_an_image_or_backup_is_one_a_worker_may_write() {
+        use crate::backups::{made_fields, patch_failed_fields, refused_fields};
+        // A Backup: made, refused for its size, a refusal that clears an old one, and the fallback.
+        let made = made_fields(vec![json!({ "at": 5, "size": 9, "blob": OWN })], false);
+        let refused = refused_fields("the archive is too big", true, 9, false);
+        let cleared = refused_fields("gone", false, 9, true);
+        let fallback = patch_failed_fields("kithd stopped", 9, true);
+        // An Image: a failed make.
+        let failed = crate::images::failed_fields("no blob", 2, 9);
+        // Only the Backup's `oversize` is sent when it is true or has to be cleared.
+        assert!(made.get("oversize").is_none(), "{made}");
+        assert_eq!(cleared["oversize"], Value::Null);
+        assert_eq!(fallback["oversize"], Value::Null);
+        assert_eq!(refused["oversize"], true);
+        for sent in [&made, &refused, &cleared, &fallback, &failed] {
+            for name in sent.as_object().unwrap().keys() {
+                assert!(
+                    IMAGE_BACKUP_FIELDS.contains(&name.as_str()) || name == "oversize",
+                    "{name} is sent but not a worker's to write"
+                );
+            }
+        }
+        // Each one, as the loop sends it, passes the worker's check and the own-writes check.
+        let mut store = store();
+        store.apply(blob("default", OWN, Some("w"))).unwrap();
+        let nothing = |_: &str| false;
+        let prefix = Some(kith_mesh::prefix(b"a cluster"));
+        for (key, sent) in [
+            ("Backup/default/nightly", made),
+            ("Backup/default/nightly", refused),
+            ("Backup/default/nightly", cleared),
+            ("Backup/default/nightly", fallback),
+            ("Image/default/packed", failed),
+        ] {
+            let command = patch_of(key, sent.clone());
+            assert!(try_as(&store, "w", command.clone()).is_ok(), "worker refused {sent}");
+            let own = crate::own_writes::checked(&store, prefix, &nothing, "w", command);
+            assert!(own.is_ok(), "own writes refused {sent}: {own:?}");
+        }
+    }
+
+    #[test]
+    fn every_field_the_replica_loop_sends_on_a_volume_is_a_copy_field() {
+        // The Volume's primary is lost, so the leader writes its copies: every field it sends is one
+        // the status keeps when it is worked out again.
+        let store = store();
+        let lost = |node: &str| (node == "a").then(|| std::time::Duration::from_secs(3600));
+        let writes = crate::replicas::writes(&store, &lost, std::time::Duration::from_secs(60));
+        assert!(!writes.is_empty(), "the join is vacuous: nothing was written");
+        for (key, fields) in &writes {
+            for name in fields.keys() {
+                assert!(
+                    crate::replicas::is_copy_field(name),
+                    "{key} sends {name}, which a status recomputation drops"
+                );
+            }
+        }
     }
 
     fn try_as(store: &Store, name: &str, command: Command) -> Result<Command, String> {
