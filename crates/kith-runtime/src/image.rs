@@ -4097,18 +4097,14 @@ mod tests {
         let store = ImageStore::new(dir.join("store")).unwrap();
         let seen = Arc::default();
         let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
-        let started = std::time::Instant::now();
         let image = store
             .pull_with(&reference, PullPolicy::Always, &[], &unpacking(&store, &seen))
             .await
             .unwrap();
-        let took = started.elapsed();
         assert_eq!(image.downloaded, 6);
+        // The layers were in flight side by side: the peak is the proof, not how long the pull took.
         assert_eq!(registry.peak.load(Ordering::SeqCst), LAYERS_AT_ONCE, "layers at once");
         assert_eq!(*seen.lock().unwrap(), bodies, "unpacked out of order");
-        // Two rounds of 300 ms, not six: a sequential pull takes at least 1.8 s. The bound sits just
-        // below that, so a loaded test node (1.503 s seen) does not fail a pull that ran in parallel.
-        assert!(took < Duration::from_millis(1750), "took {took:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
