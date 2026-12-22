@@ -72,6 +72,8 @@ Not answered, each refused in words:
 |---|---|
 | A write to a resource's `/status` (a controller's, or `kubectl patch --subresource=status`) | `status is kithd's own`, written from what runs, not taken from a client. Reading works |
 | `attach`; `exec` or `cp` into a Job's finished run or a NodeWorkload's host unit | `attach` is refused by name, as is a NodeWorkload's host unit and a run that is over |
+| An object nested deeper than 64 levels (its own JSON, the fields counted in), on any write (`apply`, a patch, a status, a rollback, an import) | refused with a 422 that says how deep it is and that at most 64 are stored, before anything is written. Objects stored before this bound still read, delete and replace as they did |
+| An item of a merge-keyed list (`containers`, `ports`, `env`, `conditions` and the rest) that carries none of the list's keys, and a `$patch: delete` with no key | refused with a 422 that names the list, as Kubernetes answers it: the next apply could not find the item again. A list-level `$patch: replace` names no item and is accepted |
 | `kubectl run -it` (an attach), `kubectl top`; CustomResourceDefinitions (so other people's operators), admission webhooks, NetworkPolicy, HorizontalPodAutoscaler | |
 | What it is not, and is not meant to become | kith is not a conformant Kubernetes (the conformance tests are not run and would not pass). It takes no CNI, CSI or device plugin (a pod's network, a volume and a device are kith's own), serves no aggregated API, and never starts, fetches or packages Kubernetes: what needs the real thing needs a real cluster |
 | In a pod: `hostNetwork`, `hostPID`, `hostIPC`, `hostPath`, `privileged`, added capabilities | kith gives no Workload these, by any API |
