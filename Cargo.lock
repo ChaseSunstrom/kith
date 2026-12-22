@@ -1420,6 +1420,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kith-rules"
+version = "1.0.0"
+
+[[package]]
 name = "kith-runtime"
 version = "1.0.0"
 dependencies = [
@@ -1427,6 +1431,7 @@ dependencies = [
  "caps",
  "flate2",
  "kith-dm-sys",
+ "kith-rules",
  "libcgroups",
  "libcontainer",
  "nix 0.29.0",
@@ -1496,6 +1501,7 @@ dependencies = [
  "kith-kube",
  "kith-mesh",
  "kith-packages",
+ "kith-rules",
  "kith-runtime",
  "kith-sched",
  "kith-store",
