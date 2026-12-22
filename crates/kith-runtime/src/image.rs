@@ -1976,11 +1976,29 @@ mod tests {
             E::File(".wh.x", ""),
         ];
         unpack_layer(&layer(&dir, "2.tar", &top), TAR, &rootfs).unwrap();
-        assert_eq!(fs::read_to_string(rootfs.join("dir/new")).unwrap(), "n", "written before the marker");
-        assert_eq!(fs::read_to_string(rootfs.join("dir/sub/deep")).unwrap(), "d", "under a directory it wrote");
-        assert_eq!(fs::read_to_string(rootfs.join("x")).unwrap(), "from this layer", "before its own whiteout");
-        assert!(!rootfs.join("dir/old").exists(), "what the layers below held is deleted");
-        assert!(!rootfs.join("dir/sub/lower").exists(), "under a directory the layers below held");
+        assert_eq!(
+            fs::read_to_string(rootfs.join("dir/new")).unwrap(),
+            "n",
+            "written before the marker"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("dir/sub/deep")).unwrap(),
+            "d",
+            "under a directory it wrote"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("x")).unwrap(),
+            "from this layer",
+            "before its own whiteout"
+        );
+        assert!(
+            !rootfs.join("dir/old").exists(),
+            "what the layers below held is deleted"
+        );
+        assert!(
+            !rootfs.join("dir/sub/lower").exists(),
+            "under a directory the layers below held"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2001,7 +2019,11 @@ mod tests {
         )
         .unwrap();
         let steps = DURABLE.with(|log| log.take());
-        assert_eq!(steps, ["tree", "config", "dir", "renamed", "images"], "the order it was made durable in");
+        assert_eq!(
+            steps,
+            ["tree", "config", "dir", "renamed", "images"],
+            "the order it was made durable in"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

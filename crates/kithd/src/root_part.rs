@@ -1599,12 +1599,9 @@ impl<H: Hands> Direct<'_, H> {
                     .map_err(|e| e.to_string())
             }
             Request::Packages { reference } => {
-                let image = store
-                    .here(&reference)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| {
-                        format!("{reference} is not on this node (nothing is pulled for a scan: pull it first)")
-                    })?;
+                let image = store.here(&reference).map_err(|e| e.to_string())?.ok_or_else(|| {
+                    format!("{reference} is not on this node (nothing is pulled for a scan: pull it first)")
+                })?;
                 // (The rootfs is the store's own path, derived from the image's digest.)
                 crate::scan::read(&image.rootfs).map(Reply::Packages)
             }
@@ -4094,7 +4091,11 @@ mod tests {
         // is not here (that would send the caller to pull, and say nothing of why).
         let mut newer = note.clone();
         newer["format"] = 2.into();
-        std::fs::write(store.root().join("refs/docker.io%2flibrary%2fbusybox:latest"), newer.to_string()).unwrap();
+        std::fs::write(
+            store.root().join("refs/docker.io%2flibrary%2fbusybox:latest"),
+            newer.to_string(),
+        )
+        .unwrap();
         let why = root.request(ask("busybox:latest")).unwrap_err();
         assert!(why.contains("is in format 2"), "{why}");
         assert!(!why.contains("is not on this node"), "{why}");
