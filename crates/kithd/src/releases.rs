@@ -1140,6 +1140,33 @@ fn plan(store: &Store, renders: &Renders, upgrades: &Renders, newer: &Newer, now
 /// a resource directly. One with nobody written down, or one kithd does not act as, makes
 /// nothing: never more than the cluster's least.
 pub fn writer_may(store: &Store, owner: &Resource, resources: &[Resource], gone: &[String]) -> Result<(), String> {
+    check_writer(store, owner, resources, gone, WriterCheck::Plan)
+}
+
+/// Replicated entries must have the same outcome on every peer of this store format.
+/// Requests and controller plans additionally reserve the Unconfined pseudo-right
+/// while a stored definition shares its name. Changing replay needs a format change.
+pub(crate) fn writer_may_at_apply(
+    store: &Store,
+    owner: &Resource,
+    resources: &[Resource],
+    gone: &[String],
+) -> Result<(), String> {
+    check_writer(store, owner, resources, gone, WriterCheck::Apply)
+}
+
+enum WriterCheck {
+    Plan,
+    Apply,
+}
+
+fn check_writer(
+    store: &Store,
+    owner: &Resource,
+    resources: &[Resource],
+    gone: &[String],
+    check: WriterCheck,
+) -> Result<(), String> {
     use crate::access::{Caller, Grants};
     use kith_api::kinds::Verb;
     let key = owner.key();
@@ -1184,8 +1211,7 @@ pub fn writer_may(store: &Store, owner: &Resource, resources: &[Resource], gone:
     let taken = gone
         .iter()
         .map(|at| (at.clone(), crate::api::right_of(Verb::Delete, at)));
-    // The decision the API makes too (`api::unheld`): a stored pseudo-right is held by no one.
-    let stored = crate::api::stored_unconfined(store);
+    let stored = matches!(check, WriterCheck::Plan) && crate::api::stored_unconfined(store);
     let mut asked = made.chain(taken);
     match asked.find(|(_, right)| {
         crate::api::held_by_stored(right, stored)
@@ -2592,6 +2618,34 @@ mod tests {
         assert_eq!(state, "error", "{why}");
         assert!(why.contains("bob may not get Volume in namespace shop"), "{why}");
         assert!(store.get("Image/shop/packed").is_none());
+    }
+
+    #[test]
+    fn stored_kind_blocks_new_plans_that_need_the_pseudo_right() {
+        let template = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: demo }\n\
+                        spec: { replicas: 0, template: { containers: [{name: app, image: example, seccomp: {unconfined: true}}] } }\n";
+        for stored in [false, true] {
+            let mut store = Store::default();
+            if stored {
+                apply(
+                    &mut store,
+                    "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: unconfined }\n\
+                    spec: { group: games.example.com, version: v1, kind: Unconfined, schema: { type: object } }\n",
+                );
+            }
+            store.apply(package("1.0.0", &[("demo.yaml", template)])).unwrap();
+            apply(&mut store, RELEASE);
+            settle(&mut store, &mut Renders::new());
+            let (state, why) = said(&store);
+            if stored {
+                assert_eq!(state, "error", "{why}");
+                assert!(why.contains("Unconfined"), "{why}");
+                assert!(store.get("Workload/shop/demo").is_none());
+            } else {
+                assert_eq!(state, "installed", "{why}");
+                assert!(store.get("Workload/shop/demo").is_some());
+            }
+        }
     }
 
     /// A Release makes what whoever applied it may make, and nothing more: one who may

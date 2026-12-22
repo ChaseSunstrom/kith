@@ -597,9 +597,9 @@ fn within(store: &Store, of: &str, resource: &Resource) -> Result<(), String> {
 }
 
 /// May the leader write `resource`, which says it is made for `of` (a Release, a Source or a
-/// controller's resource)? As `writer_may` decides it, as it does where the controller proposes it
-/// (so one that has lost its rights writes nothing new): on every node. And not over what is
-/// another owner's, or no one's.
+/// controller's resource)? Every node checks the writer's grants at apply using this store
+/// format's rules. The planner also checks for a stored kind named Unconfined. An entry may
+/// never overwrite another owner's resource or one without an owner.
 fn owned(store: &Store, leads: bool, of: &str, resource: &Resource) -> Result<(), String> {
     let key = resource.key();
     if !leads {
@@ -626,7 +626,7 @@ fn owned(store: &Store, leads: bool, of: &str, resource: &Resource) -> Result<()
             }
         }
     }
-    crate::releases::writer_may(store, writer, std::slice::from_ref(resource), &[])
+    crate::releases::writer_may_at_apply(store, writer, std::slice::from_ref(resource), &[])
 }
 
 /// May the leader take away `key`? What a Release, a Source or a controller made, where the writer
@@ -653,9 +653,8 @@ fn takes_away(store: &Store, leads: bool, key: &str) -> Option<Result<(), String
                 false => Err(format!("{of} is gone, and no controller makes things of a {kind}")),
             }
         }
-        Some(of) => {
-            writer_of(store, of).and_then(|writer| crate::releases::writer_may(store, writer, &[], &[key.to_string()]))
-        }
+        Some(of) => writer_of(store, of)
+            .and_then(|writer| crate::releases::writer_may_at_apply(store, writer, &[], &[key.to_string()])),
         None => return None,
     };
     Some(match (leads, decided) {
@@ -2174,8 +2173,59 @@ mod tests {
         assert!(crate::access_sign::admit(&store, &id, &register, leader).is_err());
     }
 
+    // Reuse the signed entry on both sides of a stored KindDefinition. All members
+    // of this store format must agree, including the versions before the name was reserved.
+    #[test]
+    fn own_writes_stored_kind_replay_preserves_the_same_writer_decision() {
+        use crate::releases::{OWNER, bob_is, bobs_note};
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a"]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let leader = kith_store::node_id("a");
+        bob_is(&mut store, 0);
+        let note = bobs_note(0);
+        let owners = format!(
+            "apiVersion: kith.dev/v1\nkind: Release\nmetadata: {{ name: mine, namespace: shop, {note} }}\n\
+             spec: {{ package: {{ name: maps }} }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: Role\nmetadata: {{ name: writer }}\n\
+             spec: {{ rules: [{{ kinds: [Workload, Unconfined], verbs: [apply] }}] }}\n---\n\
+             apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {{ name: binding }}\n\
+             spec: {{ role: writer, subjects: [bob] }}\n"
+        );
+        for item in kith_api::Resource::from_source(&owners).unwrap() {
+            store.apply(item.unwrap()).unwrap();
+        }
+        let owner = "Release/shop/mine";
+        let mut work = named(
+            "Workload",
+            "demo",
+            serde_json::json!({
+                "replicas": 0,
+                "template": {"containers": [{"name": "app", "image": "example", "seccomp": {"unconfined": true}}]}
+            }),
+        );
+        work.metadata.namespace = Some("shop".into());
+        work.metadata.annotations.insert(OWNER.into(), owner.into());
+        let entry = sign(&nodes[0], &id, &apply(vec![work.validated().unwrap()])).unwrap();
+        let replay = |store: &Store| crate::access_sign::admit(store, &id, &entry, leader);
+        assert_eq!(replay(&store), Ok(()));
+        let definition = resource(serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "KindDefinition", "metadata": {"name": "unconfined"},
+            "spec": {"group": "games.example.com", "version": "v1", "kind": "Unconfined", "schema": {"type": "object"}}
+        }));
+        store.apply(definition).unwrap();
+        assert_eq!(replay(&store), Ok(()), "the stored kind changed replay");
+
+        // A missing grant is still a refusal at apply, independently of planning.
+        let mut role = store.get("Role/writer").unwrap().clone();
+        role.spec["rules"][0]["kinds"] = serde_json::json!(["Workload"]);
+        store.apply(role).unwrap();
+        let why = replay(&store).unwrap_err();
+        assert!(why.contains("Unconfined"), "{why}");
+    }
+
     /// What a Release, a Source, a wasm controller, the registry and an update write, signed by the
-    /// leader, is held at apply to what its owner's writer may (`releases::writer_may`): on every
+    /// leader, is held at apply to what its owner's writer may (`releases::writer_may_at_apply`): on every
     /// node alike, a write of one who has no right is refused, and a node that does not lead
     /// writes none of it. One table: each kind of owner, what is made, and what is taken away.
     #[test]
