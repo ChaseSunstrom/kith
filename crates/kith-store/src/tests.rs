@@ -311,9 +311,11 @@ fn fixture_2_entries() -> Vec<openraft::Entry<TypeConfig>> {
     entries
 }
 
-/// A state as format 3's builds wrote it: format 2's log, then the entry that starts the
-/// signers' book, two signed writes and a blank. Its snapshot ends after the first signed
-/// write, so both files hold what format 2 has not.
+/// A state that reads as format 3: format 2's log, then the entry that starts the signers' book,
+/// two signed writes and a blank. The two signed entries were put in by this test, not by a
+/// build: no real format-3 build applied one (a T-0779 kithd refuses every Signed entry,
+/// docs/adr-taken-node.md). Its snapshot ends after the first signed write, so both files hold
+/// what format 2 has not.
 const FIXTURE_3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/format-3");
 const SNAPSHOT_3: usize = 16;
 
