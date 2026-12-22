@@ -581,7 +581,7 @@ with open(sys.argv[1], "r+b") as disk:
                     hears pin2 'Or type its PIN, or the recovery key, here: neither is shown'
                     hears pin2 'still locked'
                     wrong=0
-                    until grep -aqF 'the TPM refuses every PIN for now' "$work/pin2.log"; do
+                    until machine_said "$work/pin2.log" 'the TPM refuses every PIN for now'; do
                         [ "$wrong" -lt 4 ] || fail "the TPM refused no PIN after $wrong wrong ones"
                         types pin2 40917250
                         after pin2 "$wrong"
@@ -614,7 +614,7 @@ with open(sys.argv[1], "r+b") as disk:
                     }
                     wrong() { # LOG TIMES: the console said so often that what was typed opens nothing
                         tries=0
-                        until [ "$(grep -acF "kithd: init: that does not open this node's state" "$work/$1.log")" -ge "$2" ]; do
+                        until [ "$(said_count "$work/$1.log" "kithd: init: that does not open this node's state")" -ge "$2" ]; do
                             tries=$((tries + 1))
                             [ "$tries" -lt 150 ] || fail "the console answered what was typed at it fewer than $2 times"
                             sleep 0.2

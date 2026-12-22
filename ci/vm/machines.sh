@@ -62,8 +62,8 @@
         }
         installed() { # NAME DISK: the installer said so and powered the machine off
             wait "$vm" || fail "$1 did not end by itself"
-            grep -aqF "kithd: install: kith OS is on $2" "$work/$1.log" || fail "$1 did not install on $2"
-            grep -aqF 'kithd: init: powering off' "$work/$1.log" || fail "$1 did not power off"
+            machine_said "$work/$1.log" "kithd: install: kith OS is on $2" || fail "$1 did not install on $2"
+            machine_said "$work/$1.log" 'kithd: init: powering off' || fail "$1 did not power off"
         }
         print() { # PORT: who answers TLS there, into $who
             tries=0
