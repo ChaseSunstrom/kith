@@ -8,8 +8,7 @@
 //! Only where kithd is root. Elsewhere a pod shares the node's network like any replica.
 //
 // ponytail: a pod's numbers are kept in memory: kithd starts with no containers (it
-// removes what an earlier one left), so with no pods. Names of the pods themselves (a
-// StatefulSet's `web-0.web`) are not served yet.
+// removes what an earlier one left), so with no pods.
 
 use crate::Shared;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,9 +105,20 @@ pub struct Pods {
     unsent: bool,
     /// The (address, port) pairs of the Services, the only ones of the node's own a pod reaches by TCP.
     services: Vec<(IpAddr, u16)>,
+    /// Where the records are kept (`None`: [`RECORDS`], the node's). Only a test sets it.
+    records: Option<PathBuf>,
     /// Whether the people's table was there when the tables were last made (the guard passes kwg0
     /// then): [`guard_again`] makes them again when that changes.
     people: std::sync::atomic::AtomicBool,
+}
+
+/// A `Pods` of a test, whose records are in a directory of its own: a sweep of another test's, or of
+/// the node's records, would take them.
+#[cfg(test)]
+pub(crate) fn test_pods() -> Pods {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Pods::with_records(std::env::temp_dir().join(format!("kith-records-{}-{n}", std::process::id())))
 }
 
 /// Where each pod made is written down (its number, its exit's tunnel, its address) for a
@@ -155,16 +165,16 @@ pub fn service_range() -> Option<kith_mesh::pod::Range> {
 /// Removes a gone pod's directory. Not `remove_dir_all`, which holds a descriptor per level
 /// and fails on a tree thousands deep (a container may have made one).
 fn forget(dir: &Path) {
-    use crate::controller::storage::remove_tree;
+    // (Set aside, a rename: the removal of a pod's directory is a job of its own, as a replica's
+    // is, so the pods' lock is not held for a tree. A pod's `scratch.*` levels are set aside too.)
     let said = |path: &Path, e: std::io::Error| {
         if e.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("kithd: removing {}: {e}", path.display());
+            eprintln!("kithd: setting aside {}: {e}", path.display());
         }
     };
-    if let Err(e) = remove_tree(dir, &|| false) {
+    if let Err(e) = crate::files::set_aside(dir) {
         said(dir, e);
     }
-    // (The levels a removal that failed made beside the directory: nothing else removes them.)
     for entry in dir
         .parent()
         .and_then(|pods| std::fs::read_dir(pods).ok())
@@ -173,7 +183,7 @@ fn forget(dir: &Path) {
         .flatten()
     {
         if entry.file_name().to_string_lossy().starts_with("scratch.")
-            && let Err(e) = remove_tree(&entry.path(), &|| false)
+            && let Err(e) = crate::files::set_aside(&entry.path())
         {
             said(&entry.path(), e);
         }
@@ -181,6 +191,20 @@ fn forget(dir: &Path) {
 }
 
 impl Pods {
+    /// The directory the records of the pods are kept in (see [`RECORDS`]).
+    fn records_dir(&self) -> PathBuf {
+        self.records.clone().unwrap_or_else(|| PathBuf::from(RECORDS))
+    }
+
+    /// A `Pods` whose records are kept in `dir`: a test's, so that its sweeps touch no other's.
+    #[cfg(test)]
+    pub(crate) fn with_records(dir: PathBuf) -> Pods {
+        Pods {
+            records: Some(dir),
+            ..Pods::default()
+        }
+    }
+
     /// The pod `id` (of `namespace`, called `hostname`), made if it is not there yet.
     /// `net`: this node's /80 of the mesh, where there is a cluster. `exit`: the tunnel it
     /// leaves by, and where it asks for names (through it), for one of an exit's. `owner`
@@ -251,7 +275,8 @@ impl Pods {
             };
             // (For a kithd started again: what it needs to take the pod back, its network held by its processes.)
             let record = format!("{number} {} {address}\n", tunnel.map_or("-".into(), |t| t.to_string()));
-            let _ = std::fs::create_dir_all(RECORDS).and_then(|()| std::fs::write(Path::new(RECORDS).join(id), record));
+            let records = self.records_dir();
+            let _ = std::fs::create_dir_all(&records).and_then(|()| std::fs::write(records.join(id), record));
             self.made.insert(id.into(), pod);
             if let Err(e) = self.serve() {
                 if let Some(pod) = self.made.remove(id) {
@@ -335,12 +360,15 @@ impl Pods {
         self.told.retain(|id, _| wanted(id));
         let idle = |spare: &Spare| spare.used.is_some_and(|at| at.elapsed() > SPARE_IDLE);
         self.spares.retain(|id, spare| wanted(id) && !idle(spare));
+        // (A record of a pod this node never took back is not in `made`: it goes with the others.)
+        let records = self.records_dir();
+        sweep_records(&records, &wanted);
         self.made.retain(|id, pod| {
             let kept = wanted(id);
             if !kept {
                 self.docker_clients.update(pod.number, &pod.owner, false);
                 forget(&pod.dir);
-                let _ = std::fs::remove_file(Path::new(RECORDS).join(id));
+                let _ = std::fs::remove_file(records.join(id));
                 // (What of it lingers still goes nowhere: `release` leaves that rule.)
                 if pod.exit.is_some()
                     && let Err(e) = kith_mesh::exit::release(&kith_mesh::exit::link(pod.number))
@@ -375,7 +403,7 @@ impl Pods {
             return Ok(());
         }
         let failed = |e: &dyn std::fmt::Display| format!("taking back the pod {id}'s network: {e}");
-        let record = std::fs::read_to_string(Path::new(RECORDS).join(id)).map_err(|e| failed(&e))?;
+        let record = std::fs::read_to_string(self.records_dir().join(id)).map_err(|e| failed(&e))?;
         let words: Vec<&str> = record.split_whitespace().collect();
         let [number, exit, address] = words[..] else {
             return Err(failed(&"its record is not whole"));
@@ -1210,6 +1238,16 @@ fn admitted(shared: &Shared, workload: &str, port: u16, from: IpAddr) -> bool {
     crate::services::admits(&state.store, workload, None, from, port)
 }
 
+/// Removes each record in `dir` whose pod `wanted` does not name (a record is the pod's word, as
+/// the node took it, for a kithd that starts again: one of a pod let go is not wanted).
+fn sweep_records(dir: &Path, wanted: &dyn Fn(&str) -> bool) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !wanted(&entry.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Pass each connection to `at` on to `to` through a socket `to_pod` makes, each given
 /// `first`, then `idle` (see [`FIRST`]), and room of `node`'s past the port's own. A connection
 /// `admit` refuses is closed at once, as one no pod has.
@@ -1267,43 +1305,60 @@ async fn connections(
 
 /// Pass bytes both ways between `a` and `b`, and each one's end to the other, until both
 /// have ended, one fails, or nothing has passed for `first` (before any byte has), then `idle`.
-async fn pass(mut a: TcpStream, mut b: TcpStream, first: std::time::Duration, idle: std::time::Duration) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut a_read, mut a_write) = a.split();
-    let (mut b_read, mut b_write) = b.split();
-    let (mut a_open, mut b_open) = (true, true);
-    let (mut of_a, mut of_b) = (vec![0; 16 << 10], vec![0; 16 << 10]);
-    let mut quiet = first;
-    while a_open || b_open {
-        let read = tokio::time::timeout(quiet, async {
+/// Each way runs on its own, so a way whose receiver is slow (or waits on the other way) does not
+/// hold the other back; the idle time is counted from the last byte that moved either way.
+async fn pass(a: TcpStream, b: TcpStream, first: std::time::Duration, idle: std::time::Duration) {
+    let begun = tokio::time::Instant::now();
+    let (a_read, a_write) = a.into_split();
+    let (b_read, b_write) = b.into_split();
+    // (When a byte last moved, either way, `None` until one has. Each move is sent to the idle watch
+    // below, which must hear of it: one that slept to the deadline of an earlier move would end a
+    // connection that is still moving.)
+    let (moved, _) = tokio::sync::watch::channel(None::<tokio::time::Instant>);
+    let both = async { tokio::try_join!(way(a_read, b_write, &moved, idle), way(b_read, a_write, &moved, idle),) };
+    let quiet = async {
+        let mut moves = moved.subscribe();
+        loop {
+            let last = *moves.borrow_and_update();
+            let until = match last {
+                Some(at) => at + idle,
+                None => begun + first,
+            };
+            if tokio::time::Instant::now() >= until {
+                return;
+            }
             tokio::select! {
-                read = a_read.read(&mut of_a), if a_open => (true, read),
-                read = b_read.read(&mut of_b), if b_open => (false, read),
+                _ = tokio::time::sleep_until(until) => {}
+                _ = moves.changed() => {}
             }
-        });
-        let Ok((from_a, read)) = read.await else {
-            return;
-        };
-        let (buffer, write, open) = match from_a {
-            true => (&of_a, &mut b_write, &mut a_open),
-            false => (&of_b, &mut a_write, &mut b_open),
-        };
-        let passed = match read {
-            Ok(0) => {
-                *open = false;
-                write.shutdown().await
-            }
-            Ok(length) => {
-                quiet = idle;
-                tokio::time::timeout(idle, write.write_all(&buffer[..length]))
-                    .await
-                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-            }
-            Err(e) => Err(e),
-        };
-        if passed.is_err() {
-            return;
         }
+    };
+    tokio::select! {
+        _ = both => {}
+        _ = quiet => {}
+    }
+}
+
+/// One way of [`pass`]: what `from` reads goes to `to`, until `from` ends (then `to` is shut for
+/// writing), noting in `moved` each time a byte moves.
+async fn way(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    moved: &tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    idle: std::time::Duration,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buffer = vec![0; 16 << 10];
+    loop {
+        let length = from.read(&mut buffer).await?;
+        if length == 0 {
+            return to.shutdown().await;
+        }
+        moved.send_replace(Some(tokio::time::Instant::now()));
+        tokio::time::timeout(idle, to.write_all(&buffer[..length]))
+            .await
+            .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))?;
+        moved.send_replace(Some(tokio::time::Instant::now()));
     }
 }
 
@@ -1611,7 +1666,7 @@ mod tests {
     /// Only the IPv4 address of a pod made here is a pod's: another address of the range is not.
     #[test]
     fn serves4_is_the_made_pods_addresses_only() {
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.made.insert("a".into(), pod("Workload/default/web", 2, None));
         let (served, other) = (range().address(2), range().address(3));
         assert!(pods.serves4(served));
@@ -1630,7 +1685,7 @@ mod tests {
             to: vec![],
             ports: vec![port],
         };
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.made.insert("a".into(), pod("Workload/default/web", 2, None));
         pods.made.insert("b".into(), pod("Workload/default/web", 3, None));
         pods.made
@@ -1691,7 +1746,7 @@ mod tests {
     /// has no pod for once the old one goes (a relay that enters it is refused, and drops all).
     #[test]
     fn a_rolled_replicas_port_is_relayed_to_its_live_pod() {
-        let mut pods = Pods::default();
+        let mut pods = test_pods();
         pods.pretend("web-0b", Path::new("/nonexistent"));
         pods.set_live(BTreeMap::from([("web-0".to_string(), "web-0b".to_string())]));
         let asked = vec![(
@@ -2259,6 +2314,108 @@ mod tests {
         other_relay.abort();
     }
 
+    /// A pod that answers each buffer it reads with two copies, and blocks on writing them, while the
+    /// client keeps sending: the replies pile up on the pod's side until the pod stops reading, so a
+    /// relay that waits on its write to the pod before it reads the pod's side never gets to read
+    /// it. Both ways must go at once, so all of it comes back.
+    #[tokio::test]
+    async fn a_busy_connection_passes_both_ways_at_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const TOTAL: usize = 64 << 20;
+        let pod = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pod_at = pod.local_addr().unwrap();
+        let answering = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = pod.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 16 << 10];
+                    while let Ok(length) = stream.read(&mut buffer).await {
+                        if length == 0 || stream.write_all(&buffer[..length]).await.is_err() {
+                            break;
+                        }
+                        if stream.write_all(&buffer[..length]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let at = listener.local_addr().unwrap();
+        drop(listener);
+        let relay = tokio::spawn(connections(
+            at,
+            pod_at,
+            (FIRST, IDLE),
+            node(1),
+            TcpSocket::new_v4,
+            |_| true,
+            watch::channel(0).1,
+        ));
+        let (mut read, mut write) = connected(at).await.into_split();
+        let sending = tokio::spawn(async move {
+            let chunk = vec![7; 64 << 10];
+            for _ in 0..TOTAL / chunk.len() {
+                write.write_all(&chunk).await.unwrap();
+            }
+            write
+        });
+        let reading = async {
+            let mut got = 0;
+            let mut buffer = vec![0; 64 << 10];
+            while got < 2 * TOTAL {
+                match read.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(length) => got += length,
+                }
+            }
+            got
+        };
+        let got = tokio::time::timeout(std::time::Duration::from_secs(20), reading).await;
+        relay.abort();
+        answering.abort();
+        sending.abort();
+        assert_eq!(
+            got.expect("the relay stalled: the pod's replies and the client's send wait on each other"),
+            2 * TOTAL
+        );
+    }
+
+    /// A client that has finished sending is ended for writing only: what the pod answers still comes back.
+    #[tokio::test]
+    async fn a_half_closed_connection_still_gets_its_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (at, relay) = tcp_relay(FIRST, IDLE, node(1)).await;
+        let mut stream = connected(at).await;
+        stream.write_all(b"last words").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+        relay.abort();
+        read.expect("the half-closed connection hung").unwrap();
+        assert_eq!(answer, b"last words");
+    }
+
+    /// The record sweep removes the records of the pods not wanted (one never taken back too), and
+    /// no other file: a record of a wanted pod stays for a kithd that starts again.
+    #[test]
+    fn sweep_records_removes_only_the_records_of_unwanted_pods() {
+        let dir = std::env::temp_dir().join(format!("kith-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for id in ["kept", "let-go", "never-taken"] {
+            std::fs::write(dir.join(id), "1 - 10.0.0.1").unwrap();
+        }
+        std::fs::create_dir(dir.join("a-directory")).unwrap();
+        sweep_records(&dir, &|id| id == "kept" || id == "a-directory");
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["a-directory", "kept"]);
+    }
+
     /// A root part that, while it makes sockets in the pod's namespace, has the pod let go
     /// and made again under the same id (a new namespace): what a request in flight meets.
     struct Remakes<'a>(&'a std::sync::Mutex<Pods>, &'a Path);
@@ -2328,7 +2485,7 @@ mod tests {
     #[test]
     fn sockets_made_for_a_pod_let_go_meanwhile_are_not_the_new_pods() {
         let state = std::env::temp_dir().join("kith-pods-remade");
-        let pods = std::sync::Mutex::new(Pods::default());
+        let pods = std::sync::Mutex::new(test_pods());
         pods.lock().unwrap().pretend("w_a_b_0", &state);
         let root = Remakes(&pods, &state);
         let taken = take(&root, &pods, "w_a_b_0", false);
@@ -2372,7 +2529,7 @@ mod tests {
     async fn connect_made_refuses_a_pod_that_is_not_made_and_does_not_fall_back_to_the_loopback() {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let pods = std::sync::Mutex::new(Pods::default());
+        let pods = std::sync::Mutex::new(test_pods());
         let refused = connect_made(&pods, "w_a_b_0", port).await.unwrap_err();
         assert!(refused.to_string().contains("no network"), "{refused}");
         assert!(

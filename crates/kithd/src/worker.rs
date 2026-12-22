@@ -18,6 +18,44 @@ pub const MADE_ON: &str = "kith.dev/made-on";
 use crate::blobs::{BACKUP, IMAGE, MADE_BY};
 const DISCOVERED: &str = "kith.dev/discovered";
 
+// (What a report may say of a unit: `hostUsers` is whether a container keeps the node's users, which
+// the node says of its own unit; `gen` is which generation of a replica it is, the second where a
+// rolling update started it beside the old; `pull` is how far the pull of its image is, said while it
+// goes on; `restarted` is when a `kubectl delete` restarted the replica, in seconds. A stored unit's
+// `node` is not in it.)
+pub(crate) const UNIT: [&str; 13] = [
+    "pull",
+    "gen",
+    "name",
+    "replica",
+    "state",
+    "ready",
+    "restarts",
+    "revision",
+    "exitCode",
+    "message",
+    "address",
+    "hostUsers",
+    "restarted",
+];
+
+/// The kinds the write handlers of a worker take (`patch`, `status`, `report`, `apply` and `delete`
+/// below): the ones `own_writes::CLASSES` marks as a control node's own (a test holds the two equal).
+#[cfg(test)]
+pub(crate) const WRITES: &[&str] = &[
+    "Node",
+    "Workload",
+    "NodeWorkload",
+    "Job",
+    "Volume",
+    "Blob",
+    "Backup",
+    "Image",
+    "Seat",
+    "Device",
+    "NodeKey",
+];
+
 /// Who sent the write, as the node that checks it knows them.
 pub struct Worker<'a> {
     /// The name in its certificate.
@@ -735,7 +773,17 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     }
     // (A NodeWorkload's copies too: the scheduler gives each node it selects a number.)
     let placed = live.status.as_ref().and_then(|status| status["nodes"].as_object());
+    // (A Job is placed as one replica, `0`, on the one node that runs all its runs: that node reports
+    // runs 0 up to its `completions`, and only those, as the controller numbers them.)
+    let completions = live.spec["completions"].as_u64().unwrap_or(1);
     let given = |unit: &Value| {
+        if live.kind == "Job" {
+            let run = unit["replica"].as_u64();
+            let runs_on_it = placed
+                .and_then(|placed| placed.get("0"))
+                .is_some_and(|node| node == who.name);
+            return runs_on_it && run.is_some_and(|run| run < completions);
+        }
         let replica = unit["replica"].as_u64().map(|replica| replica.to_string());
         replica.is_some_and(|replica| {
             placed.is_some_and(|placed| placed.get(&replica).is_some_and(|node| node == who.name))
@@ -752,25 +800,6 @@ pub(crate) fn report(store: &Store, who: &Worker, key: &str, said: Option<Value>
     };
     let units = said.remove("containers");
     let units: Vec<Value> = units.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
-    // (`hostUsers`: whether a container keeps the node's users, which the node says of its own unit.)
-    // (`gen`: which generation of a replica it is, the second where a rolling update started it beside the old.)
-    // (`pull`: how far the pull of its image is, which the node says while it goes on.)
-    // (`restarted`: when a `kubectl delete` restarted the replica, in seconds: the controller's.)
-    const UNIT: [&str; 13] = [
-        "pull",
-        "gen",
-        "name",
-        "replica",
-        "state",
-        "ready",
-        "restarts",
-        "revision",
-        "exitCode",
-        "message",
-        "address",
-        "hostUsers",
-        "restarted",
-    ];
     for unit in &units {
         match unit.as_object() {
             Some(unit) => {
@@ -2567,5 +2596,88 @@ spec: { volume: there, every: 1d }
             statuses: vec![("NodeKey/w".into(), Some(said))],
         };
         assert!(try_as(&store, "w", all).is_ok());
+    }
+
+    /// A Job with `completions: 3` is placed as one unit, on `w` (`nodes` says {"0": "w"}): every run
+    /// `w` reports below `completions` is kept, since each run of a Job is the one node's to say
+    /// (runs 1 and 2 were dropped, and the report was sent again on every pass). A run past
+    /// `completions` is not kept.
+    #[test]
+    fn a_job_keeps_every_run_its_node_reports_below_its_completions() {
+        let mut store = store();
+        let job: Resource = serde_json::from_value(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Job", "metadata": { "name": "many" },
+            "spec": { "completions": 3, "template": { "containers": [{ "name": "run", "image": "img" }] } },
+        }))
+        .unwrap();
+        store.apply(job).unwrap();
+        store
+            .set_status(
+                "Job/default/many",
+                Some(json!({ "nodes": { "0": "w" }, "state": "running" })),
+            )
+            .unwrap();
+        let said = json!({
+            "state": "running",
+            "containers": [unit(0, json!({})), unit(1, json!({})), unit(2, json!({})), unit(3, json!({}))],
+        });
+        let taken = reported(try_as(&store, "w", report_of("w", "Job/default/many", said)).unwrap()).unwrap();
+        assert_eq!(
+            taken["containers"],
+            json!([unit(0, json!({})), unit(1, json!({})), unit(2, json!({}))])
+        );
+    }
+
+    /// The kinds a worker may write, by any of its five write handlers (`WRITES`), and no other
+    /// kind: for every kind kith knows that is not in `WRITES`, each handler (patch, status, report,
+    /// apply, delete), reached through admission (`checked`), refuses a write of a resource of that
+    /// kind the store holds (T-1410).
+    #[test]
+    fn a_worker_writes_no_kind_outside_writes_by_any_of_its_handlers() {
+        let mut missing = Vec::new();
+        for info in kith_api::KINDS.iter().filter(|info| !WRITES.contains(&info.kind)) {
+            let metadata = match info.namespaced {
+                true => json!({ "name": "x", "namespace": "default" }),
+                false => json!({ "name": "x" }),
+            };
+            let shaped = json!({
+                "apiVersion": "kith.dev/v1", "kind": info.kind, "metadata": metadata, "spec": {},
+            });
+            let resource: Resource = serde_json::from_value(shaped).unwrap();
+            let key = resource.key();
+            // (Held as given, as a view keeps what the leader checked: a kind's spec needs no more than
+            // a valid one here.)
+            let mut store = Store::default();
+            store.put(resource.clone());
+            if store.get(&key).is_none() {
+                missing.push(info.kind);
+                continue;
+            }
+            let commands = [
+                Command::Patch {
+                    statuses: vec![(key.clone(), Map::from_iter([("state".to_string(), json!("x"))]))],
+                },
+                Command::Status {
+                    statuses: vec![(key.clone(), Some(json!({ "state": "x" })))],
+                },
+                Command::Report {
+                    node: "w".into(),
+                    statuses: vec![(key.clone(), Some(json!({ "containers": [] })))],
+                },
+                Command::Apply {
+                    resources: vec![resource],
+                    at: 0,
+                },
+                Command::Delete { key: key.clone() },
+            ];
+            for command in commands {
+                let said = format!("{command:?}");
+                assert!(try_as(&store, "w", command).is_err(), "{}: {said}", info.kind);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "kinds the store holds no test resource of: {missing:#?}"
+        );
     }
 }

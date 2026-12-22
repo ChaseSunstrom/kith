@@ -40,6 +40,8 @@ use tokio::sync::watch;
 
 /// On how many nodes, when the Blob does not say.
 pub(crate) const COPIES: usize = 2;
+/// How many blob copies a node runs at once.
+const FETCHES: usize = 3;
 /// How often a node looks at what it should hold.
 const ROUND: Duration = Duration::from_secs(3);
 /// A node not heard from for this long is not given blobs to hold.
@@ -474,9 +476,8 @@ async fn copying_task(
     tell: watch::Sender<Option<Result<(), String>>>,
     copying: Copying,
 ) {
-    // ponytail: QUIET bounds each chunk, not the copy: a node that trickles bytes holds it as
-    // long as it trickles, with nobody waiting; a whole-copy deadline is the fix if that happens.
-    // (A caller that finds the copy under way waits on it, and its own `from` is not asked.)
+    // (QUIET bounds each chunk, and RATE_FLOOR the copy's pace: a source that trickles bytes gives its
+    // slot up. A caller that finds the copy under way waits on it, and its own `from` is not asked.)
     let mut answer = Err(format!("no node says it holds blob {name}"));
     for (node, address) in from {
         answer = fetch(&client, &address, &name, &dir)
@@ -542,46 +543,225 @@ async fn fetch(client: &reqwest::Client, contact: &Contact, name: &str, dir: &Pa
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?;
     let mut incoming = Incoming::new(dir).map_err(|e| e.to_string())?;
+    let mut pace = Pace::new(tokio::time::Instant::now());
+    let mut got = 0u64;
     loop {
         let chunk = tokio::time::timeout(QUIET, answer.chunk()).await.map_err(slow)?;
         let Some(chunk) = chunk.map_err(|e| e.to_string())? else {
             break;
         };
         incoming.write(&chunk).map_err(|e| e.to_string())?;
+        got += chunk.len() as u64;
+        pace.check(tokio::time::Instant::now(), got)?;
     }
     incoming.keep(Some(name)).map(drop)
 }
 
-/// Fetch at most three blobs at once. Each still shares its in-flight copy
-/// with other readers. A bad source does not stop the rest of the round.
+/// Starts the copy of blob `name` as a task of `copies`, from the nodes of `from` that have an
+/// address. Each still shares its in-flight copy with other readers; a bad source ends only its
+/// own task, and the rounds go on.
+fn start_copy(
+    copies: &mut tokio::task::JoinSet<Result<(), String>>,
+    client: &reqwest::Client,
+    dir: &Path,
+    addresses: &BTreeMap<String, Contact>,
+    name: String,
+    from: Vec<String>,
+) -> tokio::task::Id {
+    let from: Vec<(String, Contact)> = from
+        .into_iter()
+        .filter_map(|node| {
+            let contact = addresses.get(&node)?.clone();
+            Some((node, contact))
+        })
+        .collect();
+    let (client, dir) = (client.clone(), dir.to_path_buf());
+    copies
+        .spawn(async move {
+            if from.is_empty() {
+                return Ok(());
+            }
+            copied(&client, &dir, &name, from).await
+        })
+        .id()
+}
+
+/// A copy's end: the blob copied, or why it was not.
+type CopyEnd = Result<(), String>;
+
+/// The blob copies a node runs, shared by `run` and the tests. At most `FETCHES` at once, each name
+/// once. A round gives the list of what it wants (in name order) and the slots take names from it as
+/// they free: the first name after the last one started, wrapping round. A name whose copy has ended
+/// (failed, or copied, or found already held) is not started again until the next round: a dead source
+/// is tried once per round, and a copy that is quick cannot make the round spin, nor keep the names
+/// behind it from their slots.
+#[derive(Default)]
+struct Copies {
+    tasks: tokio::task::JoinSet<CopyEnd>,
+    flying: BTreeMap<tokio::task::Id, String>,
+    list: Vec<(String, Vec<String>)>,
+    last: Option<String>,
+    done: BTreeSet<String>,
+}
+
+impl Copies {
+    /// Takes a round's list, and forgets which names ended in the last round. Starts nothing.
+    fn set_round(&mut self, list: Vec<(String, Vec<String>)>) {
+        self.list = list;
+        self.done.clear();
+    }
+
+    /// Takes a round's list, and starts what the free slots allow (the tests read a round whole; `run`
+    /// calls `set_round` and `start_copies`).
+    #[cfg(test)]
+    fn round(
+        &mut self,
+        list: Vec<(String, Vec<String>)>,
+        start: &mut impl FnMut(&mut tokio::task::JoinSet<CopyEnd>, String, Vec<String>) -> tokio::task::Id,
+    ) {
+        self.set_round(list);
+        self.refill(start);
+    }
+
+    /// Starts the names of the list that the free slots allow, from the first after the last one started.
+    fn refill(
+        &mut self,
+        start: &mut impl FnMut(&mut tokio::task::JoinSet<CopyEnd>, String, Vec<String>) -> tokio::task::Id,
+    ) {
+        // (The list is in name order, so the first name after the last one started is found by search.)
+        let n = self.list.len();
+        let from = match &self.last {
+            Some(last) => self.list.partition_point(|(name, _)| name <= last),
+            None => 0,
+        };
+        for index in (from..n).chain(0..from) {
+            if self.flying.len() >= FETCHES {
+                break;
+            }
+            let (name, holders) = &self.list[index];
+            if self.done.contains(name) || self.flying.values().any(|copying| copying == name) {
+                continue;
+            }
+            let id = start(&mut self.tasks, name.clone(), holders.clone());
+            self.flying.insert(id, name.clone());
+            self.last = Some(name.clone());
+        }
+    }
+
+    /// Takes an ended copy off the slots, and says why it failed, if it did.
+    fn ended(&mut self, ended: Result<(tokio::task::Id, CopyEnd), tokio::task::JoinError>) -> Option<String> {
+        let (name, why) = match ended {
+            Ok((id, answer)) => (self.flying.remove(&id), answer.err()),
+            Err(e) => (self.flying.remove(&e.id()), Some(e.to_string())),
+        };
+        if let Some(name) = name {
+            self.done.insert(name);
+        }
+        why
+    }
+}
+
+/// Runs one round's copies to their end, through `Copies`, and says the last error: the tests read a
+/// round's copies whole. `run` takes them as they end, across rounds.
+#[cfg(test)]
 async fn fetch_many(
     client: &reqwest::Client,
     dir: &Path,
     addresses: &BTreeMap<String, Contact>,
     fetches: Vec<(String, Vec<String>)>,
 ) -> String {
-    let mut copies = futures_util::stream::iter(fetches)
-        .map(|(name, from)| async move {
-            let from: Vec<_> = from
-                .into_iter()
-                .filter_map(|node| {
-                    let address = addresses.get(&node)?;
-                    Some((node, address.clone()))
-                })
-                .collect();
-            if from.is_empty() {
-                return Ok(());
-            }
-            copied(client, dir, &name, from).await
-        })
-        .buffer_unordered(3);
+    let mut copies = Copies::default();
+    let mut start =
+        |tasks: &mut tokio::task::JoinSet<CopyEnd>, name, from| start_copy(tasks, client, dir, addresses, name, from);
     let mut saying = String::new();
-    while let Some(result) = copies.next().await {
-        if let Err(e) = result {
-            saying = e;
+    copies.round(fetches, &mut start);
+    while let Some(ended) = copies.tasks.join_next_with_id().await {
+        if let Some(why) = copies.ended(ended) {
+            saying = why;
         }
+        copies.refill(&mut start);
     }
     saying
+}
+
+/// Starts the copies that the free slots of `copies` allow, from this node's client; none in agent
+/// mode, which has no cluster to copy from.
+fn start_copies(copies: &mut Copies, shared: &Shared, dir: &Path, peers: &BTreeMap<String, Contact>) {
+    if let Some(cluster) = &shared.cluster {
+        copies.refill(&mut |tasks, name, from| start_copy(tasks, &cluster.client, dir, peers, name, from));
+    }
+}
+
+/// The fetches with the holders that are `silent` taken out; a fetch with none left is not made.
+fn without_silent(fetches: Vec<(String, Vec<String>)>, silent: &[&str]) -> Vec<(String, Vec<String>)> {
+    fetches
+        .into_iter()
+        .filter_map(|(name, from)| {
+            let from: Vec<String> = from
+                .into_iter()
+                .filter(|node| !silent.contains(&node.as_str()))
+                .collect();
+            (!from.is_empty()).then_some((name, from))
+        })
+        .collect()
+}
+
+/// The least a copy may move: `RATE_FLOOR` bytes a second, measured over each `RATE_WINDOW`. A copy
+/// that moves less than that in a window is given up. So a copy over a slow line takes as long as it
+/// takes and finishes (a 60 GB blob over 20 Mbit/s moves about 750 MB a window), and a source that
+/// trickles bytes gives up its slot.
+const RATE_FLOOR: u64 = 64 << 10;
+const RATE_WINDOW: Duration = Duration::from_secs(300);
+
+/// Measures a copy's bytes window by window, against `RATE_FLOOR`.
+struct Pace {
+    since: tokio::time::Instant,
+    at: u64,
+}
+
+impl Pace {
+    fn new(now: tokio::time::Instant) -> Pace {
+        Pace { since: now, at: 0 }
+    }
+
+    /// With `got` bytes of the copy by `now`: an error if the window that has ended moved less than the
+    /// floor, and otherwise the next window starts here.
+    fn check(&mut self, now: tokio::time::Instant, got: u64) -> Result<(), String> {
+        if now.duration_since(self.since) < RATE_WINDOW {
+            return Ok(());
+        }
+        let moved = got - self.at;
+        let floor = RATE_FLOOR * RATE_WINDOW.as_secs();
+        if moved < floor {
+            return Err(format!(
+                "moved {moved} bytes in {} s, under {RATE_FLOOR} bytes a second",
+                RATE_WINDOW.as_secs()
+            ));
+        }
+        self.since = now;
+        self.at = got;
+        Ok(())
+    }
+}
+
+/// What the loop of `run` waits for.
+enum Wake {
+    /// The round is due.
+    Round,
+    /// A copy ended.
+    Ended(Result<(tokio::task::Id, CopyEnd), tokio::task::JoinError>),
+    /// The node stops.
+    Stopped,
+}
+
+/// Waits until the round is due at `round_at`, a copy ends, or the node stops. A copy ending does not
+/// move the round: a run of short copies must not hold back the status, the scrub and the removals.
+async fn wake(copies: &mut Copies, round_at: tokio::time::Instant, stopping: &mut watch::Receiver<bool>) -> Wake {
+    tokio::select! {
+        _ = tokio::time::sleep_until(round_at) => Wake::Round,
+        Some(ended) = copies.tasks.join_next_with_id(), if !copies.tasks.is_empty() => Wake::Ended(ended),
+        _ = stopping.changed() => Wake::Stopped,
+    }
 }
 
 /// Keeps what this node should hold, lets go of what it need not, and says which it has.
@@ -591,10 +771,24 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let mut scrub = Scrub::default();
     // The blobs a Blob has named since this kithd started.
     let mut named_once: BTreeSet<String> = BTreeSet::new();
+    // The copies in flight, kept across rounds (see `Copies`). The holders of the round's list, for
+    // a slot that frees between rounds; and what those copies said since the last round.
+    let mut copies = Copies::default();
+    let mut peers: BTreeMap<String, Contact> = BTreeMap::new();
+    // The last copy error, kept until a copy succeeds or nothing is wanted: a holder that stalls is said once.
+    let mut pending = String::new();
+    // When the next round is due. It is set when a round runs, and copies ending do not move it.
+    let mut round_at = tokio::time::Instant::now() + ROUND;
     loop {
-        tokio::select! {
-            _ = tokio::time::sleep(ROUND) => {}
-            _ = stopping.changed() => return,
+        match wake(&mut copies, round_at, &mut stopping).await {
+            Wake::Stopped => return,
+            // (A slot is refilled as soon as its copy ends, not once per round.)
+            Wake::Ended(ended) => {
+                pending = copies.ended(ended).unwrap_or_default();
+                start_copies(&mut copies, &shared, &dir, &peers);
+                continue;
+            }
+            Wake::Round => round_at = tokio::time::Instant::now() + ROUND,
         }
         let (wants, addresses, workers) = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -617,6 +811,8 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             eprintln!("kithd: checking a stored blob: {e}");
         }
         if wants.is_empty() && have.is_empty() && others.is_empty() {
+            // (Nothing is wanted: the copies still in flight are not refilled from a list no Blob names.)
+            copies.set_round(Vec::new());
             continue;
         }
         let here = |node: &&str| shared.members.lost_for(node, now).is_some_and(|gone| gone < AWAY);
@@ -626,14 +822,28 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         }
         live.retain(|node| !workers.contains(*node));
         let (fetches, removes) = plan(&wants, &have, &me, &live);
+        // (Holders heard from and silent for AWAY are not asked: each costs a failed call a round.)
+        let silent: Vec<&str> = addresses
+            .keys()
+            .map(String::as_str)
+            .filter(|node: &&str| shared.members.lost_for(node, now).is_some_and(|gone| gone >= AWAY))
+            .collect();
+        let fetches = without_silent(fetches, &silent);
         // (Let go of at once: what the nodes said of themselves is as fresh as it gets.)
         for name in removes {
             let _ = std::fs::remove_file(dir.join(name));
         }
-        let mut saying = match &shared.cluster {
-            Some(cluster) => fetch_many(&cluster.client, &dir, &addresses, fetches).await,
-            None => String::new(),
-        };
+        // (What the copies that ended since the last round said. A copy still going says nothing yet,
+        // and does not hold the round: what this node holds is said at each round meanwhile.)
+        if fetches.is_empty() {
+            pending.clear();
+        }
+        let mut saying = pending.clone();
+        if shared.cluster.is_some() {
+            peers = addresses.clone();
+            copies.set_round(fetches);
+            start_copies(&mut copies, &shared, &dir, &peers);
+        }
         // Read again, and nothing awaited from here to the removals: a Blob put while this
         // node was fetching is seen, and so is what the others said meanwhile.
         let wants = self::wants(&shared.store.lock().expect("a handler panicked holding the store").store);
@@ -1815,5 +2025,192 @@ mod tests {
             "the later caller did not ask again"
         );
         let _ = std::fs::remove_dir_all(dir(&shared));
+    }
+
+    /// A copy that stalls does not hold up the node's round: the round ends with the node's stop
+    /// while the copy waits on its second half, where the round used to wait for the copy itself.
+    #[tokio::test]
+    async fn a_slow_copy_does_not_hold_up_stopping_the_node() {
+        let (shared, first, holder) = copier("copy-stop-meanwhile").await;
+        let dir = dir(&shared);
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), stopping));
+        tokio::time::timeout(Duration::from_secs(30), holder.started.notified())
+            .await
+            .expect("the copy of the first blob began");
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), looping)
+            .await
+            .expect("the round ends with the node's stop, not with the copy")
+            .unwrap();
+        assert!(!dir.join(&first).exists(), "the slow copy has not ended");
+        holder.gate.send_replace(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A copy task that never ends the way the test lets it: the one `start` makes for a name that
+    /// is dead (it fails at once) or good (it is copied). Each name it starts is logged.
+    fn fake_start(
+        started: &std::cell::RefCell<Vec<String>>,
+    ) -> impl FnMut(&mut tokio::task::JoinSet<Result<(), String>>, String, Vec<String>) -> tokio::task::Id + '_ {
+        move |tasks, name, _from| {
+            started.borrow_mut().push(name.clone());
+            let dead = name.starts_with('d');
+            tasks
+                .spawn(async move {
+                    if dead {
+                        Err(format!("{name} has no live holder"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .id()
+        }
+    }
+
+    fn round_of(names: &[&str]) -> Vec<(String, Vec<String>)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), vec!["b".to_string()]))
+            .collect()
+    }
+
+    /// Three blobs that cannot be fetched come first in name order, a good one behind them: the good
+    /// one takes the first slot a dead one leaves, and the dead ones are not tried again in the same
+    /// round, nor is the list walked again from its first name.
+    #[tokio::test]
+    async fn three_dead_sources_do_not_keep_a_good_blob_from_its_slot() {
+        let started = std::cell::RefCell::new(Vec::new());
+        let mut start = fake_start(&started);
+        let mut copies = Copies::default();
+        copies.round(round_of(&["d1", "d2", "d3", "g"]), &mut start);
+        assert_eq!(*started.borrow(), ["d1", "d2", "d3"]);
+        let ended = copies.tasks.join_next_with_id().await.expect("a copy ends");
+        assert_eq!(copies.ended(ended).as_deref(), Some("d1 has no live holder"));
+        copies.refill(&mut start);
+        assert_eq!(
+            started.borrow()[3],
+            "g",
+            "the slot a dead blob freed takes the good one at once"
+        );
+        while let Some(ended) = copies.tasks.join_next_with_id().await {
+            copies.ended(ended);
+            copies.refill(&mut start);
+        }
+        assert_eq!(
+            *started.borrow(),
+            ["d1", "d2", "d3", "g"],
+            "a failed name waits for the next round"
+        );
+        // The next round tries the dead ones again, once each.
+        copies.round(round_of(&["d1", "d2", "d3", "g"]), &mut start);
+        assert_eq!(started.borrow()[4..], ["d1", "d2", "d3"]);
+    }
+
+    /// A name whose copy ended, Ok or not, is not started again in the same round: a copy that is
+    /// quick (a blob already held) must not come round again as the slots free, which would spin
+    /// for ever. The loop is bounded here, so that such a spin fails the test instead of hanging it.
+    #[tokio::test]
+    async fn a_name_whose_copy_ended_is_not_started_again_in_its_round() {
+        let started = std::cell::RefCell::new(Vec::new());
+        let mut start = fake_start(&started);
+        let mut copies = Copies::default();
+        copies.round(round_of(&["g1", "g2", "g3", "g4", "d1"]), &mut start);
+        let mut ends = 0;
+        while let Some(ended) = copies.tasks.join_next_with_id().await {
+            ends += 1;
+            assert!(
+                ends <= 5,
+                "the copies of one round did not stop at the round's end: {:?}",
+                started.borrow()
+            );
+            copies.ended(ended);
+            copies.refill(&mut start);
+        }
+        let mut names = started.borrow().clone();
+        names.sort();
+        assert_eq!(
+            names,
+            ["d1", "g1", "g2", "g3", "g4"],
+            "each name is started once in the round"
+        );
+    }
+
+    /// A copy moving the floor in each window goes on, however long it takes (a slow line finishes);
+    /// one that moves less than the floor in a window is given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_is_given_up_only_when_it_moves_under_the_floor_in_a_window() {
+        let mut pace = Pace::new(tokio::time::Instant::now());
+        let window = RATE_FLOOR * RATE_WINDOW.as_secs();
+        tokio::time::advance(RATE_WINDOW).await;
+        assert!(
+            pace.check(tokio::time::Instant::now(), window).is_ok(),
+            "a window at the floor"
+        );
+        tokio::time::advance(RATE_WINDOW).await;
+        assert!(
+            pace.check(tokio::time::Instant::now(), window + 1000).is_err(),
+            "a trickle is given up"
+        );
+        // A 60 GB blob over 20 Mbit/s moves 2.5 MB a second, so 750 MB a window: far above the floor.
+        assert!(20_000_000 / 8 * RATE_WINDOW.as_secs() > window);
+    }
+
+    /// The copies end every second, three at a time, and the rounds still come every ROUND: a copy
+    /// ending does not restart the round's wait. (The loop is bounded, so a round that never comes
+    /// fails the test rather than hanging it.)
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_ends_every_second_does_not_hold_the_rounds_off() {
+        let mut start = |tasks: &mut tokio::task::JoinSet<CopyEnd>, _name: String, _from: Vec<String>| {
+            tasks
+                .spawn(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(())
+                })
+                .id()
+        };
+        let mut copies = Copies::default();
+        let names: Vec<(String, Vec<String>)> = (0..60).map(|n| (format!("{n:062}"), Vec::new())).collect();
+        copies.round(names, &mut start);
+        let (_keep, mut stopping) = watch::channel(false);
+        let begun = tokio::time::Instant::now();
+        let mut round_at = begun + ROUND;
+        let (mut rounds, mut ends) = (0, 0);
+        while rounds < 3 {
+            ends += 1;
+            assert!(ends <= 1000, "no round came in 1000 copy ends");
+            match wake(&mut copies, round_at, &mut stopping).await {
+                Wake::Round => {
+                    rounds += 1;
+                    round_at = tokio::time::Instant::now() + ROUND;
+                }
+                Wake::Ended(ended) => {
+                    copies.ended(ended);
+                    copies.refill(&mut start);
+                }
+                Wake::Stopped => panic!("the node did not stop"),
+            }
+        }
+        assert!(
+            begun.elapsed() <= ROUND * 3 + Duration::from_millis(100),
+            "three rounds took {:?}",
+            begun.elapsed()
+        );
+    }
+
+    /// A holder heard from and silent for AWAY is not asked for a blob, and is never a reason to ask
+    /// nothing: the fetch keeps the holders that are not silent. A holder not heard from yet is asked.
+    #[test]
+    fn a_fetch_is_not_offered_to_a_holder_silent_for_good() {
+        let fetch = vec![(
+            "a".repeat(62),
+            vec!["dead".to_string(), "live".to_string(), "unheard".to_string()],
+        )];
+        let silent = ["dead"];
+        assert_eq!(
+            without_silent(fetch.clone(), &silent),
+            [("a".repeat(62), vec!["live".to_string(), "unheard".to_string()])]
+        );
+        assert!(without_silent(fetch, &["dead", "live", "unheard"]).is_empty());
     }
 }
