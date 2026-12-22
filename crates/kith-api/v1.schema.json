@@ -3428,7 +3428,7 @@
             "boolean",
             "null"
           ],
-          "description": "Reached at the same port of its node's own addresses too: kithd listens there\nand passes each connection (or each datagram) on to the pod. Only in a `pod`,\nand only ports from 1024."
+          "description": "Reached at the same port of its node's own addresses too: kithd listens there\nand passes each connection (or each datagram) on to the pod. Only in a `pod`.\nA port below 1024 is published only on a node whose policy lists it (`low-ports=`)."
         }
       },
       "required": [

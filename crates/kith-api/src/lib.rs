@@ -538,17 +538,27 @@ impl Resource {
             .map_or(Ok(()), |ns| one_label("namespace", ns))
     }
 
-    /// `submitted`, and a NetworkPolicy's peer cidrs can be read (`NetworkPolicySpec::submitted`).
-    /// Asked by kithd where it takes a resource (apply, plan, access sign), not by the CLI: kith
-    /// speaks to a node's kithd, which asks it, and a local store enforces no policy; the CLI
-    /// binaries (kith-remote's size is held to a budget) do not link the cidr parser for it.
+    /// `submitted`, and what a kind's spec adds for a new submission: a NetworkPolicy's peer cidrs
+    /// can be read (`NetworkPolicySpec::submitted`), a DNSZone is not one of the cluster's own,
+    /// and a Backup runs no more often than an hour (`submitted`, both). Asked by kithd where it
+    /// takes a resource (apply, plan, access sign), not by the CLI: kith speaks to a node's kithd,
+    /// which asks it, and a local store enforces no policy; the CLI binaries (kith-remote's size is
+    /// held to a budget) do not link the cidr parser for it.
     pub fn submitted_by_node(&self) -> Result<(), String> {
         self.submitted()?;
-        if self.kind == "NetworkPolicy" {
-            // (A spec that cannot be read is `validated`'s to say, not this.)
-            if let Ok(spec) = serde_json::from_value::<kinds::NetworkPolicySpec>(self.spec.clone()) {
-                spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+        // (A spec that cannot be read is `validated`'s to say, not this.)
+        match self.kind.as_str() {
+            "NetworkPolicy" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::NetworkPolicySpec>(self.spec.clone()) {
+                    spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+                }
             }
+            "Backup" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::BackupSpec>(self.spec.clone()) {
+                    spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

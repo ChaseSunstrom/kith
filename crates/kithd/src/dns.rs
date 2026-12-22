@@ -64,6 +64,15 @@ fn records_of(record: &DnsRecordSpec, domain: &str, ttl: u32) -> Result<Vec<Reco
         "@" => domain.to_string(),
         name => format!("{name}.{domain}"),
     };
+    // (A name under one of the cluster's own zones is the cluster's: refused here, whatever zone
+    // composed it, so a record stored by an older version is not served either.)
+    let lower = name.trim_start_matches("*.").to_ascii_lowercase();
+    if let Some(zone) = kith_api::kinds::RESERVED_ZONES
+        .iter()
+        .find(|zone| kith_api::kinds::under_zone(&lower, zone))
+    {
+        return Err(format!("`{name}` is under `{zone}`, a zone of the cluster's own"));
+    }
     let full = |value: &str| value.trim_end_matches('.').to_string();
     let one = |value: &String| {
         let bad = || format!("`{value}` is not a value for this type");
@@ -1196,6 +1205,44 @@ mod tests {
             0 => Ok(found.answers.iter().filter_map(address).collect()),
             rcode => Err(Some(rcode)),
         }
+    }
+
+    /// A record whose full name lies under one of the cluster's own zones is refused where it is
+    /// served, whichever zone composed it: `web.default.svc.cluster` in `local` is
+    /// `web.default.svc.cluster.local`, which the cluster answers for itself.
+    #[test]
+    fn a_record_under_the_clusters_own_zone_is_refused_where_it_is_served() {
+        let yaml = "
+apiVersion: kith.dev/v1
+kind: DNSZone
+metadata: { name: lan }
+spec: { domain: local }
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: { name: svc }
+spec: { zone: lan, name: web.default.svc.cluster, type: A, values: [203.0.113.7] }
+---
+apiVersion: kith.dev/v1
+kind: DNSRecord
+metadata: { name: fine }
+spec: { zone: lan, name: nas, type: A, values: [192.168.1.20] }
+";
+        let (_, status) = zones_of(&store(yaml), None);
+        let of = |name: &str| {
+            status
+                .iter()
+                .find(|(key, _)| key.starts_with("DNSRecord/") && key.ends_with(name))
+                .map(|(_, report)| report.clone())
+                .unwrap_or_else(|| panic!("no status for {name}: {status:?}"))
+        };
+        let svc = of("/svc");
+        assert_eq!(svc["state"], "error", "{svc}");
+        assert!(
+            svc["message"].as_str().unwrap_or_default().contains("cluster.local"),
+            "{svc}"
+        );
+        assert_eq!(of("/fine")["state"], "served", "{status:?}");
     }
 
     const HOME: &str = "

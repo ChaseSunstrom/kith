@@ -116,6 +116,9 @@ struct Shared {
     frames: mpsc::UnboundedSender<Frame>,
     /// Frames and writes made, to see how many share one.
     counts: (AtomicU64, AtomicU64),
+    /// Frames that arrived from the other end, of any stream: a link that is moving bytes is not
+    /// stuck, whatever one of its streams is waiting for.
+    heard: AtomicU64,
     /// `Reset` frames queued and not yet taken by the writer.
     resets: AtomicUsize,
     tasks: Mutex<Vec<AbortHandle>>,
@@ -315,6 +318,7 @@ pub fn link<T: AsyncRead + AsyncWrite + Send + 'static>(io: T, odd: bool) -> (Li
         }),
         frames,
         counts: Default::default(),
+        heard: AtomicU64::new(0),
         resets: AtomicUsize::new(0),
         tasks: Mutex::new(Vec::new()),
     });
@@ -368,6 +372,7 @@ async fn pump<R: AsyncRead + Unpin>(shared: &Arc<Shared>, from: R, accepting: mp
         }
         let mut bytes = vec![0; len];
         from.read_exact(&mut bytes).await?;
+        shared.heard.fetch_add(1, Ordering::Relaxed);
         shared.arrived(id, kind, bytes, &accepting);
     }
 }
@@ -405,6 +410,11 @@ impl Link {
     /// Takes the link down: every stream is reset.
     pub fn close(&self) {
         self.0.down();
+    }
+
+    /// Frames that have arrived from the other end so far (of any stream).
+    pub fn heard(&self) -> u64 {
+        self.0.heard.load(Ordering::Relaxed)
     }
 
     /// Frames and writes so far: how many frames share a write.
@@ -569,6 +579,25 @@ mod tests {
         let mut out = Vec::new();
         encode(&mut out, stream, kind, bytes);
         out
+    }
+
+    /// A link counts the frames that arrive from its other end, of any stream: a moving link is told
+    /// from a stuck one even while the stream that waits hears nothing.
+    #[tokio::test]
+    async fn a_link_counts_the_frames_that_arrive_from_its_other_end() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let (link, _incoming) = link(near, true);
+        assert_eq!(link.heard(), 0);
+        far.write_all(&frame(2, Kind::Data, b"abc")).await.unwrap();
+        far.write_all(&frame(4, Kind::Data, b"de")).await.unwrap();
+        timeout(WAIT, async {
+            while link.heard() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.heard(), 2);
     }
 
     const WAIT: Duration = Duration::from_secs(20);

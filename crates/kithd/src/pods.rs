@@ -782,6 +782,8 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
     let record = shared.logs.with_file_name("published.json");
     let mut kept = kept_in(&record);
     let mut written = kept.clone();
+    // (Set once at start, before the ports are published: the ports below 1024 it lists.)
+    let policy = crate::policy::get();
     loop {
         // (Asked before the store is read: it only gets newer.)
         let current = current(&shared);
@@ -789,7 +791,7 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
         // (The mesh's port may come with the Cluster's switch, after the flags were read.)
         let mesh = (*shared.mesh_port.borrow()).map(|port| (port, "mesh"));
         let own: Vec<_> = own.iter().copied().chain(mesh).collect();
-        let mut refused = refuse_own(&mut asked, &own);
+        let mut refused = refuse_own(&mut asked, &own, policy.low_ports());
         refused.extend(keep_for(&mut kept, current.then_some(&asking), &mut asked));
         let held = crate::resource_index(open.iter().map(|(port, ((pod, _), _))| (*port, pod.clone())));
         let wanted = chosen(asked, &held, &mut refused);
@@ -812,7 +814,8 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
             open.entry(port).or_insert_with(|| {
                 let live = lives.get(&pod.0).cloned().unwrap_or_else(|| pod.0.clone());
                 let number = pod.1;
-                let task = tokio::spawn(relay(shared.clone(), (live.clone(), number), port));
+                let workload = pod.3.clone();
+                let task = tokio::spawn(relay(shared.clone(), (live.clone(), number, workload), port));
                 ((pod, live), task)
             });
         }
@@ -840,18 +843,21 @@ pub async fn publish(shared: Arc<Shared>, own: Vec<(u16, &'static str)>, mut sto
     open.values().for_each(|(_, task)| task.abort());
 }
 
-/// Take out of `wanted` the ports below 1024 and those kithd serves on itself here (`own`:
-/// either protocol), each with why, for the log. (The apply refuses them too, but only
-/// kithd's defaults, and a Workload stored by an older kithd was not asked.)
-fn refuse_own(wanted: &mut PortAskers, own: &[(u16, &str)]) -> Vec<String> {
+/// Take out of `wanted` the ports below 1024 this node's policy does not list (`low`) and those
+/// kithd serves on itself here (`own`: either protocol), each with why, for the log. (The apply
+/// does not refuse the ports below 1024: a node's policy is its own to say, and a Workload
+/// stored by an older kithd was not asked.)
+fn refuse_own(wanted: &mut PortAskers, own: &[(u16, &str)], low: &BTreeSet<u16>) -> Vec<String> {
     let mut refused = Vec::new();
     wanted.retain(|&(_, port), pods| {
         let why = match own.iter().find(|(served, _)| *served == port) {
             Some((_, what)) => format!("kithd serves its {what} on it at this node"),
-            None if port < 1024 => "those below 1024 are the node's".to_string(),
+            None if port < 1024 && !low.contains(&port) => {
+                "those below 1024 are the node's, unless its --node-policy lists them (low-ports=)".to_string()
+            }
             None => return true,
         };
-        for (id, _, _) in pods.iter() {
+        for (id, _, _, _) in pods.iter() {
             refused.push(format!("kithd: pod {id}: port {port} is not published: {why}"));
         }
         false
@@ -904,7 +910,7 @@ fn keep_for(kept: &mut BTreeMap<(bool, u16), String>, asking: Option<&Asking>, a
     let mut refused = Vec::new();
     for (port, namespace) in kept.iter() {
         let Some(pods) = asked.get_mut(port) else { continue };
-        pods.retain(|(id, _, of)| {
+        pods.retain(|(id, _, of, _)| {
             if of != namespace {
                 let why = "it is another namespace's on this node";
                 refused.push(format!("kithd: pod {id}: port {} is not published: {why}", port.1));
@@ -919,11 +925,12 @@ fn keep_for(kept: &mut BTreeMap<(bool, u16), String>, asking: Option<&Asking>, a
 /// At most this many ports of a node published at once: each is a listener of kithd's.
 const PORTS: usize = 64;
 
-/// A pod asking for a published port: its id, its number, and its namespace.
-type Asker = (String, u16, String);
+/// A pod asking for a published port: its id, its number, its namespace, and the store key of
+/// the Workload or Job it is of (the policies its connections are let in by: `services::admits`).
+type Asker = (String, u16, String, String);
 
 /// A replica's canonical id, namespace and published ports (UDP flag and port number).
-type PortRequest = (String, String, Vec<(bool, u16)>);
+type PortRequest = (String, String, String, Vec<(bool, u16)>);
 type PortAskers = BTreeMap<(bool, u16), Vec<Asker>>;
 /// The live pod id for each canonical replica id.
 type LivePods = BTreeMap<String, String>;
@@ -953,7 +960,7 @@ fn chosen(
             _ => None,
         };
         let Some(namespace) = namespace else {
-            for (id, _, _) in &pods {
+            for (id, _, _, _) in &pods {
                 let why = "pods of more than one namespace ask for it";
                 refused.push(format!("kithd: pod {id}: port {port} is not published: {why}"));
             }
@@ -964,7 +971,7 @@ fn chosen(
         let Some(has) = still.or_else(|| ours.clone().next()).cloned() else {
             continue;
         };
-        for (id, _, _) in pods.iter().filter(|pod| pod.0 != has.0) {
+        for (id, _, _, _) in pods.iter().filter(|pod| pod.0 != has.0) {
             refused.push(format!(
                 "kithd: pod {id}: port {port} is not published: pod {} of this node has it",
                 has.0
@@ -1056,7 +1063,7 @@ fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
                 let namespace = resource.metadata.namespace.clone().unwrap_or_default();
                 asking.extend(ports.iter().map(|port| (*port, namespace.clone())));
                 let ids = (0..replicas).map(|replica| crate::controller::pod_of(&key, replica));
-                asked.extend(ids.map(|id| (id, namespace.clone(), ports.clone())));
+                asked.extend(ids.map(|id| (id, namespace.clone(), key.clone(), ports.clone())));
             }
         }
     }
@@ -1073,7 +1080,7 @@ fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
 fn answering(pods: &Pods, asked: Vec<PortRequest>) -> (PortAskers, LivePods) {
     let mut wanted: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut lives = BTreeMap::new();
-    for (id, namespace, ports) in asked {
+    for (id, namespace, key, ports) in asked {
         let live = pods.live_id(&id);
         let Some(pod) = pods.made.get(live) else {
             continue;
@@ -1083,14 +1090,16 @@ fn answering(pods: &Pods, asked: Vec<PortRequest>) -> (PortAskers, LivePods) {
             wanted
                 .entry(port)
                 .or_default()
-                .push((id.clone(), pod.number, namespace.clone()));
+                .push((id.clone(), pod.number, namespace.clone(), key.clone()));
         }
     }
     (wanted, lives)
 }
 
-/// Pass what comes to `port` of this node on to the pod `id` (of `number`), until told to stop.
-async fn relay(shared: Arc<Shared>, (id, number): (String, u16), (udp, port): (bool, u16)) {
+/// Pass what comes to `port` of this node on to the pod `id` (of `number`, of the Workload or Job
+/// `workload`), until told to stop. A connection, or a sender, its policies do not admit is passed
+/// on to nothing.
+async fn relay(shared: Arc<Shared>, (id, number, workload): (String, u16, String), (udp, port): (bool, u16)) {
     let at = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     // To the pod's own address, never its loopback: what it lets in from 127.0.0.1 alone
     // (as only its own) is not let in from the LAN. (From inside the pod, by its
@@ -1098,8 +1107,13 @@ async fn relay(shared: Arc<Shared>, (id, number): (String, u16), (udp, port): (b
     let own = kith_mesh::pod::addresses(range(), None, number).0;
     let mut said = false;
     loop {
+        let admit = {
+            let (shared, workload) = (shared.clone(), workload.clone());
+            move |from: IpAddr| admitted(&shared, &workload, port, from)
+        };
         let done = match udp {
             true => {
+                let changed = shared.generation.subscribe();
                 let (shared, id) = (shared.clone(), id.clone());
                 let to_pod = move || {
                     inside(&shared, &id, || {
@@ -1108,12 +1122,13 @@ async fn relay(shared: Arc<Shared>, (id, number): (String, u16), (udp, port): (b
                         Ok(socket)
                     })
                 };
-                datagrams(at, &RELAYED, to_pod).await
+                datagrams(at, &RELAYED, to_pod, admit, changed).await
             }
             false => {
+                let changed = shared.generation.subscribe();
                 let (shared, id) = (shared.clone(), id.clone());
                 let to_pod = move || inside(&shared, &id, TcpSocket::new_v4);
-                connections(at, (own, port).into(), (FIRST, IDLE), &RELAYED, to_pod).await
+                connections(at, (own, port).into(), (FIRST, IDLE), &RELAYED, to_pod, admit, changed).await
             }
         };
         if let Err(e) = done
@@ -1130,6 +1145,10 @@ async fn relay(shared: Arc<Shared>, (id, number): (String, u16), (udp, port): (b
 /// The connections, or senders, each published port has of its own: however many another
 /// port's clients hold, these are its.
 const OWN: usize = 2;
+
+/// How many refused senders (or peers) a port remembers until the policies change: each is asked of
+/// the policies once, so a flood of them costs a lookup each, up to this many at a time.
+const REFUSED: usize = 256;
 
 /// The connections and senders all of a node's published ports share, past their own: a
 /// connection holds two files, a sender one, so with [`PORTS`] listeners and their own the
@@ -1157,29 +1176,55 @@ const FIRST: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a connection of a published port is kept with nothing passed either way.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Whether the policies of the Workload or Job `workload` let a connection, or a datagram sender,
+/// from `from` reach its published `port`: as a Service's ingress is let in (`services::admits`),
+/// with no node, a LAN client being none of the cluster's. Nothing it is let in by is refused.
+fn admitted(shared: &Shared, workload: &str, port: u16, from: IpAddr) -> bool {
+    let state = shared.store.lock().expect("nothing panics holding the store");
+    crate::services::admits(&state.store, workload, None, from, port)
+}
+
 /// Pass each connection to `at` on to `to` through a socket `to_pod` makes, each given
-/// `first`, then `idle` (see [`FIRST`]), and room of `node`'s past the port's own.
+/// `first`, then `idle` (see [`FIRST`]), and room of `node`'s past the port's own. A connection
+/// `admit` refuses is closed at once, as one no pod has.
 async fn connections(
     at: std::net::SocketAddr,
     to: std::net::SocketAddr,
     (first, idle): (std::time::Duration, std::time::Duration),
     node: &'static tokio::sync::Semaphore,
     to_pod: impl Fn() -> std::io::Result<TcpSocket> + Clone + Send + 'static,
+    admit: impl Fn(IpAddr) -> bool + Send + 'static,
+    mut changed: watch::Receiver<u64>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(at).await?;
     let own = Arc::new(tokio::sync::Semaphore::new(OWN));
     // (Each connection's task is this one's: ended with it, as the port is unpublished.)
     let mut passing = tokio::task::JoinSet::new();
+    // The peers the policies refused: refused again without asking them, until they change.
+    let mut refused: BTreeSet<IpAddr> = BTreeSet::new();
     loop {
         while passing.try_join_next().is_some() {}
-        let Ok((from, _)) = listener.accept().await else {
+        let Ok((from, peer)) = listener.accept().await else {
             // (Out of files for now, say: a moment later.)
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             continue;
         };
+        if changed.has_changed().unwrap_or(false) {
+            changed.borrow_and_update();
+            refused.clear();
+        }
         // (No room, of the port's own or the node's: this one is ended at once, and none
-        // waits on another port's clients.)
+        // waits on another port's clients. The room comes first, so a peer that finds none is
+        // not looked up.)
         let Some(room) = room_of(&own, node) else { continue };
+        if refused.contains(&peer.ip()) || !admit(peer.ip()) {
+            // (Bounded: a flood of refused peers starts the list again, which asks once more.)
+            if refused.len() >= REFUSED {
+                refused.clear();
+            }
+            refused.insert(peer.ip());
+            continue;
+        }
         let to_pod = to_pod.clone();
         passing.spawn(async move {
             let _room = room;
@@ -1242,34 +1287,76 @@ async fn datagrams(
     at: std::net::SocketAddr,
     node: &'static tokio::sync::Semaphore,
     to_pod: impl Fn() -> std::io::Result<std::net::UdpSocket> + Clone + Send + 'static,
+    admit: impl Fn(IpAddr) -> bool + Send + 'static,
+    mut changed: watch::Receiver<u64>,
 ) -> std::io::Result<()> {
     let outside = Arc::new(tokio::net::UdpSocket::bind(at).await?);
+    set_pktinfo(&outside)?;
     let own = Arc::new(tokio::sync::Semaphore::new(OWN));
     // Per sender, a socket of the pod's own, which takes the answers back to it, when it was
     // last heard from, and its room. (Its task is this one's: stopped with it, which lets
     // go of the port at once.)
     type Sender = (Arc<tokio::net::UdpSocket>, tokio::task::AbortHandle, u64, Room);
-    let mut senders: BTreeMap<std::net::SocketAddr, Sender> = BTreeMap::new();
+    // (Keyed by the sender and the address it sent to: a reply leaves from that address, so one
+    // sender that reached two of the node's addresses has an answer from each.)
+    let mut senders: BTreeMap<(std::net::SocketAddr, IpAddr), Sender> = BTreeMap::new();
+    // The senders the policies refused, until they change.
+    let mut refused: BTreeSet<(std::net::SocketAddr, IpAddr)> = BTreeSet::new();
     let mut answering = tokio::task::JoinSet::new();
     let mut buffer = vec![0; 65_536];
     for heard in 0_u64..=u64::MAX {
-        let Ok((length, from)) = outside.recv_from(&mut buffer).await else {
-            // (The socket's error: not asked again at once.)
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            continue;
+        let (length, from, local) = tokio::select! {
+            received = recv_from_local(&outside, &mut buffer) => match received {
+                Ok(received) => received,
+                Err(_) => {
+                    // (The socket's error: not asked again at once.)
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                }
+            },
+            // (The policies changed: a sender they no longer admit is forgotten, and its answers stop.)
+            Ok(()) = changed.changed() => {
+                senders.retain(|(from, _), (_, answers, _, _)| {
+                    let kept = admit(from.ip());
+                    if !kept {
+                        answers.abort();
+                    }
+                    kept
+                });
+                refused.clear();
+                continue;
+            }
         };
         while answering.try_join_next().is_some() {}
         senders.retain(|_, (_, answers, _, _)| !answers.is_finished());
-        let inner = match senders.get_mut(&from) {
+        let inner = match senders.get_mut(&(from, local)) {
             Some((inner, _, last, _)) => {
                 *last = heard;
                 inner.clone()
             }
             None => {
+                // (A sender the policies refuse is passed on to nothing, and refused again without
+                // asking them until they change.)
+                if refused.contains(&(from, local)) {
+                    continue;
+                }
+                // (The room first: where there is none to give and none to take from, the policies
+                // are not asked.)
+                let mut free = room_of(&own, node);
+                if free.is_none() && senders.is_empty() {
+                    continue;
+                }
+                if !admit(from.ip()) {
+                    if refused.len() >= REFUSED {
+                        refused.clear();
+                    }
+                    refused.insert((from, local));
+                    continue;
+                }
                 // (No room, of the port's own or the node's: the sender of this port heard
                 // from longest ago is forgotten, not this one.)
                 let room = loop {
-                    if let Some(room) = room_of(&own, node) {
+                    if let Some(room) = free.take().or_else(|| room_of(&own, node)) {
                         break Some(room);
                     }
                     let oldest = senders.iter().min_by_key(|(_, sender)| sender.2).map(|(at, _)| *at);
@@ -1293,16 +1380,95 @@ async fn datagrams(
                     let mut buffer = vec![0; 65_536];
                     let quiet = std::time::Duration::from_secs(60);
                     while let Ok(Ok(length)) = tokio::time::timeout(quiet, back.recv(&mut buffer)).await {
-                        let _ = outside.send_to(&buffer[..length], from).await;
+                        let _ = send_from(&outside, &buffer[..length], from, local).await;
                     }
                 });
-                senders.insert(from, (inner.clone(), answers, heard, room));
+                senders.insert((from, local), (inner.clone(), answers, heard, room));
                 inner
             }
         };
         let _ = inner.send(&buffer[..length]).await;
     }
     Ok(())
+}
+
+/// Have each datagram `socket` gets told the address it was sent to (`IP_PKTINFO`), so that its
+/// answer leaves from that address and not whichever the route picks ([`recv_from_local`]).
+fn set_pktinfo(socket: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    nix::sys::socket::setsockopt(&socket.as_fd(), nix::sys::socket::sockopt::Ipv4PacketInfo, &true)
+        .map_err(std::io::Error::from)
+}
+
+/// The next datagram of `socket` (see [`set_pktinfo`]): its length in `buffer`, who sent it, and
+/// the address it was sent to.
+async fn recv_from_local(
+    socket: &tokio::net::UdpSocket,
+    buffer: &mut [u8],
+) -> std::io::Result<(usize, std::net::SocketAddr, IpAddr)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrIn, recvmsg};
+    loop {
+        socket.readable().await?;
+        let got = socket.try_io(tokio::io::Interest::READABLE, || {
+            let mut space = nix::cmsg_space!(nix::libc::in_pktinfo);
+            let mut iov = [std::io::IoSliceMut::new(&mut *buffer)];
+            let msg = recvmsg::<SockaddrIn>(socket.as_raw_fd(), &mut iov, Some(&mut space), MsgFlags::empty())?;
+            let info = msg.cmsgs()?.find_map(|one| match one {
+                ControlMessageOwned::Ipv4PacketInfo(info) => Some(info),
+                _ => None,
+            });
+            let (Some(from), Some(info)) = (msg.address, info) else {
+                return Err(std::io::Error::other("a datagram without the address it was sent to"));
+            };
+            // (The local address the kernel routed it to, not the header's destination: a datagram to a
+            // broadcast address is answered from this node's own address, which a broadcast source is not.)
+            let to = IpAddr::V4(Ipv4Addr::from(u32::from_be(info.ipi_spec_dst.s_addr)));
+            Ok((msg.bytes, std::net::SocketAddrV4::from(from).into(), to))
+        });
+        match got {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            done => return done,
+        }
+    }
+}
+
+/// Send `bytes` to `to` from `from`, the address a datagram was sent to ([`recv_from_local`]), so
+/// the sender takes the answer as its own.
+async fn send_from(
+    socket: &tokio::net::UdpSocket,
+    bytes: &[u8],
+    to: std::net::SocketAddr,
+    from: IpAddr,
+) -> std::io::Result<()> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, SockaddrIn, sendmsg};
+    let (std::net::SocketAddr::V4(to), IpAddr::V4(from)) = (to, from) else {
+        return Err(std::io::Error::other("the relay is IPv4"));
+    };
+    // (No interface named: the route is the kernel's, only the source is this address.)
+    let info = nix::libc::in_pktinfo {
+        ipi_ifindex: 0,
+        ipi_spec_dst: nix::libc::in_addr {
+            s_addr: u32::from(from).to_be(),
+        },
+        ipi_addr: nix::libc::in_addr { s_addr: 0 },
+    };
+    loop {
+        socket.writable().await?;
+        let sent = socket.try_io(tokio::io::Interest::WRITABLE, || {
+            sendmsg(
+                socket.as_raw_fd(),
+                &[std::io::IoSlice::new(bytes)],
+                &[ControlMessage::Ipv4PacketInfo(&info)],
+                MsgFlags::empty(),
+                Some(&SockaddrIn::from(to)),
+            )
+            .map_err(std::io::Error::from)
+        });
+        match sent {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            done => return done.map(drop),
+        }
+    }
 }
 
 /// This node's DNS for its pods, from the first pod on: at the address every pod is told.
@@ -1316,10 +1482,23 @@ pub async fn names(
         () = up.notified() => {}
         _ = stopping.changed() => return,
     }
-    match crate::dns::bind((range().gateway(), 53).into()).await {
-        Ok(sockets) => crate::dns::run(shared, sockets, upstreams, stopping).await,
-        // (A `--dns` on every address has this one too.)
-        Err(e) => eprintln!("kithd: no DNS of the pods' own: {e}"),
+    // (A `--dns` on every address has this one too. Tried again every ten seconds, said once: a
+    // bind that fails now, say while another process holds the address, must not leave every pod
+    // of the node without its DNS for good.)
+    let mut said = false;
+    loop {
+        match crate::dns::bind((range().gateway(), 53).into()).await {
+            Ok(sockets) => return crate::dns::run(shared, sockets, upstreams, stopping).await,
+            Err(e) => {
+                if !std::mem::replace(&mut said, true) {
+                    eprintln!("kithd: no DNS of the pods' own: {e}; tried again every ten seconds");
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                    _ = stopping.changed() => return,
+                }
+            }
+        }
     }
 }
 
@@ -1446,29 +1625,39 @@ mod tests {
         assert_eq!(pods.made["a"].egress, None);
     }
 
-    /// A port kithd serves on itself on this node is not published, whichever pod asks,
-    /// and the log says which and why.
+    /// A port kithd serves on itself on this node is not published, whichever pod asks, and
+    /// the log says which and why. A port below 1024 is published only where the node's policy
+    /// lists it (`low-ports=`), and kithd's own port is refused even where it is listed.
     #[test]
     fn a_port_kithd_serves_on_is_not_published() {
-        let pod = |id: &str, number| (id.to_string(), number, "n".to_string());
+        let pod = |id: &str, number| (id.to_string(), number, "n".to_string(), "Workload/n/web".to_string());
         let mut wanted = BTreeMap::from([
             ((false, 8443), vec![pod("a", 2)]),
             ((true, 6881), vec![pod("b", 3)]),
             ((true, 1023), vec![pod("c", 4)]),
+            ((false, 53), vec![pod("d", 5)]),
+            ((true, 25), vec![pod("e", 6)]),
         ]);
-        let refused = refuse_own(&mut wanted, &[(8443, "API"), (5353, "DNS")]);
-        assert_eq!(wanted.into_keys().collect::<Vec<_>>(), [(true, 6881)]);
-        assert_eq!(refused.len(), 2);
+        let listed = BTreeSet::from([25, 53]);
+        let refused = refuse_own(&mut wanted, &[(8443, "API"), (5353, "DNS")], &listed);
+        assert_eq!(
+            wanted.into_keys().collect::<Vec<_>>(),
+            [(false, 53), (true, 25), (true, 6881)]
+        );
+        assert_eq!(refused.len(), 2, "{refused:?}");
         assert!(
             refused[0].contains("pod a: port 8443") && refused[0].contains("API"),
             "{}",
             refused[0]
         );
         assert!(
-            refused[1].contains("pod c: port 1023") && refused[1].contains("below 1024"),
+            refused[1].contains("pod c: port 1023") && refused[1].contains("low-ports="),
             "{}",
             refused[1]
         );
+        let mut own_listed = BTreeMap::from([((false, 53), vec![pod("f", 7)])]);
+        let refused = refuse_own(&mut own_listed, &[(53, "DNS")], &listed);
+        assert!(own_listed.is_empty() && refused[0].contains("DNS"), "{refused:?}");
     }
 
     /// A replica rolled to a second generation answers through its live pod, `<id>b` here: the
@@ -1479,7 +1668,12 @@ mod tests {
         let mut pods = Pods::default();
         pods.pretend("web-0b", Path::new("/nonexistent"));
         pods.set_live(BTreeMap::from([("web-0".to_string(), "web-0b".to_string())]));
-        let asked = vec![("web-0".to_string(), "default".to_string(), vec![(false, 8080)])];
+        let asked = vec![(
+            "web-0".to_string(),
+            "default".to_string(),
+            "Workload/default/web".to_string(),
+            vec![(false, 8080)],
+        )];
         let (wanted, lives) = answering(&pods, asked);
         let live = &lives["web-0"];
         assert!(pods.made.contains_key(live), "{live} is not a pod of this node");
@@ -1487,7 +1681,12 @@ mod tests {
         // (The canonical id still asks, so the port stays with its replica in `chosen`.)
         assert_eq!(
             wanted[&(false, 8080)],
-            vec![("web-0".to_string(), number, "default".to_string())]
+            vec![(
+                "web-0".to_string(),
+                number,
+                "default".to_string(),
+                "Workload/default/web".to_string()
+            )]
         );
     }
 
@@ -1496,7 +1695,14 @@ mod tests {
     /// keeps it, at its new address; and a node publishes [`PORTS`] at most, those it has first.
     #[test]
     fn a_published_port_stays_with_the_pod_that_has_it() {
-        let pod = |id: &str, number| (id.to_string(), number, id[..1].to_string());
+        let pod = |id: &str, number| {
+            (
+                id.to_string(),
+                number,
+                id[..1].to_string(),
+                "Workload/default/web".to_string(),
+            )
+        };
         let mut refused = Vec::new();
         let asked = BTreeMap::from([((false, 8080), vec![pod("a/x-0", 2), pod("b/y-0", 3)])]);
         let held = BTreeMap::from([((false, 8080), pod("b/y-0", 3))]);
@@ -1528,7 +1734,14 @@ mod tests {
     /// another pod of its own, over another namespace's.
     #[test]
     fn a_port_two_namespaces_ask_for_is_kept_or_none_has_it() {
-        let pod = |id: &str, number| (id.to_string(), number, id[..1].to_string());
+        let pod = |id: &str, number| {
+            (
+                id.to_string(),
+                number,
+                id[..1].to_string(),
+                "Workload/default/web".to_string(),
+            )
+        };
         let mut refused = Vec::new();
         let asked = || BTreeMap::from([((false, 8080), vec![pod("a/x-0", 2), pod("b/y-0", 3)])]);
         assert!(chosen(asked(), &BTreeMap::new(), &mut refused).is_empty());
@@ -1548,7 +1761,14 @@ mod tests {
     /// the store is not yet as new as it was.
     #[test]
     fn published_port_kept_by_its_namespace_across_a_restart() {
-        let pod = |id: &str, number| (id.to_string(), number, id[..1].to_string());
+        let pod = |id: &str, number| {
+            (
+                id.to_string(),
+                number,
+                id[..1].to_string(),
+                "Workload/default/web".to_string(),
+            )
+        };
         let asks = |namespace: &str| ((false, 8080), namespace.to_string());
         let record = std::env::temp_dir().join(format!("kith-published-kept-{}.json", std::process::id()));
         // (What the kithd before this one wrote: b had TCP 8080.)
@@ -1599,7 +1819,14 @@ mod tests {
     /// the port no more gives it nothing, and the port goes to who asks.
     #[test]
     fn published_port_with_no_record() {
-        let pod = |id: &str, number| (id.to_string(), number, id[..1].to_string());
+        let pod = |id: &str, number| {
+            (
+                id.to_string(),
+                number,
+                id[..1].to_string(),
+                "Workload/default/web".to_string(),
+            )
+        };
         let asks = |namespace: &str| ((false, 8080), namespace.to_string());
         let record = std::env::temp_dir().join(format!("kith-published-none-{}.json", std::process::id()));
         assert!(kept_in(&record).is_empty());
@@ -1664,6 +1891,16 @@ mod tests {
     fn udp_relay(
         node: &'static tokio::sync::Semaphore,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+        // (A sender of no policy's: none is refused, and no policy changes.)
+        udp_relay_with(node, |_| true, watch::channel(0).1)
+    }
+
+    /// [`udp_relay`], with the policies `admit` lets senders in by, and `changed` told when they change.
+    fn udp_relay_with(
+        node: &'static tokio::sync::Semaphore,
+        admit: impl Fn(IpAddr) -> bool + Send + 'static,
+        changed: watch::Receiver<u64>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
         let pod = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let pod_at = pod.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -1680,7 +1917,7 @@ mod tests {
             let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
             socket.connect(pod_at).map(|()| socket)
         };
-        (at, tokio::spawn(datagrams(at, node, to_pod)))
+        (at, tokio::spawn(datagrams(at, node, to_pod, admit, changed)))
     }
 
     /// Whether `sender`'s datagrams to `at` are answered, asked again for up to two seconds.
@@ -1713,12 +1950,182 @@ mod tests {
         relay.abort();
     }
 
+    /// A refused sender, or a refused peer of TCP, is not asked of the policies again until they
+    /// change: each datagram or connection after the first is refused with no store read.
+    #[tokio::test]
+    async fn a_refused_sender_is_not_looked_up_again_until_the_policies_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (changes, changed) = watch::channel(0u64);
+        let admit = {
+            let asked = asked.clone();
+            move |_: IpAddr| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        };
+        let (at, relay) = udp_relay_with(node(0), admit, changed);
+        let sender = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for _ in 0..5 {
+            sender.send_to(b"hello", at).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "the sender is asked of the policies once"
+        );
+        changes.send_modify(|policies| *policies += 1);
+        sender.send_to(b"hello", at).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again once the policies changed");
+        relay.abort();
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (changes, changed) = watch::channel(0u64);
+        let admit = {
+            let asked = asked.clone();
+            move |_: IpAddr| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        };
+        let (at, relay) = tcp_relay_with(FIRST, IDLE, node(1), admit, changed).await;
+        for _ in 0..3 {
+            let mut stream = connected(at).await;
+            assert!(ended(&mut stream).await, "refused: closed by this node");
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "the peer is asked of the policies once"
+        );
+        changes.send_modify(|policies| *policies += 1);
+        let mut stream = connected(at).await;
+        assert!(ended(&mut stream).await);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again once the policies changed");
+        relay.abort();
+    }
+
+    /// A sender the policies of its Workload refuse is answered by nothing; and when they change,
+    /// a live sender they no longer admit is answered by nothing from then on (the next datagram
+    /// of the same socket, which the relay still held).
+    #[tokio::test]
+    async fn a_udp_sender_the_policies_refuse_is_answered_by_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let allowed = Arc::new(AtomicBool::new(false));
+        let (changes, changed) = watch::channel(0u64);
+        let admit = {
+            let allowed = allowed.clone();
+            move |_: IpAddr| allowed.load(Ordering::SeqCst)
+        };
+        let (at, relay) = udp_relay_with(node(0), admit, changed);
+        let sender = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        assert!(!answered(&sender, at).await, "refused: nothing answers");
+        allowed.store(true, Ordering::SeqCst);
+        changes.send_modify(|policies| *policies += 1);
+        assert!(answered(&sender, at).await, "admitted once the policies let it in");
+        allowed.store(false, Ordering::SeqCst);
+        changes.send_modify(|policies| *policies += 1);
+        assert!(
+            !answered(&sender, at).await,
+            "a live sender the policies no longer admit is answered by nothing"
+        );
+        relay.abort();
+    }
+
+    /// A connection the policies of its Workload refuse is closed at once, and one they admit
+    /// is passed on to the pod.
+    #[tokio::test]
+    async fn a_connection_the_policies_refuse_is_closed_and_an_admitted_one_is_passed() {
+        let (at, relay) = tcp_relay_with(FIRST, IDLE, node(1), |_| false, watch::channel(0).1).await;
+        let mut stream = connected(at).await;
+        assert!(ended(&mut stream).await, "refused: closed by this node");
+        relay.abort();
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (at, relay) = tcp_relay_with(FIRST, IDLE, node(1), move |from| from == local, watch::channel(0).1).await;
+        let _kept = echoed(at).await;
+        relay.abort();
+    }
+
+    /// A reply leaves from the address a datagram was sent to: a client that sent to another
+    /// address of the node (here 127.0.0.2, the port on the wildcard) gets its answer from that
+    /// address, which its connected socket takes; from the route's (127.0.0.1) it would not.
+    #[test]
+    fn a_udp_reply_leaves_from_the_address_it_was_sent_to() {
+        let port = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let pod = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let pod_at = pod.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 64];
+            while let Ok((length, from)) = pod.recv_from(&mut buffer) {
+                let _ = pod.send_to(&buffer[..length], from);
+            }
+        });
+        let to_pod = move || {
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            socket.connect(pod_at).map(|()| socket)
+        };
+        let at = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let relay = std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(datagrams(
+                at,
+                node(0),
+                to_pod,
+                |_| true,
+                watch::channel(0).1,
+            ))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!relay.is_finished(), "the relay ended: {:?}", relay.join());
+        let second = Ipv4Addr::new(127, 0, 0, 2);
+        let client = std::net::UdpSocket::bind((second, 0)).unwrap();
+        client.connect((second, port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        let mut buffer = [0; 16];
+        let mut answer = None;
+        // (Asked again while the relay binds: a connected socket hears a refused port at once.)
+        for _ in 0..20 {
+            client.send(b"hello").unwrap();
+            match client.recv(&mut buffer) {
+                Ok(length) => {
+                    answer = Some(length);
+                    break;
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+        assert_eq!(
+            answer.map(|length| &buffer[..length]),
+            Some(&b"hello"[..]),
+            "the answer comes from {second}"
+        );
+        drop(relay);
+    }
+
     /// A TCP echo server standing for a pod's port, and a relay of it at a free port whose
     /// connections end after `first`, then `idle`, with nothing passed, with room of `node`'s.
     async fn tcp_relay(
         first: std::time::Duration,
         idle: std::time::Duration,
         node: &'static tokio::sync::Semaphore,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+        tcp_relay_with(first, idle, node, |_| true, watch::channel(0).1).await
+    }
+
+    /// [`tcp_relay`], with the connections `admit` lets in, and `changed` told when the policies change.
+    async fn tcp_relay_with(
+        first: std::time::Duration,
+        idle: std::time::Duration,
+        node: &'static tokio::sync::Semaphore,
+        admit: impl Fn(IpAddr) -> bool + Send + 'static,
+        changed: watch::Receiver<u64>,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
         let pod = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let pod_at = pod.local_addr().unwrap();
@@ -1736,7 +2143,7 @@ mod tests {
         let times = (first, idle);
         (
             at,
-            tokio::spawn(connections(at, pod_at, times, node, TcpSocket::new_v4)),
+            tokio::spawn(connections(at, pod_at, times, node, TcpSocket::new_v4, admit, changed)),
         )
     }
 

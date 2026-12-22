@@ -266,6 +266,9 @@ struct Args {
 /// The ports kithd serves on at this node, and what for: none of them is published for a pod.
 fn own_ports(args: &Args) -> Vec<(u16, &'static str)> {
     let mut own = vec![(args.listen.map_or(7443, |at| at.port()), "API")];
+    // (The pods' resolver is bound on the gateway's port 53 by `pods::names` whenever pods run: a
+    // pod's published 53 on 0.0.0.0 would collide with it, so it is refused here, always.)
+    own.push((53, "the pods' DNS"));
     own.extend(args.dns.map(|at| (at.port(), "DNS")));
     own.extend((args.registry_port != 0).then_some((args.registry_port, "registry")));
     own.extend(args.mesh.map(|port| (port, "mesh")));
@@ -1796,7 +1799,8 @@ mod tests {
             let args = ["kithd"].iter().chain(extra).copied();
             super::own_ports(&super::Args::try_parse_from(args).unwrap())
         };
-        assert_eq!(own(&[]), [(7443, "API"), (5000, "registry")]);
+        // (The pods' resolver is on the gateway's port 53 whenever pods run: a published 53 collides.)
+        assert_eq!(own(&[]), [(7443, "API"), (53, "the pods' DNS"), (5000, "registry")]);
         let said = own(&[
             "--listen=0.0.0.0:8443",
             "--dns=0.0.0.0:5353",
@@ -1806,7 +1810,7 @@ mod tests {
             "--ingress",
         ]);
         let ports: Vec<u16> = said.iter().map(|(port, _)| *port).collect();
-        assert_eq!(ports, [8443, 5353, 51999, 51998, 80, 443]);
+        assert_eq!(ports, [8443, 53, 5353, 51999, 51998, 80, 443]);
     }
 
     /// mDNS for LAN names is off unless `--mdns` is given, and it needs `--ingress`.

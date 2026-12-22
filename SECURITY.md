@@ -286,9 +286,13 @@ Only the newest version is fixed. There are no security releases of older ones.
   away by hand on a running node is not seen. A published port (`publish: true`) is kithd listening on the node's IPv4
   addresses and passing what comes to the pod's own address (the app sees that address,
   not the client's; one listening on 127.0.0.1 alone is not reached): no rule of the
-  kernel's lets anything else in. No port below 1024 is published, nor kithd's own
+  kernel's lets anything else in. No port below 1024 is published unless the node's policy lists
+  it (`--node-policy low-ports=`), nor kithd's own
   (5000, 7443 and 51820 are refused at apply; the ports the node was started with, its
-  DNS and ingress among them, by the node, which says so in its log). A connection ends
+  DNS and ingress among them, by the node, which says so in its log). The Workload's
+  NetworkPolicy ingress rules hold each connection and each new UDP sender, as they hold a
+  Service's caller (a LAN client by its IPv4 address; a sender the rules refuse gets no answer,
+  and a live one they no longer admit is cut off when the policies change). A connection ends
   after 10 seconds if nothing has been sent either way yet, after 10 minutes with nothing
   sent once something has, or when its port is no longer published. Each port has 2
   connections or UDP senders of its own, and the node's ports share 64 more, taken after a
@@ -856,7 +860,8 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   address is checked apart, so a packet from another address on its link is dropped. Exec and VM
   Workloads are not held, and nothing is written when kithd is not root. A policy with a peer by
   `namespace` or `selector`, or whose rules are not yet written on a node, says `partial` in its
-  status; `enforced` once they are. kithd writes the rules again when a policy changes. A peer
+  status; `enforced` once they are, and it stays `partial` where kithd is not root or the policy
+  selects an exec or VM Workload or Job (their rules are never written). kithd writes the rules again when a policy changes. A peer
   `cidr` that cannot be read is refused when the policy is submitted; a stored one (a log an
   older version took) fails closed: a deny rule with a cidr that cannot be read denies every
   address in its direction, and an allow rule with one lets nothing through. Not tested: a policy
