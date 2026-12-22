@@ -207,6 +207,8 @@ pub struct Policy {
     off: BTreeSet<&'static str>,
     /// The classes of Device a DeviceClaim may hand a unit here; `None` is all of them.
     devices: Option<BTreeSet<&'static str>>,
+    /// The ports below 1024 a pod may publish here (`low-ports=25+53`): none by default.
+    low_ports: BTreeSet<u16>,
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -241,7 +243,18 @@ impl Policy {
         Policy {
             off: KEYS.iter().map(|(_, key, _)| *key).collect(),
             devices: Some(BTreeSet::from(["gpu"])),
+            low_ports: BTreeSet::new(),
         }
+    }
+
+    /// Whether a pod may publish `port` here: it is 1024 or more, or this policy lists it.
+    pub fn low_port(&self, port: u16) -> bool {
+        self.low_ports.contains(&port)
+    }
+
+    /// The ports below 1024 this policy lists (`low-ports=`).
+    pub fn low_ports(&self) -> &BTreeSet<u16> {
+        &self.low_ports
     }
 
     pub fn allows(&self, key: &str) -> bool {
@@ -313,6 +326,7 @@ impl Policy {
         Policy {
             off: off.filter(|key| status[key] == false).collect(),
             devices: None,
+            low_ports: BTreeSet::new(),
         }
     }
 }
@@ -362,8 +376,9 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
 /// `--node-policy`: words with commas between, read left to right. `hardened` turns every
 /// key off and leaves a GPU the only Device handed out; `no-KEY` turns one off and `KEY`
 /// turns it on again; `devices=gpu+input` names the classes of Device a claim may hand out
-/// (`devices=all`, or `devices=` for none). An unknown word is an error: a policy that was
-/// half read would allow what its owner meant to refuse.
+/// (`devices=all`, or `devices=` for none); `low-ports=25+53` names the ports below 1024 a pod
+/// may publish (none by default, and none under `hardened`). An unknown word is an error: a
+/// policy that was half read would allow what its owner meant to refuse.
 impl std::str::FromStr for Policy {
     type Err = String;
 
@@ -373,6 +388,15 @@ impl std::str::FromStr for Policy {
             let key = |word: &str| KEYS.iter().find(|(known, _, _)| *known == word).map(|(_, key, _)| *key);
             if word == "hardened" {
                 policy = Policy::hardened();
+            } else if let Some(ports) = word.strip_prefix("low-ports=") {
+                policy.low_ports = ports
+                    .split('+')
+                    .filter(|port| !port.is_empty())
+                    .map(|port| match port.parse::<u16>() {
+                        Ok(number) if number > 0 => Ok(number),
+                        _ => Err(format!("--node-policy: '{port}' is no port of low-ports=PORT+PORT")),
+                    })
+                    .collect::<Result<_, _>>()?;
             } else if let Some(classes) = word.strip_prefix("devices=") {
                 policy.devices = match classes {
                     "all" => None,
@@ -397,7 +421,7 @@ impl std::str::FromStr for Policy {
             } else {
                 let words: Vec<&str> = KEYS.iter().map(|(word, _, _)| *word).collect();
                 return Err(format!(
-                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, or one of these, or no- before it: {}",
+                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, low-ports=PORT+PORT, or one of these, or no- before it: {}",
                     words.join(", ")
                 ));
             }
@@ -412,6 +436,20 @@ mod tests {
 
     fn template(of: serde_json::Value) -> Template {
         serde_json::from_value(of).unwrap()
+    }
+
+    #[test]
+    fn low_ports_are_listed_by_the_policy_and_none_by_default_or_hardened() {
+        assert!(!Policy::default().low_port(53) && !Policy::hardened().low_port(53));
+        let listed: Policy = "low-ports=25+53".parse().unwrap();
+        assert!(listed.low_port(25) && listed.low_port(53) && !listed.low_port(80));
+        assert!(!listed.low_port(1023) && !"".parse::<Policy>().unwrap().low_port(53));
+        // (`hardened` turns everything off, the listing too, as it does the devices.)
+        assert!(!"low-ports=53,hardened".parse::<Policy>().unwrap().low_port(53));
+        assert!(!"low-ports=".parse::<Policy>().unwrap().low_port(53));
+        for wrong in ["low-ports=0", "low-ports=53+x", "low-ports=65536", "low-ports"] {
+            assert!(wrong.parse::<Policy>().is_err(), "{wrong}");
+        }
     }
 
     #[test]
