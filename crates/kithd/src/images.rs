@@ -89,10 +89,7 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
         let reason = if store.get(&volume).is_none() {
             Some(format!("waiting for {volume}"))
         } else {
-            let from = pending
-                .is_none()
-                .then(|| base_of(store, image).err())
-                .flatten();
+            let from = pending.is_none().then(|| base_of(store, image).err()).flatten();
             pending.map(|key| format!("waiting for {key} to succeed")).or(from)
         };
         if let Some(reason) = reason {
@@ -152,13 +149,13 @@ fn base_of(store: &Store, image: &kith_api::Resource) -> Result<Option<Base>, St
                     let blobs = serde_json::from_value(status["blobs"].clone()).ok()?;
                     Some(Base { manifest, blobs })
                 };
-                return made()
-                    .map(Some)
-                    .ok_or_else(|| format!("waiting for {key} to be made"));
+                return made().map(Some).ok_or_else(|| format!("waiting for {key} to be made"));
             }
         }
     }
-    Err(format!("more than {DEEPEST} Images are under it, or they go in a circle"))
+    Err(format!(
+        "more than {DEEPEST} Images are under it, or they go in a circle"
+    ))
 }
 
 fn failure(job: &Job, why: &str, now: u64) -> Value {
@@ -188,7 +185,9 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
         };
         // What it is made of: the spec, and which run of the Job filled the volume.
         let base = base_of(store, image).ok()?;
-        let under = base.as_ref().map_or(String::new(), |base| format!("/{}", base.manifest));
+        let under = base
+            .as_ref()
+            .map_or(String::new(), |base| format!("/{}", base.manifest));
         let of = format!("{}/{ran}{under}", image.spec);
         let of = blake3::hash(of.as_bytes()).to_hex()[..16].to_string();
         // (Made once, unless a Blob of it is gone: one let go of as unlisted in the instant between
@@ -247,7 +246,10 @@ struct Under {
 /// `FROM` has it. What it says takes the place of what was there; a variable, that of its name
 /// only; and an entrypoint of its own does away with the arguments of the old one.
 fn run_config(spec: &ImageSpec, under: Option<&Value>) -> Value {
-    let mut run = under.filter(|run| run.is_object()).cloned().unwrap_or_else(|| json!({}));
+    let mut run = under
+        .filter(|run| run.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let env = |entry: &str| entry.split('=').next().unwrap_or_default().to_string();
     let own: BTreeSet<String> = spec.env.iter().map(|entry| env(entry)).collect();
     let there = run["Env"].as_array().into_iter().flatten().filter_map(Value::as_str);
@@ -286,7 +288,12 @@ fn pack(dir: &Path, blobs: &Path, spec: &ImageSpec, under: Option<&Under>) -> Re
         "aarch64" => "arm64",
         other => other,
     };
-    let list = |value: &Value| value.as_array().cloned().ok_or("the image under it is not one kith made");
+    let list = |value: &Value| {
+        value
+            .as_array()
+            .cloned()
+            .ok_or("the image under it is not one kith made")
+    };
     let (mut layers, mut diffs) = match under {
         Some(under) => (
             list(&under.manifest["layers"])?,
@@ -296,9 +303,7 @@ fn pack(dir: &Path, blobs: &Path, spec: &ImageSpec, under: Option<&Under>) -> Re
     };
     let digest = format!("sha256:{}", layer.0);
     diffs.push(digest.as_str().into());
-    layers.push(
-        json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": digest, "size": layer.2 }),
-    );
+    layers.push(json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": digest, "size": layer.2 }));
     let config = json!({
         "architecture": under.and_then(|under| under.config["architecture"].as_str()).unwrap_or(architecture),
         "os": "linux", "config": run_config(spec, under.map(|under| &under.config["config"])),
@@ -1835,7 +1840,11 @@ mod tests {
             resource("Volume", "base", json!({ "node": me, "path": "base" })),
             resource("Volume", "top", json!({ "node": me, "path": "top" })),
             base("-l"),
-            resource("Image", "top", json!({ "volume": "top", "from": "base", "env": ["B=top", "C=top"] })),
+            resource(
+                "Image",
+                "top",
+                json!({ "volume": "top", "from": "base", "env": ["B=top", "C=top"] })
+            ),
         ]))
         .await
         .unwrap();

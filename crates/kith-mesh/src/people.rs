@@ -883,7 +883,10 @@ pub(crate) mod tests {
         let exit = out.iter().position(|r| *r == to).expect("the internet goes out kx3");
         // (192.0.2.0/24 is public space: no rule for private ranges stops it on its way there.)
         let dropped = [reach(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24, true), verdict(0)].concat();
-        let dropped = out.iter().position(|r| *r == dropped).expect("the range by another link is dropped");
+        let dropped = out
+            .iter()
+            .position(|r| *r == dropped)
+            .expect("the range by another link is dropped");
         assert!(named_range < dropped && dropped < exit);
         let private = out
             .iter()
