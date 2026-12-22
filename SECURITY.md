@@ -174,6 +174,9 @@ Only the newest version is fixed. There are no security releases of older ones.
   made without the flag says nothing of it, and `shell --root` is refused there). One with `cgroupDelegation: true` (off unless said, the same ask) has its
   cgroup handed to its user and `/sys/fs/cgroup` read-write: it can make cgroups on the
   node below its own, at most 64 of them and 8 deep, and the limits stay the container's.
+  Where kithd is not root there is no user to hand the cgroup to, but the same 64 and 8 are
+  written, and the field is refused unless cgroup2 is mounted with `nsdelegate` (the kernel then
+  keeps the limit files out of the container's reach).
   On kith OS each container's cgroup has a device filter (a BPF program kithd loads; the
   kernel asks it at every open and `mknod` of a device node): the few nodes every
   container has, its own terminals, and the devices its claims gave it, to read and
