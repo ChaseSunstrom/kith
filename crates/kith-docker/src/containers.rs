@@ -2523,7 +2523,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn a_wait_for_the_next_exit_answers_its_head_at_once_and_the_code_after_the_start() {
         let rig = live(None);
