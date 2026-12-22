@@ -139,7 +139,8 @@ fn write_site(dir: &Path, out: &Path) {
     std::fs::write(out.join("site.rs"), code).expect("OUT_DIR/site.rs");
 }
 
-/// os/features' `# pci:` lines as `OS_FEATURES` (devices.rs matches the PCI bus against it): each
+/// os/features' `# conflicts:` lines as `OS_CONFLICTS` (devices.rs and build.sh refuse a pair), and
+/// its `# pci:` lines as `OS_FEATURES` (devices.rs matches the PCI bus against it): each
 /// feature that has some, by name, with its vendor and device ids as sysfs writes them (or
 /// `vendor:*`). A line that is not `vendor:device` in hex (or `vendor:*`), or a `#pci:`/`# PCI:` line not written `# pci:`, stops the
 /// build, so a typo is not a card never matched. kithd is only built in this repository, so a
@@ -156,10 +157,33 @@ fn features_table() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "config"))
         .collect();
     files.sort();
+    let known: Vec<String> = files
+        .iter()
+        .map(|file| file.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
     let mut table = String::from("pub const OS_FEATURES: &[(&str, &[(&str, &str)])] = &[\n");
+    let mut conflicts = String::from("pub const OS_CONFLICTS: &[(&str, &[&str])] = &[\n");
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         let name = file.file_stem().unwrap().to_str().unwrap();
+        // A feature's `# conflicts:` names the features it does not go with: each must be a feature.
+        let others: Vec<String> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# conflicts:"))
+            .flat_map(str::split_whitespace)
+            .map(|other| {
+                if !known.iter().any(|feature| feature == other) {
+                    panic!(
+                        "{}: `# conflicts:` names '{other}', which is no feature",
+                        file.display()
+                    );
+                }
+                format!("{other:?}")
+            })
+            .collect();
+        if !others.is_empty() {
+            conflicts.push_str(&format!("    ({name:?}, &[{}]),\n", others.join(", ")));
+        }
         let ids: Vec<(String, String)> = text
             .lines()
             .filter(|line| {
@@ -196,7 +220,8 @@ fn features_table() {
         table.push_str(&format!("    ({name:?}, &[{}]),\n", pairs.join(", ")));
     }
     table.push_str("];\n");
-    std::fs::write(&out, table).unwrap();
+    conflicts.push_str("];\n");
+    std::fs::write(&out, table + &conflicts).unwrap();
 }
 
 /// The directory of the toolchain's `ld.lld` (the one rustc itself links with where lld is
