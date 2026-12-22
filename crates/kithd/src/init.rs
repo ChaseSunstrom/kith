@@ -2797,6 +2797,51 @@ mod tests {
         }
     }
 
+    /// A late card that holds the way out keeps it when its own lease is renewed: it is the holder,
+    /// so only another card is refused it, and a boot card takes it from a late holder.
+    #[test]
+    fn init_a_late_card_that_holds_the_way_out_may_renew_it() {
+        let mut held = Held::default();
+        held.note_late(5);
+        held.add(
+            5,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+            Vec::new(),
+        );
+        assert!(
+            held.way_for(5, true),
+            "the late holder keeps the way out when it renews"
+        );
+        assert!(!held.way_for(6, true), "another late card is refused");
+        assert!(held.way_for(6, false), "a boot card takes it from a late holder");
+    }
+
+    /// The way-out rule each card is given, as `keep` and `rescan` are given it: a boot card and a
+    /// late card, each refused where another card holds the route, and the holder itself allowed.
+    /// (It is the shared table: these cards are forgotten at the end.)
+    #[test]
+    fn init_the_way_out_rule_each_card_is_given_is_the_held_tables() {
+        held().add(
+            90,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+            Vec::new(),
+        );
+        assert!(
+            !way_of(91, false)(),
+            "a boot card is refused where another boot card holds it"
+        );
+        assert!(!way_of(92, true)(), "a late card is refused where a card holds it");
+        assert!(way_of(90, false)(), "the holder itself keeps it");
+        assert!(way_of(90, true)(), "a late holder keeps it when it renews");
+        held().forget(90);
+    }
+
     #[test]
     fn init_a_late_card_that_holds_the_way_out_gives_it_to_a_boot_card_that_leases_a_router() {
         let gateway = Ipv4Addr::new(10, 0, 0, 1);

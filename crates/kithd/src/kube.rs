@@ -1623,10 +1623,10 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
     }
 }
 
-/// Whether two items of a list have one key: their `by`, and for a port under server-side
-/// apply (`ssa`) their protocol too, so 53/UDP and 53/TCP are two ports.
+/// Whether two items of a list have one key: their `by`, and under server-side apply (`ssa`) the
+/// rest of their key too (a port's protocol, a constraint's `whenUnsatisfiable`).
 fn same_key(a: &Value, b: &Value, by: &str, ssa: bool) -> bool {
-    a[by] == b[by] && (!ssa || !is_port(by) || protocol(a) == protocol(b))
+    a[by] == b[by] && (!ssa || item_key(by, a) == item_key(by, b))
 }
 
 /// The list of a strategic patch merged into the list that is there: each item into the
@@ -1878,6 +1878,16 @@ fn is_port(by: &str) -> bool {
     matches!(by, "port" | "containerPort")
 }
 
+/// Whether a list's items are keyed by `by` and one more field as well, under server-side apply:
+/// a topology spread constraint is by its topology key and its `whenUnsatisfiable`, so two may
+/// share the key (the strategic merge patch of Kubernetes still names them by the key alone).
+fn second_key(by: &str) -> Option<&'static str> {
+    match by {
+        "topologyKey" => Some("whenUnsatisfiable"),
+        _ => None,
+    }
+}
+
 /// A port's protocol, TCP when it says none.
 fn protocol(item: &Value) -> &str {
     item["protocol"].as_str().unwrap_or("TCP")
@@ -1889,12 +1899,17 @@ fn item_key(by: &str, item: &Value) -> String {
     if is_port(by) {
         key.insert("protocol".into(), protocol(item).into());
     }
+    if let Some(field) = second_key(by).filter(|field| !item[*field].is_null()) {
+        key.insert(field.into(), item[field].clone());
+    }
     Value::Object(key).to_string()
 }
 
 /// A field path as this build writes it. A port's key from before ports had protocols names it by
 /// its number alone (`k:{"port":53}`): it is given the protocol of the live port with that number
-/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly.
+/// (TCP when it has none), so an owner's paths and the paths a config sets compare exactly. A
+/// topology constraint's key from before `whenUnsatisfiable` was in it is given the live
+/// constraint's, for the same reason: one key was all a topology key could have then.
 fn renamed(object: &Value, at: &Path) -> Path {
     let mut here = object;
     let mut out = Path::with_capacity(at.len());
@@ -1918,6 +1933,13 @@ fn renamed(object: &Value, at: &Path) -> Path {
         {
             let protocol = items.iter().find(|item| item[by] == key[by]).map_or("TCP", protocol);
             key.insert("protocol".into(), protocol.into());
+        }
+        if let Some(field) = second_key("topologyKey").filter(|field| !key.contains_key(*field))
+            && let Some(by) = key.get("topologyKey")
+            && let Some(live) = items.iter().find(|item| item["topologyKey"] == *by)
+            && !live[field].is_null()
+        {
+            key.insert(field.into(), live[field].clone());
         }
         let key = Value::Object(key);
         here = items
@@ -2069,7 +2091,6 @@ fn shown(path: &Path) -> String {
     path.iter().map(step).collect()
 }
 
-/// Kubernetes's words for fields another manager has and the apply would change.
 /// The paths of `fields` that overlap `at`: one above it (a prefix of it), or one under it.
 fn overlapping(fields: &BTreeSet<Path>, at: &Path) -> Vec<Path> {
     let above = (1..at.len())
@@ -2115,6 +2136,7 @@ fn expanded(object: &Value, at: Path) -> Vec<Path> {
     out
 }
 
+/// Kubernetes's words for fields another manager has and the apply would change.
 fn conflicts(found: &[(String, String, Path)]) -> No {
     let mut by_manager: Vec<(&str, &str, Vec<String>)> = Vec::new();
     for (name, version, path) in found {
@@ -2143,16 +2165,25 @@ fn conflicts(found: &[(String, String, Path)]) -> No {
     status(StatusCode::CONFLICT, "Conflict", why)
 }
 
-/// Takes the field at `path` out of `value`, and what it leaves empty with it; whether `value`
-/// is itself empty then.
-fn unset(value: &mut Value, path: &[String]) -> bool {
+/// Takes the field at `path` out of `value`, and what it leaves empty with it, unless `keep` has the
+/// container at its path (see [`unset_at`]). Returns whether `value` is itself empty then.
+fn unset(value: &mut Value, path: &[String], keep: &BTreeSet<Path>) -> bool {
+    unset_at(value, path, &mut Vec::new(), keep)
+}
+
+/// [`unset`] with `at`, the path of `value` in the object, to tell a container that is `keep` apart: an
+/// apply that empties a mapping or a list item that it sets itself, or another manager owns, leaves it
+/// as it is, empty, and does not take it out with its fields.
+fn unset_at(value: &mut Value, path: &[String], at: &mut Path, keep: &BTreeSet<Path>) -> bool {
     let Some((step, rest)) = path.split_first() else {
         return true;
     };
-    match (value, step.split_once(':')) {
+    at.push(step.clone());
+    let empty = match (value, step.split_once(':')) {
         (Value::Object(map), Some(("f", field))) => {
             if let Some(child) = map.get_mut(field)
-                && unset(child, rest)
+                && unset_at(child, rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
                 map.remove(field);
             }
@@ -2162,15 +2193,32 @@ fn unset(value: &mut Value, path: &[String]) -> bool {
             let key: Value = serde_json::from_str(key).unwrap_or_default();
             // (A port with no protocol is TCP, as its key says.)
             let named = |item: &Value| matches_key(item, &key);
-            if let Some(at) = items.iter().position(named)
-                && unset(&mut items[at], rest)
+            if let Some(index) = items.iter().position(named)
+                && unset_at(&mut items[index], rest, at, keep)
+                && (rest.is_empty() || !keep.contains(&*at))
             {
-                items.remove(at);
+                items.remove(index);
             }
             items.is_empty()
         }
         _ => false,
-    }
+    };
+    at.pop();
+    empty
+}
+
+/// Whether the field at `at` of `object` is a mapping. A mapping with fields is recorded by its
+/// parts, so a path above another manager's field whose live value is a mapping was set as `{}`.
+fn is_mapping_at(object: &Value, at: &Path) -> bool {
+    value_at(object, at).is_some_and(Value::is_object)
+}
+
+/// Whether `fields` has `at` or a path under it: a field another manager holds, in any part of it.
+fn held_under(fields: &BTreeSet<Path>, at: &Path) -> bool {
+    fields
+        .range(at.clone()..)
+        .next()
+        .is_some_and(|theirs| theirs.starts_with(at))
 }
 
 /// Whether `at` is the key of an item that other managers still have fields of: the item
@@ -2230,10 +2278,6 @@ fn whole_items(
     whole
 }
 
-/// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
-/// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
-/// no other manager has them. Another manager's field `who` would change is a conflict, but
-/// with `force`, when it is `who`'s.
 /// Refuses a keyed list the API server would: an item with no key, or two with one key (a port's
 /// key is its number and protocol). Under apply such a list cannot be merged item by item, and
 /// is not written whole either, so the refusal names the key.
@@ -2259,6 +2303,10 @@ fn unique_keys(list: &str, value: &Value) -> Result<(), String> {
     }
 }
 
+/// What `live` (none: not there) comes to when `who` applies `config` to it: the fields `who`
+/// sets, over what is there; the fields `who` set before and leaves out of it taken out, where
+/// no other manager has them. Another manager's field `who` would change is a conflict, but
+/// with `force`, when it is `who`'s.
 fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bool) -> Result<Value, No> {
     unique_keys("", &config).map_err(invalid)?;
     let mut live = live.unwrap_or_else(|| json!({}));
@@ -2270,14 +2318,23 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut found = Vec::new();
     for (at, value) in &sets {
         for other in all.iter().filter(|other| other.name != who) {
-            if other.fields.contains(at) && held.get(at) != Some(value) {
+            // (An empty mapping over a live mapping is no change to it: a mapping with fields is recorded
+            // by its parts, so its live value is not `{}` and the exact path is not the one it is set at.)
+            let over_mapping = value.as_object().is_some_and(|map| map.is_empty()) && is_mapping_at(&live, at);
+            if other.fields.contains(at) && held.get(at) != Some(value) && !over_mapping {
                 found.push((other.name.clone(), other.version.clone(), at.clone()));
             }
             // (A path that overlaps this one, above it or under it, is another manager's too: a
-            // list set empty over its items, or a leaf set over a mapping that has fields.)
+            // list set empty over its items, or a leaf set over a mapping that has fields. An
+            // empty mapping sets nothing under it, so the fields under it are no conflict.)
+            // (The same whichever applied first: a mapping that another set empty, above this path, is
+            // no conflict either.)
+            let empty_map = value.as_object().is_some_and(|map| map.is_empty());
             found.extend(
                 overlapping(&other.fields, at)
                     .into_iter()
+                    .filter(|theirs| !(empty_map && theirs.len() > at.len()))
+                    .filter(|theirs| !(theirs.len() < at.len() && is_mapping_at(&live, theirs)))
                     .map(|theirs| (other.name.clone(), other.version.clone(), theirs)),
             );
         }
@@ -2304,7 +2361,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     let mut gone: Vec<&Path> = mine
         .iter()
         .filter(|at| !sets.contains_key(*at) && !under.contains(*at))
-        .filter(|at| !others.iter().any(|other| other.fields.contains(*at)))
+        .filter(|at| !others.iter().any(|other| held_under(&other.fields, at)))
         .filter(|at| !shielded(at, &others))
         .collect();
     gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
@@ -2312,13 +2369,20 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
     patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it
     // is then left to look for by a key that a removal has just taken out.)
+    // (A container that the config sets, or another manager has a field of, stays as it is when
+    // its fields go: `{}`, not nothing.)
+    let keep: BTreeSet<Path> = sets
+        .keys()
+        .cloned()
+        .chain(others.iter().flat_map(|other| other.fields.iter().cloned()))
+        .collect();
     let whole = whole_items(&mine, &gone, &sets, &under, &others);
     for item in &whole {
-        unset(&mut object, item);
+        unset(&mut object, item, &keep);
     }
     for at in gone {
         if !whole.iter().any(|item| at.starts_with(item)) {
-            unset(&mut object, at);
+            unset(&mut object, at, &keep);
         }
     }
     let fields: BTreeSet<Path> = sets.into_keys().collect();
@@ -2356,8 +2420,11 @@ fn updated(live: &Value, after: &mut Value) {
         return;
     }
     let (before, now) = (fields_of(live), fields_of(after));
+    // (A path with no value left in `after` is no manager's: the mapping it was in is gone with it.)
     for manager in &mut all {
-        manager.fields.retain(|at| before.get(at) == now.get(at));
+        manager
+            .fields
+            .retain(|at| before.get(at) == now.get(at) && value_at(&*after, at).is_some());
     }
     managed(after, all);
 }
@@ -7297,7 +7364,73 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(b.clone()), web(json!([])), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("with \"b\""), "{}", no.why);
-        assert!(apply(Some(b), web(json!([])), "a", "v1", true).is_ok());
+        let forced = apply(Some(b), web(json!([])), "a", "v1", true).unwrap();
+        // With force the items are a's: b loses the paths under them, and keeps the fields it has
+        // that a also sets (the container's name and image).
+        let left: Vec<String> = who(&forced)
+            .into_iter()
+            .filter(|(name, _)| name == "b")
+            .flat_map(|(_, fields)| fields)
+            .collect();
+        assert!(left.iter().all(|path| !path.contains("f:env")), "{left:?}");
+        assert!(left.iter().any(|path| path.ends_with("/f:image")), "{left:?}");
+    }
+
+    /// Two constraints may share a topology key when they differ in `whenUnsatisfiable`: under
+    /// server-side apply Kubernetes keys them by both. An object applied before that was keyed by
+    /// the key alone still has its constraint's fields when it is applied again.
+    #[test]
+    fn two_topology_spread_constraints_on_one_key_are_two_items() {
+        let pod = |constraints: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "topologySpreadConstraints": constraints } })
+        };
+        let spread =
+            |when: &str, skew: u64| json!({ "topologyKey": "zone", "whenUnsatisfiable": when, "maxSkew": skew });
+        let two = json!([spread("DoNotSchedule", 1), spread("ScheduleAnyway", 2)]);
+        let made = apply(None, pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(made["spec"]["topologySpreadConstraints"], two, "{made}");
+        let again = apply(Some(made), pod(two.clone()), "m", "v1", false).unwrap();
+        assert_eq!(again["spec"]["topologySpreadConstraints"], two, "{again}");
+        // Two with one key and one `whenUnsatisfiable` are one key, refused as the server refuses them.
+        let same = json!([spread("DoNotSchedule", 1), spread("DoNotSchedule", 2)]);
+        let no = apply(None, pod(same), "m", "v1", false).unwrap_err();
+        assert_eq!(no.code, StatusCode::UNPROCESSABLE_ENTITY, "{}", no.why);
+
+        let owned = json!({ "manager": "m", "operation": "Apply", "apiVersion": "v1", "time": "2001-01-01T00:00:00Z",
+            "fieldsType": "FieldsV1", "fieldsV1": { "f:spec": { "f:topologySpreadConstraints": {
+                "k:{\"topologyKey\":\"zone\"}": { "f:maxSkew": {}, "f:topologyKey": {}, "f:whenUnsatisfiable": {} } } } } });
+        let stored = json!({ "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": "p", "managedFields": [owned] },
+            "spec": { "topologySpreadConstraints": [spread("DoNotSchedule", 1)] } });
+        let one = json!([spread("DoNotSchedule", 1)]);
+        let next = apply(Some(stored), pod(one.clone()), "m", "v1", false).unwrap();
+        assert_eq!(next["spec"]["topologySpreadConstraints"], one, "{next}");
+    }
+
+    /// An empty mapping (`emptyDir: {}`) sets only itself: another manager's field under it is no
+    /// conflict, and it keeps that field when its own apply leaves the mapping out.
+    #[test]
+    fn an_empty_mapping_sets_nothing_under_it() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let b = apply(None, pod(json!({ "medium": "Memory" })), "b", "v1", false).unwrap();
+        let a = apply(Some(b.clone()), pod(json!({})), "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            a["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{a}"
+        );
+        let bare = json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+            "spec": { "volumes": [{ "name": "data" }] } });
+        let left = apply(Some(a), bare, "a", "v1", false).unwrap_or_else(|no| panic!("{}", no.why));
+        assert_eq!(
+            left["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]),
+            "{left}"
+        );
     }
 
     /// Ownership of a whole list from before its items were keyed is its items' keyed leaves when
@@ -7329,6 +7462,168 @@ spec: {role: writer, subjects: [carol]}
         let no = apply(Some(stored), svc(changed), "a", "v1", false).unwrap_err();
         assert_eq!(no.code, StatusCode::CONFLICT, "{}", no.why);
         assert!(no.why.contains("conflict with \"b\""), "{}", no.why);
+    }
+
+    /// A mapping that an apply empties is kept as `{}` while another manager owns it: the owner of
+    /// `emptyDir: {}` keeps the volume's source when the other manager lets go of its medium.
+    #[test]
+    fn an_emptied_mapping_another_manager_has_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let medium = json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }]);
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let a = apply(
+            Some(b),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "a",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(a["spec"]["volumes"], medium, "{a}");
+        let gone = apply(Some(a), pod(json!([{ "name": "data" }])), "b", "v1", false).unwrap();
+        assert_eq!(
+            gone["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{gone}"
+        );
+        let owners = who(&gone);
+        assert!(
+            owners
+                .iter()
+                .any(|(name, fields)| name == "a" && fields.iter().any(|at| at.ends_with("f:emptyDir"))),
+            "{owners:?}"
+        );
+    }
+
+    /// A mapping this manager empties is kept as `{}` when it is still set: `emptyDir: {}` after
+    /// `emptyDir: {medium: Memory}` is a volume with an empty source, not no source.
+    #[test]
+    fn an_emptied_mapping_this_manager_sets_is_kept_as_empty() {
+        let pod = |volumes: Value| json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" }, "spec": { "volumes": volumes } });
+        let first = apply(
+            None,
+            pod(json!([{ "name": "data", "emptyDir": { "medium": "Memory" } }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        let emptied = apply(
+            Some(first),
+            pod(json!([{ "name": "data", "emptyDir": {} }])),
+            "m",
+            "v1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            emptied["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{emptied}"
+        );
+    }
+
+    /// An empty mapping conflicts with no other manager's field under it, whichever applied first:
+    /// `emptyDir: {}` then another's `emptyDir: {medium: Memory}` is as much accepted as the reverse.
+    #[test]
+    fn an_empty_mapping_conflicts_with_no_field_under_it_in_either_order() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        // An apply without force, as the manager that makes it: each is stated in full, so a repeat is
+        // the same config again, and a change is one field more or another value of one.
+        let step = |live: Value, volume: Value, who: &str| {
+            apply(Some(live), pod(volume.clone()), who, "v1", false)
+                .unwrap_or_else(|no| panic!("{who} applies {volume}: {}", no.why))
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let (disk, sized) = (
+            json!({ "medium": "Disk" }),
+            json!({ "medium": "Disk", "sizeLimit": "1Gi" }),
+        );
+        let want = json!([{ "name": "data", "emptyDir": sized.clone() }]);
+        // The empty mapping first: then the other's field under it, again, changed, and with one more.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let mut live = step(a, medium.clone(), "b");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty.clone(), "a");
+        assert_eq!(live["spec"]["volumes"], want, "empty first: {live}");
+        // The field first, then the empty mapping over it: the same rounds, the other way about.
+        let b = apply(None, pod(medium.clone()), "b", "v1", false).unwrap();
+        let mut live = step(b, empty.clone(), "a");
+        for volume in [medium.clone(), disk.clone(), sized.clone()] {
+            live = step(live, volume, "b");
+        }
+        let live = step(live, empty, "a");
+        assert_eq!(live["spec"]["volumes"], want, "field first: {live}");
+    }
+
+    /// Applying `emptyDir: {}` where the live value is a mapping (another manager's field under it) is
+    /// no conflict, so a manager that owns `{}` may apply it again, and one that drops its field under
+    /// the mapping may apply `{}` (the review's sequences, without force).
+    #[test]
+    fn an_empty_mapping_over_a_live_mapping_is_no_conflict() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        // A owns the empty mapping, B the field under it; B then applies {} to drop its field.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        let dropped = apply(Some(ab), pod(empty.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b drops its field: {}", no.why));
+        assert_eq!(
+            dropped["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": {} }]),
+            "{dropped}"
+        );
+        // A and C own the empty mapping, B the field; A repeats its unchanged apply.
+        let a = apply(None, pod(empty.clone()), "a", "v1", false).unwrap();
+        let c = apply(Some(a), pod(empty.clone()), "c", "v1", false).unwrap();
+        let b = apply(Some(c), pod(medium.clone()), "b", "v1", false).unwrap();
+        let again = apply(Some(b), pod(empty.clone()), "a", "v1", false)
+            .unwrap_or_else(|no| panic!("a repeats {{}} under b's field: {}", no.why));
+        assert_eq!(
+            again["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{again}"
+        );
+    }
+
+    /// A path with no value left in the object is no manager's: when the update takes the whole
+    /// mapping out, another manager's `{}` and the field under it go, and the field's owner may apply
+    /// it again without a conflict with the mapping that is gone.
+    #[test]
+    fn a_path_with_no_value_left_is_dropped_by_an_update() {
+        let pod = |volume: Value| {
+            json!({ "apiVersion": "v1", "kind": "Pod", "metadata": { "name": "p" },
+                "spec": { "volumes": [{ "name": "data", "emptyDir": volume }] } })
+        };
+        let (empty, medium) = (json!({}), json!({ "medium": "Memory" }));
+        let a = apply(None, pod(empty), "a", "v1", false).unwrap();
+        let ab = apply(Some(a), pod(medium.clone()), "b", "v1", false).unwrap();
+        // A PUT takes the emptyDir out of the object.
+        let mut after = ab.clone();
+        after["spec"]["volumes"] = json!([{ "name": "data" }]);
+        updated(&ab, &mut after);
+        let owners = who(&after);
+        assert!(
+            owners
+                .iter()
+                .all(|(_, fields)| fields.iter().all(|at| !at.contains("f:emptyDir"))),
+            "no owner keeps a path under a mapping that is gone: {owners:?}"
+        );
+        let back = apply(Some(after), pod(medium.clone()), "b", "v1", false)
+            .unwrap_or_else(|no| panic!("b applies its field again: {}", no.why));
+        assert_eq!(
+            back["spec"]["volumes"],
+            json!([{ "name": "data", "emptyDir": medium }]),
+            "{back}"
+        );
     }
 
     /// What is managed survives what is stored (FieldsV1, in the object as it was sent) and

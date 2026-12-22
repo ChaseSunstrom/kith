@@ -184,6 +184,14 @@ The workload controller has no debounce. A change wakes it immediately. A proces
 or a pending deadline can also wake it, and it checks again after at most 10 seconds
 when idle.
 
+## Going back to a revision
+
+`POST /v1/rollback/KEY?to=N` makes revision N of KEY the current one. With `&base=R` it is
+made over revision R, the head the caller read: the store refuses it if the head has moved
+since, which `kith rollback --base R` relies on. A signed rollback (`spec.signing: required`)
+names no base and is refused with one: the signature covers the revision, not the base, so
+the signer sends the apply of that revision instead.
+
 ## Kinds of your own
 
 A `KindDefinition` makes a new kind, whose resources are applied, listed, watched, kept with

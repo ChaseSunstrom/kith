@@ -60,6 +60,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// as file handles beside it).
 pub const MAX_REQUEST: usize = 256 * 1024;
 
+/// The most a Service table's entries may be, in bytes of JSON: a table is one request, and kithd
+/// leaves what would not fit to its own proxy (`services::kernel_table`). Room is left for the
+/// request around them.
+pub(crate) const MOST_TABLE_BYTES: usize = MAX_REQUEST - 4096;
+
 /// The ports kithd serves on itself: its API, the registry and the mesh's WireGuard. The
 /// root part refuses to bind them for the serving part, which would otherwise have it take
 /// over what it serves.
@@ -84,7 +89,7 @@ const MOST_ARGV_BYTES: usize = 64 << 10;
 const MOST_SERVICE_ADDRESSES: usize = 4096;
 /// The most entries one `ServiceTable` has (a Service port each), and the most backends one has
 /// here: the table is one message, at most `MAX_REQUEST`, and a Service port with more is for no node.
-const MOST_SERVICE_ENTRIES: usize = 1024;
+pub(crate) const MOST_SERVICE_ENTRIES: usize = 1024;
 const MOST_SERVICE_HERE: usize = 256;
 
 /// What a socket is for: only these two, so a request for any other protocol does not read.
@@ -217,7 +222,8 @@ pub enum Request {
     },
     /// The kernel's program for the Services' entries, IPv4 (`v4`) or IPv6, put on the containers'
     /// cgroup in place of the one there: made here from the entries, which name the Services' ports
-    /// and their backends, and none of its bytes (T-1089). Empty entries take the program away.
+    /// and their backends, and none of its bytes (T-1089). Empty entries put a program that passes
+    /// nothing, so every connection is kithd's again.
     ServiceTable { v4: bool, entries: Vec<Entry> },
 }
 
@@ -1219,9 +1225,39 @@ pub trait Hands {
     }
 }
 
+/// Why the root part refuses one entry of a Service table, told the cluster's Service `prefix` and
+/// this node's IPv4 `range`, or none. kithd leaves an entry refused here to its own proxy before it
+/// asks (`services::kernel_table`), so one entry costs its Service and not the table.
+pub(crate) fn entry_refusal(prefix: Ipv6Addr, range: Option<kith_mesh::pod::Range>, entry: &Entry) -> Option<String> {
+    let (service, port) = entry.service;
+    let in_range = match service {
+        IpAddr::V6(a) => kith_mesh::is_service_address(prefix, a),
+        IpAddr::V4(a) => range.is_some_and(|range| range.contains(a)),
+    };
+    if !in_range || port == 0 {
+        return Some(format!(
+            "{service}:{port}: not a Service's address and port of this node"
+        ));
+    }
+    if entry.elsewhere == Some(0) {
+        return Some(format!("{service}:{port}: a port of 0 for the other nodes"));
+    }
+    if entry.all < entry.here.len() as u32 {
+        return Some(format!("{service}:{port}: more backends here than there are"));
+    }
+    entry.here.iter().find_map(|at| {
+        let family = at.ip().is_ipv4() == service.is_ipv4();
+        // (A backend is a replica's address. A replica of a Workload without `pod: true` answers on
+        // this node's loopback, so that is one; an IPv4 address written in IPv6 is not, for a
+        // connection of the other family would reach it.)
+        let sane = !at.ip().is_unspecified() && !at.ip().is_multicast() && !is_mapped(at.ip()) && at.port() != 0;
+        (!family || !sane).then(|| format!("{at}: not a backend of {service}:{port}"))
+    })
+}
+
 /// The kernel's program for the Services' `entries` (IPv4 or IPv6, `v4`) put on the containers'
 /// cgroup, as the root part of this node does it: asked of it, and in this process when there is no
-/// root part of its own (`Direct::new`). Empty entries take the program away.
+/// root part of its own (`Direct::new`). Empty entries put a program that passes nothing.
 pub fn service_table(v4: bool, entries: &[Entry]) -> std::io::Result<()> {
     match Direct::new().request(Request::ServiceTable {
         v4,
@@ -1256,25 +1292,43 @@ fn loopback_addresses(
             *lo.index.insert(index)
         }
     };
+    // (Each family runs to its end: a failure in one leaves the other's addresses cleaned and held.)
+    let mut failed = Vec::new();
     if !lo.cleaned6 {
-        let present = kith_mesh::addresses6(index).map_err(|e| e.to_string())?;
-        lo.held6.extend(crate::services::stale(prefix, present, v6));
-        lo.cleaned6 = true;
+        match kith_mesh::addresses6(index) {
+            Ok(present) => {
+                lo.held6.extend(crate::services::stale(prefix, present, v6));
+                lo.cleaned6 = true;
+            }
+            Err(e) => failed.push(e.to_string()),
+        }
     }
     if !lo.cleaned4 {
         // (Without a range this node has no IPv4 Service addresses, and none of an earlier kithd's are its own.)
-        if let Some(range) = range {
-            let present = kith_mesh::addresses4(index).map_err(|e| e.to_string())?;
-            lo.held4.extend(crate::services::v4::stale(&range, present, v4));
+        match range.map(|range| kith_mesh::addresses4(index).map(|present| (range, present))) {
+            Some(Ok((range, present))) => {
+                lo.held4.extend(crate::services::v4::stale(&range, present, v4));
+                lo.cleaned4 = true;
+            }
+            Some(Err(e)) => failed.push(e.to_string()),
+            None => lo.cleaned4 = true,
         }
-        lo.cleaned4 = true;
     }
     let six = kith_mesh::hold(index, &mut lo.held6, v6).map_err(|e| e.to_string());
     let four = match range {
         Some(_) => kith_mesh::hold4(index, &mut lo.held4, v4).map_err(|e| e.to_string()),
         None => Ok(()),
     };
-    six.and(four)
+    failed.extend([six.err(), four.err()].into_iter().flatten());
+    match failed.is_empty() {
+        true => Ok(()),
+        false => Err(failed.join("; ")),
+    }
+}
+
+/// Whether an address is an IPv4 one written in IPv6 (`::ffff:a.b.c.d`).
+fn is_mapped(address: IpAddr) -> bool {
+    matches!(address, IpAddr::V6(address) if address.to_ipv4_mapped().is_some())
 }
 
 /// The root part, as the serving part sees it.
@@ -1783,30 +1837,11 @@ impl<H: Hands> Direct<'_, H> {
     /// Nothing is put for a table that is refused, so the one there stays (T-1089).
     fn table_request(&self, v4: bool, entries: &[Entry]) -> Result<Reply, String> {
         let told = self.book.services_told().ok_or("this root part was told no Services")?;
-        for entry in entries {
-            let (service, port) = entry.service;
-            let in_range = match service {
-                IpAddr::V6(a) => kith_mesh::is_service_address(told.prefix, a),
-                IpAddr::V4(a) => told.range.is_some_and(|range| range.contains(a)),
-            };
-            if !in_range || port == 0 {
-                return Err(format!(
-                    "{service}:{port}: not a Service's address and port of this node"
-                ));
-            }
-            if entry.elsewhere == Some(0) {
-                return Err(format!("{service}:{port}: a port of 0 for the other nodes"));
-            }
-            if entry.all < entry.here.len() as u32 {
-                return Err(format!("{service}:{port}: more backends here than there are"));
-            }
-            for at in &entry.here {
-                let family = at.ip().is_ipv4() == service.is_ipv4();
-                let sane = !at.ip().is_unspecified() && !at.ip().is_multicast() && at.port() != 0;
-                if !family || !sane {
-                    return Err(format!("{at}: not a backend of {service}:{port}"));
-                }
-            }
+        if let Some(why) = entries
+            .iter()
+            .find_map(|entry| entry_refusal(told.prefix, told.range, entry))
+        {
+            return Err(why);
         }
         self.hands.service_table(v4, entries).map(|()| Reply::Done)
     }
@@ -4089,7 +4124,7 @@ mod tests {
     /// The kernel's Service program is made here from the entries, which are checked first: a Service
     /// outside its range, a port of 0, more backends than there are, a backend of another family or
     /// one that is no address, and too many entries or backends are refused, and the table there
-    /// stays. An empty table takes the program away (T-1089).
+    /// stays. An empty table puts a program that passes nothing (T-1089).
     #[test]
     fn a_service_table_outside_the_range_or_too_big_is_refused_and_the_table_kept() {
         let book = Book::new();
@@ -4125,6 +4160,7 @@ mod tests {
             vec![entry(web, 80, &["100.87.0.9:8080"], 1)],
             vec![entry(web, 80, &["[::]:8080"], 1)],
             vec![entry(web, 80, &["[ff02::1]:8080"], 1)],
+            vec![entry(web, 80, &["[::ffff:10.0.0.7]:8080"], 1)],
             many(MOST_SERVICE_ENTRIES + 1),
         ];
         for table in refused {
@@ -5025,6 +5061,92 @@ mod tests {
             std::fs::write(got.held().join("made"), "x").unwrap();
         });
         assert_eq!(std::fs::read_to_string(at.join("deep/er/made")).unwrap(), "x");
+    }
+
+    /// A replica of a Workload without `pod: true` answers on this node's own loopback, and kithd
+    /// plans that address as its backend (`reachable`): the table takes a loopback backend of either
+    /// family, as it takes any other address of this node.
+    #[test]
+    fn a_pod_less_replicas_loopback_backend_is_taken() {
+        let book = Book::new();
+        let prefix = kith_mesh::prefix(b"a cluster");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        book.set_services(prefix, Some(range)).unwrap();
+        let root = Direct::with(Fake::default(), &book);
+        let entry = |service: IpAddr, here: &str| Entry {
+            service: (service, 80),
+            here: vec![here.parse().unwrap()],
+            all: 1,
+            elsewhere: None,
+        };
+        let web = IpAddr::V6(kith_mesh::service_address(prefix, "default", "web"));
+        let v6 = vec![entry(web, "[::1]:8080")];
+        assert!(
+            root.request(Request::ServiceTable {
+                v4: false,
+                entries: v6.clone()
+            })
+            .is_ok(),
+            "an IPv6 loopback backend"
+        );
+        assert_eq!(*root.hands.tables.lock().unwrap(), [(false, v6)]);
+        let v4 = vec![entry("100.87.0.5".parse().unwrap(), "127.0.0.1:8080")];
+        assert!(
+            root.request(Request::ServiceTable {
+                v4: true,
+                entries: v4.clone()
+            })
+            .is_ok(),
+            "an IPv4 loopback backend"
+        );
+        assert_eq!(root.hands.tables.lock().unwrap().last(), Some(&(true, v4)));
+    }
+
+    /// The Services' requests cross the socket as the serving part sends them: a valid table is put
+    /// there, a refused one comes back refused, and the loopback's addresses are asked (T-1089).
+    #[test]
+    fn service_requests_cross_the_socket() {
+        let book = Book::new();
+        let prefix = kith_mesh::prefix(b"a cluster");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        book.set_services(prefix, Some(range)).unwrap();
+        let root = Direct::with(Fake::default(), &book);
+        let web = IpAddr::V6(kith_mesh::service_address(prefix, "default", "web"));
+        let backend: SocketAddr = format!("[{}]:8080", kith_mesh::node_address(prefix, "b"))
+            .parse()
+            .unwrap();
+        let good = vec![Entry {
+            service: (web, 80),
+            here: vec![backend],
+            all: 1,
+            elsewhere: None,
+        }];
+        let bad = vec![Entry {
+            service: (web, 0),
+            here: vec![backend],
+            all: 1,
+            elsewhere: None,
+        }];
+        let (sent, refused, addresses) = over_socket(&root, &Limits::default(), |socket| {
+            let sent = socket.request(Request::ServiceTable {
+                v4: false,
+                entries: good.clone(),
+            });
+            let refused = socket.request(Request::ServiceTable {
+                v4: false,
+                entries: bad,
+            });
+            let addresses = socket.request(Request::ServiceAddresses {
+                v6: BTreeSet::from([kith_mesh::service_address(prefix, "default", "web")]),
+                v4: BTreeSet::new(),
+            });
+            (sent, refused, addresses)
+        });
+        assert!(matches!(sent, Ok(Reply::Done)), "{sent:?}");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(addresses.is_ok(), "{addresses:?}");
+        assert_eq!(*root.hands.tables.lock().unwrap(), [(false, good)]);
+        assert_eq!(root.hands.loopbacks.lock().unwrap().len(), 1);
     }
 
     /// A regular file to stand for a unit's output (`/dev/null` is a device node: refused).
