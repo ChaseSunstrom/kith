@@ -30,6 +30,11 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::SystemTime;
 
+/// What an unpack says of a layer whose bytes are not those its digest names.
+fn not_what_it_names(digest: &str) -> String {
+    format!("layer {digest} is not what its digest names")
+}
+
 /// The newest format of a `refs/` note this build reads (and writes): a note with no number is 1.
 pub const INDEX_FORMAT: u32 = 1;
 
@@ -554,14 +559,18 @@ impl ImageStore {
                         ));
                     }
                     let mut hashed = Hashed(file.take(meta.len()), ring::digest::Context::new(&ring::digest::SHA256));
-                    unpack_layer_from(&mut hashed, &layer.media_type, rootfs, budget)?;
-                    // What the tar's end left unread is the layer's too.
-                    std::io::copy(&mut hashed, &mut std::io::sink()).ctx("reading a layer")?;
+                    let unpacked = unpack_layer_from(&mut hashed, &layer.media_type, rootfs, budget);
+                    // What the tar's end left unread is the layer's too. A layer that did not unpack is
+                    // read to its end and checked as well: a damaged one usually trips the tar reader
+                    // before its digest is reached, and it is the digest that says it is damaged.
+                    let rest = std::io::copy(&mut hashed, &mut std::io::sink());
                     let got = format!("sha256:{}", crate::keyless::hex(hashed.1.finish().as_ref()));
-                    match *digest == got {
-                        true => Ok(()),
-                        false => err(format!("layer {digest} is not what its digest names (it is {got})")),
+                    if *digest != got {
+                        return err(format!("{} (it is {got})", not_what_it_names(digest)));
                     }
+                    unpacked?;
+                    rest.ctx("reading a layer")?;
+                    Ok(())
                 })
             },
         )
@@ -938,9 +947,20 @@ impl ImageStore {
                 .iter()
                 .map(|blob| File::open(blob).ctx(format!("opening {}", blob.display())))
                 .collect::<Result<Vec<_>>>()?;
-            unpack(digest.clone(), manifest_text, files)
-                .await
-                .map_err(crate::Error)?;
+            if let Err(why) = unpack(digest.clone(), manifest_text, files).await {
+                // A stored layer that is not the bytes its digest names is damaged, and every pull that
+                // finds it would be refused the same way: it is let go here, and the next pull fetches it.
+                let mut let_go = false;
+                for (layer, blob) in manifest.layers.iter().zip(&layers) {
+                    if why.contains(&not_what_it_names(&layer.digest)) {
+                        let_go |= fs::remove_file(blob).is_ok();
+                    }
+                }
+                return Err(crate::Error(match let_go {
+                    true => format!("{why}; the damaged copy is let go, so pull again to fetch it"),
+                    false => why,
+                }));
+            }
         }
 
         let cfg = config.config.unwrap_or_default();
@@ -2001,6 +2021,35 @@ mod tests {
             assert!(!dir.join("store/blobs/sha256").join(hex).exists(), "a layer was kept");
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// A stored layer that is damaged is found by the pull that unpacks it, and let go there, so
+    /// the next pull of the image fetches it again and succeeds.
+    #[tokio::test]
+    async fn a_damaged_stored_layer_is_let_go_and_fetched_again() {
+        let (dir, _) = sandbox("damaged-layer");
+        let body = {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            tar.append_data(&mut h, "bin/hello", &b"hello"[..]).unwrap();
+            tar.into_inner().unwrap()
+        };
+        let registry = Layers::start();
+        registry.publish("1", &[(&body, 0)], &[]);
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let reference = format!("127.0.0.1:{}/team/hello:1", registry.port);
+        let image = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        let blob = dir.join("store/blobs/sha256").join(sha256_hex(&sha(&body)).unwrap());
+        fs::write(&blob, vec![b'x'; body.len()]).unwrap();
+        fs::remove_dir_all(image.rootfs.parent().unwrap()).unwrap();
+        let refused = store.pull(&reference, PullPolicy::Always).await;
+        assert!(refused.is_err(), "a damaged layer was unpacked");
+        assert!(!blob.exists(), "the damaged layer is still stored");
+        let again = store.pull(&reference, PullPolicy::Always).await.unwrap();
+        assert!(again.rootfs.join("bin/hello").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A gzip layer is named by the digest of the bytes as they lie on disk (the compressed
