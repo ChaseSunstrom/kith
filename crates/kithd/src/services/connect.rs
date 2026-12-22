@@ -4,6 +4,7 @@
 //! the kernel looks at it. kithd then never sees the connection. The program is the table
 //! itself, its entries written in as numbers, and made again when they change.
 
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::net::{IpAddr, SocketAddr};
 
@@ -15,8 +16,9 @@ pub const CGROUP: &str = "/sys/fs/cgroup/kith";
 /// a connection to itself (`here`), and where a pick of one of the others goes instead:
 /// kithd's listener on the same address for the other nodes' backends only. An entry of
 /// an IPv4 address is for the IPv4 program and holds only IPv4 addresses, one of an IPv6
-/// address only IPv6 ones ([`program`], [`program4`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// address only IPv6 ones ([`program`], [`program4`]). The root part makes the programs of these
+/// (`Request::ServiceTable`), so they cross the socket as they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub service: (IpAddr, u16),
     pub here: Vec<SocketAddr>,
@@ -167,12 +169,8 @@ impl Attached {
     }
 }
 
-/// Put the programs for `entries` on the containers' cgroup, in place of the ones there.
-pub fn attach(entries: &[Entry], netns: u64) -> Attached {
-    attach_with(entries, netns, put)
-}
-
-/// Put one program (`true`: the IPv4 one) on the containers' cgroup.
+/// Put one program (`true`: the IPv4 one) on the containers' cgroup, made from the entries by the
+/// root part (`root_part::service_table`).
 pub fn put(v4: bool, program: &[u8]) -> std::io::Result<()> {
     if let Err(e) = std::fs::create_dir(CGROUP)
         && e.kind() != std::io::ErrorKind::AlreadyExists
@@ -186,11 +184,12 @@ pub fn put(v4: bool, program: &[u8]) -> std::io::Result<()> {
     }
 }
 
-/// [`attach`] with `put` (`true` for the IPv4 program) to put each, so a test can have one refused.
-pub fn attach_with(entries: &[Entry], netns: u64, put: impl Fn(bool, &[u8]) -> std::io::Result<()>) -> Attached {
+/// Put both programs for `entries` through `put` (`true` for the IPv4 one): the IPv6 one first. The
+/// program itself is made from the entries where `put` is (the root part), so a test can have one refused.
+pub fn attach_with(entries: &[Entry], put: impl Fn(bool, &[Entry]) -> std::io::Result<()>) -> Attached {
     Attached {
-        v6: put(false, &program(entries, netns)),
-        v4: put(true, &program4(entries, netns)),
+        v6: put(false, entries),
+        v4: put(true, entries),
     }
 }
 
@@ -402,12 +401,12 @@ mod tests {
     /// A refused IPv4 attach leaves the IPv6 program as it was put, and the other way about.
     #[test]
     fn service_v4_table_a_refused_ipv4_attach_leaves_the_ipv6_hook_working() {
-        let put = std::cell::RefCell::new(Vec::new());
-        let refuse_v4 = |v4: bool, program: &[u8]| {
+        let put: std::cell::RefCell<Vec<Vec<Entry>>> = std::cell::RefCell::new(Vec::new());
+        let refuse_v4 = |v4: bool, entries: &[Entry]| {
             if v4 {
                 return Err(std::io::Error::other("injected: no INET4_CONNECT"));
             }
-            put.borrow_mut().push(program.to_vec());
+            put.borrow_mut().push(entries.to_vec());
             Ok(())
         };
         let entry = Entry {
@@ -416,10 +415,10 @@ mod tests {
             all: 1,
             elsewhere: None,
         };
-        let attached = attach_with(std::slice::from_ref(&entry), 7, refuse_v4);
+        let attached = attach_with(std::slice::from_ref(&entry), refuse_v4);
         assert!(attached.v6.is_ok());
         assert!(attached.v4.as_ref().unwrap_err().to_string().contains("injected"));
-        assert_eq!(*put.borrow(), [program(std::slice::from_ref(&entry), 7)]);
+        assert_eq!(*put.borrow(), [vec![entry.clone()]]);
         assert!(attached.all().is_err());
     }
 }
