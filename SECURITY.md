@@ -714,7 +714,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   the store says otherwise, or one written by hand, is not handed out there (the store
   could call the node's disk a GPU). `hardened` is all of them off, with a GPU the only
   Device; it also stops NodeWorkloads (DaemonSets), whose containers keep the node's users:
-  turn `host-users` back on to run them. (`host-users` holds a container's `host_users`, a
+  turn `host-users` back on to run them. A node whose policy is exactly `hardened` sets neither
+  its system clock nor its hardware clock, and its status shows the offset it found; `hardened,vms`
+  does set them, because the check is for the whole of `hardened`. (`host-users` holds a container's `host_users`, a
   NodeWorkload's; a container given a device, or a mount on a file system that cannot be
   id-mapped, keeps the node's users too, without it.) What a node refuses is not run there and the Workload's status says which word
   refused it; the Node's status says its policy. Every word is on where nothing is said:
@@ -1016,7 +1018,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   the CA node and never leaving it, and a self-signed certificate with X.509 name constraints that
   permit only the cluster's LAN domains (`spec.lanDomains` of a Cluster: the admin's list, by the
   lowest key's if several name one; `home.arpa`, `lan`, `internal` and `local` where none does) and
-  exclude `kith` and `cluster.local`. `kith ca export` hands out that certificate alone, from the
+  exclude `kith` and `cluster.local`. A name a Cluster gives must be one its owner holds: a single
+  label outside those four, and a public suffix from kith's short list (`co.uk`, `com.au` and ten
+  more), are refused; a multi-label public suffix not on that list is not detected, so the owner must
+  not name one. `kith ca export` hands out that certificate alone, from the
   node that holds it, over the local socket. A device that trusts it is bound by those constraints
   whatever the CA signs; the workloads' `ca.crt` and the mesh never trust it, and a host certificate
   does not verify against the cluster's root. Within the domains, whoever may write a Service may

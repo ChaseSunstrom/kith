@@ -858,6 +858,15 @@ async fn replica(
     });
     // (Raft's links look a voter's Node up in the store; the state holds Raft, so by a weak hold.)
     let _ = reach.set(Arc::downgrade(&shared));
+    // An older version logged a KindDefinition named as a pseudo-right, and replay keeps it: say so,
+    // since it grants nothing by its name now and a role on that name is no longer the right.
+    for key in api::reserved_definitions(&shared.store.lock().expect("nothing panics holding the store").store) {
+        eprintln!(
+            "kithd: {key}: a KindDefinition named as a pseudo-right is stored (an older version logged it): \
+             a role's grant on that name no longer gives the right, and the containers that asked for it are \
+             refused. Rename it (delete it, then apply it again under another kind) to use the kind again"
+        );
+    }
     // ponytail: an empty Raft is opened and ended again, so that what reads `shared.raft`
     // (who leads, who votes) needs no second path on a worker: it leads nothing and has no members.
     if let Some((mut store, at, _)) = view {

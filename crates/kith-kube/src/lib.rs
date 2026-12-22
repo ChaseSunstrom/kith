@@ -101,7 +101,8 @@ use Field::{Carried, Hint, Refused};
 /// The fields of the kinds that are taken, what becomes of each, and a value to try it
 /// with (JSON). `meta.` is an object's metadata, `pod.` a pod's spec wherever a kind has
 /// one, `podmeta.` its metadata, `container.` one of its containers and `probe.` either
-/// of a container's two checks; `[]` is every item of a list. A row stands for all that is under it, and a field that has no row is
+/// of a container's two checks; `init.` one of its init containers, which has the `container.` rows
+/// wherever it has none of its own; `[]` is every item of a list. A row stands for all that is under it, and a field that has no row is
 /// refused: the refused rows here are the ones worth saying.
 pub const FIELDS: &[(&str, Field, &str)] = &[
     ("meta.name", Carried, r#""web""#),
@@ -166,7 +167,11 @@ pub const FIELDS: &[(&str, Field, &str)] = &[
     ("pod.hostIPC", Refused, "true"),
     ("pod.shareProcessNamespace", Refused, "true"),
     ("pod.initContainers", Carried, r#"[{"name":"first","image":"busybox"}]"#),
-    ("pod.initContainers[].restartPolicy", Refused, r#""Always""#),
+    // An init container is a container, row for row, except where a sidecar's own fields (a
+    // restart policy, a probe or a hook that only a sidecar runs) would need one of its own.
+    ("init.restartPolicy", Refused, r#""Always""#),
+    ("init.startupProbe", Refused, r#"{"tcpSocket":{"port":80}}"#),
+    ("init.lifecycle", Refused, r#"{"exec":{"command":["sleep","5"]}}"#),
     ("pod.securityContext.runAsNonRoot", Carried, "true"),
     (
         "pod.ephemeralContainers",
@@ -510,6 +515,7 @@ fn place(kind: &str, at: &str) -> String {
         ("template.spec.containers[].livenessProbe.", "probe."),
         ("template.spec.containers[].readinessProbe.", "probe."),
         ("template.spec.containers[].", "container."),
+        ("template.spec.initContainers[].", "init."),
         ("template.spec.", "pod."),
         ("template.metadata.", "podmeta."),
     ];
@@ -532,10 +538,18 @@ fn within(inner: &str, outer: &str) -> bool {
 
 /// What [`FIELDS`] says of a place: its own row, or the nearest one it is under.
 fn field(place: &str) -> Field {
-    let rows = FIELDS.iter().filter(|(row, ..)| within(place, row));
     // (The longest: `secretKeyRef.optional` is said apart from `secretKeyRef`.)
-    rows.max_by_key(|(row, ..)| row.len())
-        .map_or(Refused, |(_, field, _)| *field)
+    let nearest = |place: &str| {
+        let rows = FIELDS.iter().filter(|(row, ..)| within(place, row));
+        rows.max_by_key(|(row, ..)| row.len()).map(|(_, field, _)| *field)
+    };
+    // An init container's place has the container's rows where it has none of its own.
+    let own = nearest(place);
+    match place.strip_prefix("init.") {
+        Some(rest) => own.or_else(|| nearest(&format!("container.{rest}"))),
+        None => own,
+    }
+    .unwrap_or(Refused)
 }
 
 /// One object being translated: what it collects names it.
@@ -2379,6 +2393,7 @@ spec:
                 "pod" => ("Deployment", format!("{pod_at}.{at}")),
                 "container" => ("Deployment", format!("{pod_at}.containers[].{at}")),
                 "probe" => ("Deployment", format!("{pod_at}.containers[].livenessProbe.{at}")),
+                "init" => ("Deployment", format!("{pod_at}.initContainers[].{at}")),
                 kind => (kind, at.to_string()),
             };
             let mut object = base(kind);
@@ -2423,20 +2438,56 @@ spec:
                 let from = json!([{ reference: { "name": "c" } }]);
                 object["spec"]["template"]["spec"]["containers"][0]["envFrom"] = from;
             }
-            if *row == "pod.initContainers[].restartPolicy" {
-                object["spec"]["template"]["spec"]["initContainers"] = json!([{ "name": "first", "image": "busybox" }]);
+            // An init container is a container row for row, so each container row is tried on one
+            // as well, and each init row on one: the first container, with its probes taken off,
+            // as the only init container.
+            let as_init = |object: &Value| {
+                let mut object = object.clone();
+                let spec = &mut object["spec"]["template"]["spec"];
+                let mut first = spec["containers"][0].clone();
+                first.as_object_mut().unwrap().retain(|key, _| !key.ends_with("Probe"));
+                // (The names differ, so that a row may name the init container `web` too.)
+                first["name"] = json!("first");
+                spec["containers"][0]["name"] = json!("main");
+                spec["initContainers"] = json!([first]);
+                object
+            };
+            let mut variants = vec![(object.clone(), at.clone(), *field)];
+            if let Some(rest) = row.strip_prefix("container.") {
+                // What an init container says of it is the container's row, unless kith refuses it
+                // there by a row of its own (a sidecar's probe or hook).
+                let own = FIELDS
+                    .iter()
+                    .find(|(r, ..)| r.strip_prefix("init.").is_some_and(|r| within(rest, r)));
+                let expected = own.map_or(*field, |(_, field, _)| *field);
+                variants.push((
+                    as_init(&object),
+                    at.replace("containers[].", "initContainers[]."),
+                    expected,
+                ));
             }
-            // What it is without the field: taken whole, and nothing said.
-            let plain = take(vec![object.clone(), service.clone()], false);
-            assert!(plain.refused.is_empty() && plain.hints.is_empty(), "{row}: {plain:?}");
-            set(&mut object, &at, value);
-            let taken = take(vec![object, service.clone()], false);
-            let said = places(&taken.hints).iter().any(|place| within(place, row));
-            let (hints, refused) = (&taken.hints, &taken.refused);
-            match field {
-                Carried => assert!(refused.is_empty() && !said, "{row}: {hints:?} {refused:?}"),
-                Hint => assert!(refused.is_empty() && said, "{row}: {hints:?} {refused:?}"),
-                Refused => assert!(!refused.is_empty(), "{row}: {hints:?}"),
+            if row.starts_with("init.") {
+                variants = vec![(as_init(&object), at.clone(), *field)];
+            }
+            for (mut object, at, field) in variants {
+                // What it is without the field: taken whole, and nothing said.
+                let plain = take(vec![object.clone(), service.clone()], false);
+                assert!(
+                    plain.refused.is_empty() && plain.hints.is_empty(),
+                    "{row} at {at}: {plain:?}"
+                );
+                set(&mut object, &at, value.clone());
+                let taken = take(vec![object, service.clone()], false);
+                // (A hint on an init container is said under `init.`, which is the row it is under here.)
+                let said = places(&taken.hints)
+                    .iter()
+                    .any(|place| within(place, row) || within(&place.replacen("init.", "container.", 1), row));
+                let (hints, refused) = (&taken.hints, &taken.refused);
+                match field {
+                    Carried => assert!(refused.is_empty() && !said, "{row} at {at}: {hints:?} {refused:?}"),
+                    Hint => assert!(refused.is_empty() && said, "{row} at {at}: {hints:?} {refused:?}"),
+                    Refused => assert!(!refused.is_empty(), "{row} at {at}: {hints:?}"),
+                }
             }
         }
     }

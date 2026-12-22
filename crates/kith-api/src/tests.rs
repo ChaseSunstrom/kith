@@ -1411,6 +1411,12 @@ fn custom_kind_definitions_are_checked() {
     // `Audit` is the role resource that reads the audit log: no definition takes it, in any case.
     assert!(wrong("kind: GameServer", "kind: Audit").contains("reserved"));
     assert!(wrong("kind: GameServer", "kind: AUDIT").contains("reserved"));
+    // `Unconfined` is the right to run a container with no seccomp filter: a submission may not
+    // name a kind so, in any case. (Not `check`: replay runs that again, and takes what was logged.)
+    let submitted = |kind: &str| one(&GAME.replace("kind: GameServer", &format!("kind: {kind}"))).submitted();
+    assert!(submitted("Unconfined").unwrap_err().contains("reserved"));
+    assert!(submitted("UNCONFINED").unwrap_err().contains("reserved"));
+    assert!(submitted("GameServer").is_ok());
     assert!(wrong("games.example.com", "kith.dev").contains("not kith.dev"));
     assert!(wrong("games.example.com", "games").contains("domain name"));
     assert!(wrong("version: v1", "version: one").contains("like v1 or v1beta1"));
@@ -1763,9 +1769,17 @@ fn cluster_fields_nothing_reads_are_named() {
         ))
     };
     let all = "{ domain: example.org, voters: [a], updatePolicy: { windows: [Sat 02:00-05:00] }, \
-               mesh: { port: 51820 }, values: { a: 1 }, images: [], ntp: 10.0.0.7 }";
-    let named = ["domain", "voters", "updatePolicy", "mesh", "values"];
+               mesh: { port: 51820, enabled: true, cidr: 'fd00::/64', ipv4: true }, values: { a: 1 }, images: [], ntp: 10.0.0.7 }";
+    let named = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
     assert_eq!(cluster(all).not_acted_on(), named);
+    // The mesh fields kithd reads are not named; the ones nothing reads (`cidr`, `ipv4`) are.
+    assert!(
+        cluster("{ mesh: { enabled: true, port: 51820 } }")
+            .not_acted_on()
+            .is_empty()
+    );
+    assert_eq!(cluster("{ mesh: { cidr: 'fd00::/64' } }").not_acted_on(), ["mesh.cidr"]);
+    assert_eq!(cluster("{ mesh: { ipv4: false } }").not_acted_on(), ["mesh.ipv4"]);
     assert_eq!(cluster("{ voters: [a] }").not_acted_on(), ["voters"]);
     for none in ["{}", "{ images: [] }", "{ voters: [] }"] {
         assert!(cluster(none).not_acted_on().is_empty(), "{none}");
@@ -1828,6 +1842,14 @@ fn lan_domains_and_the_hosts_the_cluster_issuer_signs_for() {
     let read = cluster("[home.arpa, Lan]").unwrap();
     assert_eq!(read.spec["lanDomains"], serde_json::json!(["home.arpa", "Lan"]));
     assert!(read.not_acted_on().is_empty());
+    // A single label outside LAN_DOMAINS, and a public suffix, would let the LAN CA sign for a
+    // public domain: refused. The LAN_DOMAINS, and a domain of one's own, are not.
+    // (Submitted: `check` takes them as replay does, so an older binary's Cluster still applies.)
+    for public in ["[com]", "[Com]", "[co.uk]", "[com.au]", "[home.arpa, com]"] {
+        let e = cluster(public).unwrap().submitted().expect_err(public);
+        assert!(e.contains("spec.lanDomains") && e.contains("public"), "{public}: {e}");
+    }
+    cluster("[Lan, internal, corp.example, example.co.uk, local, home.arpa]").unwrap();
     for wrong in [
         "[cluster.local]",
         "[kith]",
@@ -3024,6 +3046,90 @@ fn device_path_and_extra_nodes_are_plain_names_under_dev() {
             assert!(error.msg.contains("/dev/"), "{fields}: {}", error.msg);
         }
     }
+}
+
+/// A PCI device (`class: pci`) is its sysfs directory and no device node: the address of a
+/// device a VM may take, as the kernel writes it. Any other path or node of a PCI device, and a PCI
+/// path on another class, is refused.
+#[test]
+fn a_pci_device_is_its_sysfs_address_and_no_device_node() {
+    let read = |class: &str, fields: &str| {
+        let text = format!(
+            "apiVersion: kith.dev/v1\nkind: Device\nmetadata: {{ name: card }}\nspec: {{ node: n1, class: {class}, {fields} }}\n"
+        );
+        Resource::from_source(&text).and_then(|docs| docs.into_iter().collect::<Result<Vec<_>, _>>())
+    };
+    // Submitted: the shape is what `submitted` says. (Replay takes a stored one as it was, so
+    // `check` does not refuse a path that is not under /dev for a pci device.)
+    let submitted = |docs: Vec<Resource>| docs[0].submitted();
+    let good = read("pci", "path: /sys/bus/pci/devices/0000:01:00.0").unwrap();
+    assert_eq!(good[0].spec["class"], "pci");
+    submitted(good).unwrap();
+    submitted(read("pci", "path: /sys/bus/pci/devices/10000:e0:00.0").unwrap()).unwrap();
+    for fields in [
+        "path: /dev/null",
+        "path: /sys/bus/pci/devices/0000:01:00",
+        "path: /sys/bus/pci/devices/0000:01:00.0/driver",
+        "path: /sys/bus/pci/devices/0000:0g:00.0",
+        "path: /sys/bus/pci/devices/0000:01:00.0/../0000:02:00.0",
+        "path: /sys/bus/pci/devices/0000:01:00.0, nodes: [/dev/null]",
+        "nodes: []",
+    ] {
+        let said = submitted(read("pci", fields).unwrap()).expect_err(fields);
+        assert!(said.contains("path") || said.contains("nodes"), "{fields}: {said}");
+    }
+    // A PCI path on another class is refused by `check`, as any path that is not under /dev.
+    for fields in [
+        "path: /sys/bus/pci/devices/0000:01:00.0",
+        "path: /dev/dri/card0, nodes: [/sys/bus/pci/devices/0000:01:00.0]",
+    ] {
+        let error = read("gpu", fields).expect_err(fields);
+        assert!(
+            error.msg.contains("path") || error.msg.contains("nodes"),
+            "{fields}: {}",
+            error.msg
+        );
+    }
+}
+
+/// Replay takes what an older binary logged that a submission now refuses: a KindDefinition named
+/// `Unconfined`, a Cluster whose `lanDomains` names a public domain, a pci Device whose path is no
+/// sysfs address. Each is applied, with what came in its batch, and nothing is undone.
+#[test]
+fn replay_takes_a_reserved_or_public_name_an_older_binary_logged() {
+    let kind = one(&GAME.replace("kind: GameServer", "kind: Unconfined"));
+    let cluster = one(
+        "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: { name: home }\nspec: { ntp: 10.0.0.7, lanDomains: [com] }\n",
+    );
+    let device = one(
+        "apiVersion: kith.dev/v1\nkind: Device\nmetadata: { name: n1-pci }\nspec: { node: n1, class: pci, path: /dev/null }\n",
+    );
+    let other = one("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: x }\nspec: { data: { k: v } }\n");
+    for logged in [&kind, &cluster, &device] {
+        assert!(logged.submitted().is_err(), "{}: a new one is refused", logged.kind);
+    }
+    let mut store = Store::default();
+    store
+        .apply_all(vec![kind, cluster, device, other])
+        .expect("replay takes all four");
+    assert!(store.get("KindDefinition/gameserver").is_some());
+    assert_eq!(store.get("Cluster/home").unwrap().spec["ntp"], "10.0.0.7");
+    assert!(store.get("Device/n1-pci").is_some());
+    assert!(store.get("ConfigMap/default/x").is_some(), "the batch is not undone");
+}
+
+/// The LAN domains a stored Cluster names are read as the CA reads them: a public one is not
+/// among them, and a list of nothing else is the defaults.
+#[test]
+fn a_stored_public_lan_domain_is_not_read() {
+    use crate::kinds::{LAN_DOMAINS, lan_domains};
+    assert_eq!(lan_domains(&["com".into()]), LAN_DOMAINS.map(String::from));
+    assert_eq!(lan_domains(&["co.uk".into()]), LAN_DOMAINS.map(String::from));
+    assert_eq!(lan_domains(&["com".into(), "Corp.example".into()]), ["corp.example"]);
+    assert_eq!(
+        lan_domains(&["Lan".into(), "example.co.uk".into()]),
+        ["lan", "example.co.uk"]
+    );
 }
 
 #[test]

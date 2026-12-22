@@ -435,7 +435,11 @@ port 80 redirects. The ports need CAP_NET_BIND_SERVICE.
   Service's status, and makes a new one in the last third of its life. The signer is a LAN CA,
   apart from the cluster's root: its own key (which never leaves that node) and a certificate
   with X.509 name constraints for the cluster's LAN domains, `home.arpa`, `lan`, `internal` and
-  `local` unless a Cluster's `spec.lanDomains` names others. `kith ca export [FILE]`, run on the
+  `local` unless a Cluster's `spec.lanDomains` names others. Those must be domains you own: a
+  single label outside the four (`com`) and a public suffix from a short list (`co.uk`, `com.au`
+  and ten more) are refused, because a CA a phone trusts would sign for a whole public domain. The
+  list is partial: a multi-label public suffix it does not have, such as `ac.kr`, is not detected,
+  so never name one. `kith ca export [FILE]`, run on the
   CA's node, writes that certificate (never a key) for a phone or laptop to trust once; a device
   that trusts it takes nothing outside those domains from it. Change the domains and the CA's
   certificate is made again (another serial, the same key): on each device remove the old

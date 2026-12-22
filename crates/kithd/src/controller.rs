@@ -1595,7 +1595,7 @@ impl Controller {
             )
         };
         // What the root part will give a container: these device nodes and no others.
-        crate::root_part::claim(granted.values().flat_map(|granted| granted.devices.iter().cloned()));
+        crate::root_part::claim(crate::claims::root_part_nodes(&granted));
         let mut wanted: BTreeMap<String, Slot> = BTreeMap::new();
         // Replicas found running as both generations, which one is wanted is not known yet.
         let mut undecided: Vec<(String, u32)> = Vec::new();

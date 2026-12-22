@@ -507,6 +507,26 @@ impl Resource {
                 ));
             }
         }
+        // The refusals a new resource alone meets, kept out of `check`, which replay runs again:
+        // a stored one an older binary logged is applied as it was, and the readers are safe for it.
+        match self.kind.as_str() {
+            "Device" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::DeviceSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "Cluster" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::ClusterSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "KindDefinition" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            _ => {}
+        }
         self.metadata
             .namespace
             .as_deref()
@@ -546,13 +566,14 @@ impl Resource {
 
     /// The fields of its spec that are set and that nothing acts on: kept, and no rule in
     /// force for them. Whoever reads a file says them, so that nobody takes one for a rule.
-    /// (Today a Cluster's, of which kithd reads `images`, `home` and `ntp`.)
+    /// (Today a Cluster's, of which kithd reads `images`, `home`, `ntp`, `mesh.enabled` and
+    /// `mesh.port`; `mesh.cidr` and `mesh.ipv4` are kept and nothing reads them.)
     pub fn not_acted_on(&self) -> Vec<&'static str> {
-        let cluster = ["domain", "voters", "updatePolicy", "mesh", "values"];
+        let cluster = ["domain", "voters", "updatePolicy", "mesh.cidr", "mesh.ipv4", "values"];
         match self.kind.as_str() {
             "Cluster" => cluster
                 .into_iter()
-                .filter(|field| self.spec.get(field).is_some())
+                .filter(|field| self.spec.pointer(&format!("/{}", field.replace('.', "/"))).is_some())
                 .collect(),
             _ => Vec::new(),
         }

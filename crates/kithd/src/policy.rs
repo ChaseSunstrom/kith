@@ -191,13 +191,14 @@ fn held() -> Vec<&'static str> {
 }
 
 /// The classes of Device a policy may name (`devices=gpu+input`), as a Device's spec does.
-const CLASSES: [(&str, DeviceClass); 7] = [
+const CLASSES: [(&str, DeviceClass); 8] = [
     ("gpu", DeviceClass::Gpu),
     ("display", DeviceClass::Display),
     ("input", DeviceClass::Input),
     ("audio", DeviceClass::Audio),
     ("usb", DeviceClass::Usb),
     ("camera", DeviceClass::Camera),
+    ("pci", DeviceClass::Pci),
     ("other", DeviceClass::Other),
 ];
 

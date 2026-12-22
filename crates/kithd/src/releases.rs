@@ -1176,10 +1176,13 @@ pub fn writer_may(store: &Store, owner: &Resource, resources: &[Resource], gone:
     let taken = gone
         .iter()
         .map(|at| (at.clone(), crate::api::right_of(Verb::Delete, at)));
+    // The decision the API makes too (`api::unheld`): a stored pseudo-right is held by no one.
+    let stored = crate::api::stored_unconfined(store);
     let mut asked = made.chain(taken);
-    match asked
-        .find(|(_, (verb, kind, namespace, name))| !grants.may(verb, kind, namespace.as_deref(), name.as_deref()))
-    {
+    match asked.find(|(_, right)| {
+        crate::api::held_by_stored(right, stored)
+            || !grants.may(&right.0, &right.1, right.2.as_deref(), right.3.as_deref())
+    }) {
         Some(refused) => Err(short(refused)),
         None => Ok(()),
     }
