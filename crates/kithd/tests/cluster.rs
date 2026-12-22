@@ -568,6 +568,7 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
         }
         marks.get(&6) == Some(&"MarkGuarded")
             && marks.get(&9) == Some(&"MarkRegistration")
+            && marks.get(&10) == Some(&"MarkDrain")
             && marks.keys().copied().eq(2..=kith_store::FORMAT)
     };
     let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
@@ -2686,10 +2687,10 @@ fn a_signed_change_a_follower_cannot_pass_on_as_it_came_is_refused() {
     let (code, said) = at_beta("POST", "/v1/apply", 1, &required);
     assert_eq!(code, "200", "{said}");
 
-    // The drain of beta, signed and made at beta: refused there, and beta is not drained.
+    // An older signature without a revision and creation entry is refused at beta.
     let (code, said) = at_beta("POST", "/v1/drain/beta?do=drain", 2, "");
     assert!(
-        code != "200" && said.contains("not passed on as it came"),
+        code == "403" && said.contains("Node revision and creation entry"),
         "{code} {said}"
     );
     let node = alpha.ok(&["get", "node/beta", "-o", "json"]);
@@ -4814,4 +4815,89 @@ fn moved_listener(test: &str, voter: bool) {
     wait_for("replication through the new address", || {
         beta.kith(&["get", "configmap/published"]).0 == 0
     });
+}
+
+/// The admin signs the operation only. The Node it affects is the one in
+/// each replica's own store. Runs on three local nodes and pulls no images.
+#[test]
+fn signed_drain_and_undrain_through_a_follower_survive_a_restart() {
+    signed_drain_through_a_follower("signed_drain", false);
+}
+
+#[test]
+fn signed_drain_from_a_laptop_through_a_follower_survives_a_restart() {
+    signed_drain_through_a_follower("signed_drain_tls", true);
+}
+
+fn signed_drain_through_a_follower(test: &str, remote: bool) {
+    let (alpha, beta, mut gamma, id, key) = three_with_admin(test);
+    wait_for("all voters to know the store format", || {
+        [&alpha, &beta, &gamma].iter().all(|node| {
+            running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkDrain"}"#))
+        })
+    });
+    let laptop = alpha.dir.join("laptop");
+    if remote {
+        std::fs::create_dir(&laptop).unwrap();
+        alpha.ok(&["identity", "cert", "alice", "--out", "laptop"]);
+        wait_for("the follower to know the laptop identity", || {
+            beta.kith(&["get", "identity/alice", "-o", "json"])
+                .1
+                .contains("publicKey")
+        });
+    }
+    let required = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
+        "spec":{"adminKey":key,"signing":"required"} }])
+    .to_string();
+    assert_eq!(as_admin(&alpha, &id, "/v1/apply", 1, &required).0, "200");
+    let follows = || beta.kith(&["node", "status"]).1.contains("leader:    alpha");
+    wait_for("the follower to require signing", || {
+        follows() && beta.kith(&["get", "cluster/home", "-o", "json"]).1.contains("required")
+    });
+    let shows = |node: &Node, drained: bool| {
+        let (rc, out, _) = node.kith(&["get", "node/gamma", "-o", "json"]);
+        rc == 0 && out.contains("kith.dev/drain") == drained
+    };
+    let observe = |step: &str| {
+        let mut curl = Command::new("curl");
+        curl.current_dir(&beta.dir).args(["--unix-socket", "kithd.sock"]);
+        let url = format!("http://kithd/v1/drain/gamma?for={step}");
+        let (code, said) = ask(curl, "GET", &url, &[], None);
+        assert_eq!(code, "200");
+        let seen: serde_json::Value = serde_json::from_str(&said).unwrap();
+        let version = &seen["version"];
+        format!(
+            "/v1/drain/gamma?do={step}&revision={}&born={}",
+            version["revision"], version["born"]
+        )
+    };
+    let change = |path: &str, nonce| {
+        if !remote {
+            return as_admin(&beta, &id, path, nonce, "").0;
+        }
+        let mut curl = Command::new("curl");
+        curl.arg("--cert").arg(laptop.join("alice.crt"));
+        curl.arg("--key").arg(laptop.join("alice.key"));
+        let url = format!("https://{}{path}", beta.address());
+        let header = signed_by_admin(&id, "*", "POST", path, b"", nonce);
+        ask(curl, "POST", &url, &[("x-kith-signed", &header)], None).0
+    };
+    let drain = observe("drain");
+    assert_eq!(change(&drain, 2), "200");
+    assert!(follows());
+    wait_for("every member to apply the signed drain", || {
+        [&alpha, &beta, &gamma].iter().all(|n| shows(n, true))
+    });
+    gamma.stop();
+    gamma.child = Node::spawn(&gamma.dir, "gamma", gamma.port, &[]);
+    wait_for("the restarted member to show the drain", || shows(&gamma, true));
+    assert_eq!(change(&drain, 3), "409");
+    let undrain = observe("undrain");
+    assert_eq!(change(&undrain, 4), "200");
+    wait_for("every member to remove the drain", || {
+        [&alpha, &beta, &gamma].iter().all(|n| shows(n, false))
+    });
+    assert_eq!(change(&drain, 5), "409");
+    assert_eq!(change(&undrain, 6), "409");
+    assert!([&alpha, &beta, &gamma].iter().all(|n| shows(n, false)));
 }

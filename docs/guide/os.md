@@ -453,6 +453,13 @@ Node’s `mesh` field. Earlier patches keep their original meaning.
 After the mark, use a build that reads format 9 or recover from the
 backup made before the upgrade.
 
+**Format 10** starts at `MarkDrain`. Wait for every member to support it
+before using signed `kith node drain` or `kith node undrain`. Each replica
+then checks the operation, Node name, spec revision and creation entry.
+With required signing,
+a dry run can still show the plan before the upgrade. After the mark, use
+a build that reads format 10 or restore the backup from before the upgrade.
+
 **Restoring a whole cluster** discards changes made since the backup. Never start
 one old copy beside a live majority. To repair a single member of a healthy
 cluster, let it catch up from that cluster.
@@ -478,7 +485,7 @@ Service edited more than a hundred times before may count as newer than one that
 Where that matters, keep the host with its Namespace's `hosts` before updating.
 
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
-  `format-9` are a state as each format writes it. A build that changes what is written takes the next
+  `format-10` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.

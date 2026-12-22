@@ -40,8 +40,12 @@ use std::sync::{Arc, Mutex};
 /// older kithd reads, and going back is possible until every member has the newer. Format 3
 /// is the same after [`Command::MarkSigned`], 4 after [`Command::MarkChecked`], 5 after
 /// [`Command::MarkTimed`], 6 after [`Command::MarkGuarded`], 7 after [`Command::MarkWitnessed`],
-/// 8 after [`Command::MarkHooks`] and 9 after [`Command::MarkRegistration`].
-pub const FORMAT: u32 = 9;
+/// 8 after [`Command::MarkHooks`], 9 after [`Command::MarkRegistration`] and
+/// 10 after [`Command::MarkDrain`].
+pub const FORMAT: u32 = 10;
+
+/// The first format in which an admin may sign a drain or undrain.
+pub const SIGNED_DRAIN: u32 = 10;
 
 /// The first format that admits a roaming Node with its initial status.
 pub const REGISTRATION: u32 = 9;
@@ -56,7 +60,8 @@ pub const HOOKS_FORMAT: u32 = 8;
 /// The format that brings the rules of format 6 into force ([`Command::MarkGuarded`]).
 pub const GUARDED: u32 = 6;
 
-/// The format `store` is written in: 9 once it admits roaming Nodes in one write,
+/// The format `store` is written in: 10 once it verifies signed drains,
+/// 9 once it admits roaming Nodes in one write,
 /// 8 once it runs a Release's delete hooks ([`Command::MarkHooks`]),
 /// 7 once it keeps signed requests for snapshots,
 /// 6 once it runs the rules of format 6 ([`Command::MarkGuarded`]),
@@ -67,6 +72,9 @@ pub const GUARDED: u32 = 6;
 /// 2 once it keeps when each resource was first made (an older build would drop that, and
 /// order by what is left), 1 before.
 pub fn format_of(store: &Store) -> u32 {
+    if store.signed_drain() {
+        return SIGNED_DRAIN;
+    }
     if store.registering() {
         return REGISTRATION;
     }
@@ -258,6 +266,8 @@ pub enum Command {
     /// once every member reads it. Interrupted earlier joins can still
     /// finish with a status patch.
     MarkRegistration,
+    /// Admit signed drains once all members know the operation.
+    MarkDrain,
     /// A new roaming Node with its initial status and public key print.
     Register {
         node: Box<Resource>,
@@ -371,6 +381,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkWitnessed => WITNESSED,
         Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
         Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
+        Command::MarkDrain => SIGNED_DRAIN,
     }
 }
 
@@ -668,6 +679,11 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
+        Command::MarkDrain => {
+            run(store, Command::MarkRegistration)?;
+            store.mark_drain();
+            Ok(Done::Nothing)
+        }
         Command::MarkRegistration => {
             run(store, Command::MarkHooks)?;
             store.mark_registration();
@@ -864,6 +880,7 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
         | Command::MarkWitnessed
         | Command::MarkHooks
         | Command::MarkRegistration
+        | Command::MarkDrain
         | Command::Register { .. }
         | Command::DeleteNow { .. }
         | Command::DeleteVolume { .. } => Vec::new(),

@@ -47,12 +47,55 @@ pub const KEY_ENROL_TOTAL: std::time::Duration = std::time::Duration::from_secs(
 pub const KEY_ENROL_FORWARD: std::time::Duration = std::time::Duration::from_secs(KEY_ENROL_TOTAL.as_secs() + 30);
 pub const KEY_ENROL_CLIENT: std::time::Duration = std::time::Duration::from_secs(KEY_ENROL_FORWARD.as_secs() + 30);
 
+/// A spec revision starts over at one on replacement. Bind the creation
+/// entry too (zero for Nodes that predate the creation record).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainVersion {
+    pub revision: u64,
+    pub born: u64,
+}
+
+/// The plan and its precondition come from one read. The older GET and
+/// dry runs still return the lines alone.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DrainPlan {
+    At { plan: Vec<Value>, version: DrainVersion },
+    Lines(Vec<Value>),
+}
+
+/// Only the two operations the drain command emits, with one literal Node
+/// name and canonical decimal numbers. Every replica checks this spelling.
+pub fn drain_request(path: &str) -> Option<(&str, &str, DrainVersion)> {
+    fn number(s: &str) -> Option<u64> {
+        if (s.starts_with('0') && s.len() > 1) || !s.as_bytes().first()?.is_ascii_digit() {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (name, query) = path.strip_prefix("/v1/drain/")?.split_once("?do=")?;
+    let (step, version) = query.split_once("&revision=")?;
+    let (revision, born) = version.split_once("&born=")?;
+    let revision = number(revision)?;
+    if revision == 0 || !matches!(step, "drain" | "undrain") || check_name(name).is_err() {
+        return None;
+    }
+    Some((
+        name,
+        step,
+        DrainVersion {
+            revision,
+            born: number(born)?,
+        },
+    ))
+}
+
 /// Is `method` `path` a request one node passes on to another for whoever asked it: a unit's logs,
 /// a Volume's files, an image's scan on a node, a node's passphrase, new recovery key, encryption or
 /// security keys, a backup's restore, a replica's
 /// restart (a `kubectl delete pod`), and a change to
 /// the store a control node that is not the leader passes on as it came (an apply, a delete, a
-/// rollback). kithd reads the signer of such a request from the node that passed it on (`FOR`);
+/// rollback or signed drain). kithd reads the signer of such a request from the node that passed it on (`FOR`);
 /// the CLI signs a read of one, and any other request it signs anyway. The one list for both.
 pub fn passed_on(method: &str, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or("");
@@ -68,6 +111,9 @@ pub fn passed_on(method: &str, path: &str) -> bool {
         | ["backups", _, _, "restore"]
         | ["backups", _, _, "restore-to", _] => true,
         ["apply"] => method == "POST",
+        // The peer check sees only the URI path. The signature and
+        // handler check the exact query before making any change.
+        ["drain", name] => method == "POST" && check_name(name).is_ok(),
         ["resources", ..] => method == "DELETE",
         ["rollback", ..] => method == "POST",
         ["restart", _, ..] => method == "POST",
@@ -82,6 +128,9 @@ pub fn passed_on(method: &str, path: &str) -> bool {
 /// which refuses the signature elsewhere, and the CLI, which signs these: a route the log comes to
 /// carry signed is one line here, and one row in this list's test.
 pub fn signed_over_tls(method: &str, path: &str) -> bool {
+    if method == "POST" && drain_request(path).is_some() {
+        return true;
+    }
     let route = path.split('?').next().unwrap_or("");
     let parts: Vec<&str> = route.strip_prefix("/v1/").unwrap_or("").split('/').collect();
     matches!(

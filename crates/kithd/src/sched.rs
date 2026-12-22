@@ -120,6 +120,7 @@ fn owners(store: &Store) -> impl Iterator<Item = &Resource> {
 pub(crate) const UPDATE_CORDON: &str = "kith.dev/update";
 
 /// The taints that record a cordon: the drain's and the OS update's.
+/// Signed drain apply rule since format 10. A different result needs a new store format.
 const CORDON_RECORDS: [&str; 2] = [kith_sched::DRAIN, UPDATE_CORDON];
 
 /// Does a Node's spec carry the cordon record under `key`?
@@ -132,6 +133,7 @@ pub(crate) fn has_record(spec: &Value, key: &str) -> bool {
 /// Puts a cordon record under `key`, with `effect`, on a Node's spec: the cordon itself
 /// (`unschedulable`), unless one is there already, which the record then says an owner set
 /// (`owner`). A node with a record under `key` already keeps it.
+/// Signed drain apply rule since format 10. A different result needs a new store format.
 pub(crate) fn cordon_on(spec: &mut Value, key: &str, effect: &str) {
     if has_record(spec, key) {
         return;
@@ -150,6 +152,7 @@ pub(crate) fn cordon_on(spec: &mut Value, key: &str, effect: &str) {
 
 /// Does this cordon record say an owner set the cordon first? Its value is `owner`, or
 /// `owner;plan:NAME` when an update plan put the record on (`update.rs`).
+/// Signed drain apply rule since format 10. A different result needs a new store format.
 fn owner_set(taint: &Value) -> bool {
     taint["value"]
         .as_str()
@@ -159,6 +162,7 @@ fn owner_set(taint: &Value) -> bool {
 /// Takes the cordon record under `key` off a Node's spec, and the cordon with it unless an
 /// owner set it. When the record set the cordon and another record still holds it, that other
 /// record now says it set it, so its own end takes the cordon off.
+/// Signed drain apply rule since format 10. A different result needs a new store format.
 pub(crate) fn cordon_off(spec: &mut Value, key: &str) {
     let Some(mut taints) = spec["taints"].as_array().cloned() else {
         return;
