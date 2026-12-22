@@ -630,21 +630,32 @@ The nested kithd shares the node's network, so its registry port meets the node'
 **A node has this only where it is started with `kithd --split`, which is off by default; without the
 flag kithd is one process with root, and nothing of it is confined.** The design, and what is built of
 it, is `docs/adr-privilege.md`; what a node does not do with the flag is in the
-[access guide](docs/guide/access.md#kithd-as-two-processes).
+[access guide](docs/guide/access.md#kithd-as-two-processes). It is experimental until it has run on a
+node in use.
 
 With it the part that reads the network is a process of its own (`crates/kithd/src/split.rs`), confined
 before it reads an argument or opens a listener (`confine.rs`): a mount namespace with the state
 directory (no exec) and, read only, `/etc`, `/usr`, `/nix`, `/dev`, `/sys` and seven files of the node's
-`/proc`; a `/proc` that shows its own process alone; user and group 4100, no capability in any set,
-`no_new_privs`, and a seccomp allow-list last. Where a step of it fails nothing is served by it. What
-stays open:
+`/proc`; a PID namespace and a `/proc` that shows its own process alone; user and group 4100, no
+capability in any set, `no_new_privs`, and a seccomp allow-list last, under which it makes threads and no
+process. Where a step of it fails nothing is served by it. It ends with the part that has root, and that
+part ends whatever is left of it before it looks at its files again. What stays open:
 
+- **At the default node policy a hole in it is one request from root**: the store may ask for a container
+  that is. `--node-policy hardened` is what makes the split a boundary.
 - It shares the node's network namespace, so it reaches the host's loopback and every abstract `AF_UNIX`
   socket (it makes connections of its own, so a `CLONE_NEWNET` is not simply added).
 - It reads what of `/etc` and of the state directory is not root's alone, and the logs it writes. The
-  Volumes, the containers' own files, the release keys, the mesh's key and the state's key are root's.
-- On kith OS, where the confinement cannot be made the machine's first process goes on as one process
-  with root, with a warning in its log and nothing else: read the log, or look for the second process.
+  Volumes, the containers' own files, the release keys, the mesh's key and the state's key are root's,
+  in directories it cannot enter or in files it can neither read nor write. A file under a name of root's
+  counts as root's only where nobody else can have written it (`split::read_own`).
+- On kith OS a node that was never split goes on as one process with root where it cannot be split, with a
+  warning in its log and nothing else. Once a serving part has run on a node, it never does so by itself:
+  what is in the way may be what somebody who took that part left there. It then serves nothing, says why
+  at the console and tries again, until `--split` is taken out of its config. So a serving part that was
+  taken can keep its node from serving, which it can do anyway.
+- Which Workload a device was granted to is the serving part's word: the root part checks that the device
+  is of a class the node hands out, and not whose it is.
 - User 4100 is one a container that keeps the node's users could be given: the root part refuses a unit
   that says it, or whose image says it by number. An image that says it by a name of its own is not found.
 
@@ -1878,8 +1889,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   answer lost on its way leaves a key nobody saw, the old one opening no more and
   `recoverySeen` saying yes (the command says so when it fails: run it again). Where
   the node sees that whoever asked is gone, it puts the old key back; if that write
-  fails, the new one stays, seen by nobody. It
-  goes from the node that made it to the node that was asked over the cluster's TLS
+  fails, the new one stays, seen by nobody. **On a node whose policy has `wipe` off the key
+  somebody has is not replaced by the cluster's word**: both open its state until the new one
+  is typed at its console once, for a new key and then a lock would else be a wipe by
+  another name. It goes from the node that made it to the node that was asked over the cluster's TLS
   and is kept by neither; a control node that is taken can ask any node for one in
   an admin's name, as it can set a passphrase.
   **The cluster's code forgets; it does not erase the others.** Typed at one node, it

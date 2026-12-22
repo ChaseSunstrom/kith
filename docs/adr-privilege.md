@@ -209,55 +209,72 @@ This is the one place that says so; every other section says what is to be, and 
 here and the design differ, the code is as this section has it.
 
 **A node is one process with root unless it is started with `--split` (or `KITH_SPLIT`), which is off
-by default.** Nothing of a node without the flag is confined.
+by default.** Nothing of a node without the flag is confined. The flag is experimental until it has run
+on a node in use.
 
 | Part of the design | As it is | Where |
 |---|---|---|
 | The node's own policy (Step A) | built: the keys and their refusals, the Node's status, the scheduler's reading of it (a label of its own for each key a node allows), the bounding set. The installer does not ask | `policy.rs` |
 | The requests | built, and checked for what is asked and never for who asks: `Request`, whose code runs in one process too (`Root` and its `Direct`), and `More`, what is asked only where the root part is another process | `root_part.rs`, `root_part/more.rs` |
-| The transport | built (T-0810): three request sockets, and one for events | `root_part/socket.rs` |
+| The transport | built (T-0810): five request sockets, and one for events | `root_part/socket.rs` |
 | The serving part as a process, the two lives tied | built (T-1109) | `split.rs` |
 | Its confinement | built (T-0811) and applied to it before it reads an argument (T-1109) | `confine.rs` |
 | `Lock` | built (T-0609): the state's key and the record's secret are in the root part alone | `crypt/lock.rs` |
 | The release keys and the floor on the root part's side | built: files of root's, whose names the serving part cannot take | `split.rs` (`SAY_NOTHING`) |
-| `Update`, `Reboot`, `Share`, `Unshare`, `Remote`, an encrypted Volume's key, the requests of people | not built: a node with `--split` does not do these | `split::NOT_YET` |
+| `Update`, `Reboot`, `Share`, `Unshare`, `Remote`, an encrypted Volume's key, the requests of people | not built: a node with `--split` does not do these | `split::NOT_YET`, `unserved.rs` |
 | The measurements, and the flag on by default | not done (T-0812) | |
 
-What a node with `--split` does not do is in `split::NOT_YET`, is said at its start and where one is
-asked for, and is in the access guide. A node that is started with what needs it, or whose state
-directory holds some of it, is not split (`split::unsplittable`).
+What a node with `--split` does not do is in `split::NOT_YET`, is said at its start and in the access guide,
+and where one is asked for: by the request that asks it, or, for what the store asks, on the object
+(`unserved.rs`: a Backup, a Volume that is given or copied, a Source, the node's turn in an update). A node
+that is started with what needs it, or whose state directory holds some of it, is not split
+(`split::unsplittable`).
 
 **The two processes (T-1109).** The process that is started is the root part, on every OS: its pid, its
 exit codes and what starts it are as before. It boots, opens the state, takes the state directory's
-lock and binds the admin socket. Then:
+lock and binds the admin socket. (The lock is a file of root's, `os/serving-part`: which processes the last
+two parts were, and that a serving part has run here at all. A second root part beside one that runs ends
+before it changes anything.) Then:
 
-1. It gives the serving part its files where they are (`split::settle`): the store, Raft, `pki`, the
+1. It ends the serving part of before, if anything of it is left, and waits until it is gone. Then it gives
+   the serving part its files where they are (`split::settle`): the store, Raft, `pki`, the
    logs, what the audit log is. The state directory and `pki` are `root:4100`, mode 1770 with the sticky
    bit, so that the serving part makes files there and takes none of root's away. Root's are the
-   Volumes, the containers, the images, the mesh's and people's private keys, the release keys. A name of
-   root's that a serving part planted is moved aside, a link it made is removed, and a file with a
-   second name is not given.
-2. It starts `/proc/self/exe serving-part`, with one end of a socket pair as its input and nothing else
-   of its own, and sends by it what the node is (`Told`: its arguments, no key), with the three request
-   sockets and the admin socket.
+   Volumes, the containers, the images, the mesh's and people's private keys, the release keys. Each directory
+   is gone into from the open one above it, with no link followed, and each file is given by its own
+   descriptor. A name of root's stays root's only with a file that nobody else can have written: owned by
+   root, and not writable by group or others. Any other is moved aside, whoever's it is, for the serving
+   part may move or link there what it did not make (a container's log, the images' lock). So is what is
+   in the place of a directory. But a link that is root's own is the operator's, and an error. A link the
+   serving part made is removed, and a file with a second name is not given.
+2. It starts `/proc/self/exe serving-part` as the first process of a PID namespace, with one end of a socket
+   pair as its input and nothing else of its own, writes down which process that is, and sends by the
+   socket what the node is (`Told`: its arguments, no key), with the five request sockets and the admin
+   socket.
 3. The serving part closes everything else, confines itself, asks that the kernel kill it when its
-   parent ends, and only then answers that it is confined. It opens no listener and reads no argument
-   before that. Where a step fails, or no answer comes in 60 s, nothing was served: kithd ends and says
-   which it was. As a machine's first process it goes on as one process, with a warning.
+   parent ends (before the filter, which refuses to have that taken off), and only then answers that it is
+   confined. It opens no listener and reads no argument before that. Where a step fails, or no answer comes
+   in 60 s, nothing was served: kithd ends and says which it was. A machine's first process goes on as one
+   process, with a warning, **where no serving part ever ran on this state. Where one did, it waits, says why
+   at the console and tries again**: what fails may be what a serving part that was taken left there to that
+   end. One process again is for the operator to say, by taking the flag away.
 
-The root part then does requests on three threads, one a socket (what is done at once; what waits for
-a process; what takes as long as it is big), and tells of each unit's end by the first. When the serving
+The root part then does requests on five threads, one a socket (what is done at once; what waits for
+a process; a program run in a container; a volume given to its user; what takes as long as it is big), and
+tells of each unit's end by the events' socket. When the serving
 part ends, the root part does; when the root part ends, the serving part does (`PR_SET_PDEATHSIG`, and the
-end of its input). A stop is told to the root part, which passes it on and kills a serving part that has
-not stopped in 120 s. What started kithd starts both again, and containers go on, taken back as after
-any end of kithd. A serving part that keeps failing makes its root part wait, up to 10 minutes, before
+end of its input), and with it whatever is in its PID namespace. A stop is told to the root part, which
+passes it on and kills a serving part that has not stopped in 120 s, or that has not said for 5 minutes that
+it runs. What started kithd starts both again. Under kith OS's keeper containers go on, taken back as after
+any end of kithd; on any other system they are started again, as after any end of kithd there. A serving
+part that keeps failing makes its root part wait, up to 10 minutes, before
 it ends (its own count, in `/run/kith/serving-ends`; none on a system that is on trial, which would be
 found good for the wait).
 
 Started without the flag, kithd takes the files back for root and is one process again.
 
 **How it differs from the design above.** The serving part confines itself, after `exec`, rather than
-being started confined; it has no PID namespace of its own, and a `/proc` that shows it no other process.
+being started confined.
 Its view has the whole state directory, held back by whose the files are, and read only `/etc`, `/usr`,
 `/nix`, `/dev`, `/sys` and seven files of the node's `/proc` (`split::SHOWN`). `/dev` is the node's, by its
 own modes. A serving part's end ends kithd and does not restart the machine. The root part has a small
@@ -273,9 +290,13 @@ the config partition: it follows the NodeKey as the store has it, writes the rec
 TPM. The serving part tells it that NodeKey, asks the other nodes over the network when the keeper says
 to, and writes what the keeper answers to the store: how the lock stands, or the key wrapped under the
 record's secret, which is what the store holds of it. Neither the key nor the secret is in an answer (a
-test sends every request and reads every reply's bytes). A new recovery key is, since it is made to be
-shown; without the disk it opens nothing. A wipe, and new duress keys, are taken only where the node's own
-policy has `wipe`. With the wipe on, a hole in the serving part can wipe the node, as whoever writes the
+test sends every request and reads every reply's bytes), and what it is sent is written into no line of the
+record but its own: a peer that is no word of an address is refused. A new recovery key is in an answer, since
+it is made to be shown; without the disk it opens nothing. A wipe, and new duress keys, are taken only where
+the node's own policy has `wipe`. Where it has not, a new recovery key does not take the place of one somebody
+has either: both open the state until the new one is typed at the console once (`recovery-next:`). Else a new
+key and then a lock, which are both the cluster's to ask, would leave only whoever asked with a way in.
+With the wipe on, a hole in the serving part can wipe the node, as whoever writes the
 store can. Whether another node hands the key out is the serving part's word where it matters: the root
 part opens each answer with the record's secret, and cannot tell an old one from a new one.
 
@@ -289,9 +310,11 @@ part opens each answer with the record's secret, and cannot tell an old one from
   `no_new_privs`.
 - Last a seccomp allow-list by call number, `EPERM` for the rest, and the process killed on a foreign
   architecture. No `execve`. Five calls pass in part: `socket` and `socketpair` make `AF_UNIX`, `AF_INET` and
-  `AF_INET6` only; `clone` is refused with a `CLONE_NEW*` flag; `clone3` answers `ENOSYS`, for its flags are behind a
+  `AF_INET6` only; `clone` makes a thread and nothing else (`fork` and `vfork` are not on the list: a process of
+  its own would outlive it); `clone3` answers `ENOSYS`, for its flags are behind a
   pointer a filter cannot read; `ioctl` and `prctl` pass only the requests kithd makes (not `TIOCSTI`,
-  `TIOCLINUX`, `PR_SET_MM` or `PR_CAP_AMBIENT`). A call the serving part turns out to need is a line added to
+  `TIOCLINUX`, `PR_SET_MM`, `PR_CAP_AMBIENT` or `PR_SET_PDEATHSIG`). A call the serving part turns out to need
+  is a line added to
   the list.
 
 `kithd confine-probe DIR` (a test build, in no release) takes the same steps and says what it then is and
@@ -307,7 +330,9 @@ what it tried and was refused; `--no-filter` leaves the filter out, on the probe
   deadline, on the thread that called.
 - At most 253 layers can be sent in one `Unpack`, though an image may have 256. A layer that is a FIFO
   is refused.
-- A caller that gave up on a `Create` leaves the unit with the root part, for the next `Adopt` or `Delete`.
+- A caller that gave up on a `Create` leaves the unit with the root part: it is deleted by its id before it is
+  made again, or once the pods that stay are told (`Socket::let_go`). A `Delete` that was not begun says that
+  the unit is there still.
 - kithd has no flag that leaves the filter out, for a kernel or a library it breaks on: the way back is to
   start without `--split`.
 - An image that names user 4100 by a name of its own `/etc/passwd` is not found out.
@@ -320,7 +345,9 @@ A request is one datagram: an enum in JSON (`serde`, unknown fields refused), at
 256 KiB; bytes larger than that (a Secret's files, a layer) travel as a file handle
 beside it (`SCM_RIGHTS`). File handles come back the same way.
 
-The rule for every request: **it names things, never paths or programs.** A Volume by
+The rule for every request: **it names things, never paths or programs.** Two do not keep it: `Create`
+carries the host paths of a unit's mounts, which the root part opens itself and judges (below), and an
+exec unit's program. A Volume by
 its name, an image by its digest, a device by its name in the root part's own inventory,
 a pod by its number, a unit by an id the root part made. The root part derives every
 path itself, under directories it owns, resolving beneath them only. What the root part
@@ -455,14 +482,17 @@ as one process cannot:**
 
 - *A path swapped after the check.* `check_mount` resolves a path and the container is made
   later: a symlink put in its place between the two is followed. In one process, with the serving
-  part trusted, that is the same hands; across the socket it is a hole. The root part must open
-  each mount source itself with `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`) beneath the
-  directory it derived, and mount from the descriptor (`open_tree`), never the path again. A Volume's
-  directory is (T-0986, T-1113: the Volumes paragraph below the table). Still by path: a Volume's
-  subPath, a restore's or a replica's new copy,
-  an NFS export, a container's scratch directory, map files, identity, seat and pod files, and a
-  Volume's bind where kithd is not root (checked against the held descriptor just before, not
-  bound from it). The directories of all but the Volumes are root's, so the serving part swaps none.
+  part trusted, that is the same hands; across the socket it is a hole, for the path is the asker's
+  word and may go through a directory of its own. So with `--split` the root part opens the source of
+  every mount once (`socket::own_grounds`): in the state and memory directories with `openat2` beneath
+  them and no link on any step; elsewhere only with `hostPaths`, and never into those two by a link. That
+  descriptor is what `check_mount` judges, by the place it is itself at, and what is given and mounted
+  (`open_tree`). The files kithd writes for a container (a map's, its identity) are mounted read-only
+  or refused, in one process too, and `files::write` goes from one open directory to the next, so that a
+  container's user leads root nowhere. In one process still by path: a container's scratch directory, map
+  files, identity, seat and pod files, and a Volume's bind where kithd is not root (checked against the
+  held descriptor just before, not bound from it). Not done with `--split`, and by path in one process: a
+  replica's new copy and an NFS export.
 - *The pod's network.* The pod's address in the mesh /80 is this node's own, by the cluster's range and
   the node's name, told once (`Rest::own_pod`); an exit is refused, for no node with a root part of its own
   holds one.
@@ -535,7 +565,11 @@ nothing a cluster runs. With them on, a hole in the serving part is one request 
 root, and SECURITY.md says so in those words: the split is then defence in depth and no
 more. With `--node-policy hardened` the fifth criterion's claim holds: a hole in the serving
 part is the store and the cluster (every Secret, any Identity, another node's place on
-the mesh), and not this node's disks, kernel, lock record or the state's key. Whether a
+the mesh), and not root here: not this node's disks and kernel, and not the state's key or the lock
+record's secret. The record itself follows the cluster's word, as in one process: such a hole can lock the
+node, take its passphrase and PIN away and have a new recovery key made, but not erase the record, nor take
+away the recovery key somebody has (above). It can also keep the node from serving. This was argued from the
+code and played by tests, and has not been held to a node in use. Whether a
 new install should be hardened by default is the owner's to say (it refuses exec units
 and VMs from paths that work today); this record does not change a default.
 

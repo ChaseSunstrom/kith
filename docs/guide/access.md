@@ -349,33 +349,59 @@ against: [SECURITY.md](../../SECURITY.md).
 
 ### kithd as two processes
 
-`kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
+**This is experimental**: it has not run on a node that is in use yet. Try it on one you can do
+without. `kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
 you start keeps root and does only what is on a typed list. It starts the other, which does all that
 reads the network (the API, DNS, ingress, the store) as user 4100, with no capability, a system call
-filter, and a view of the node's files that has the state directory and no other disk. A hole there
-is then no longer root on the node. It is still the cluster's store. The part with root holds the
-node's policy above, so give both: `kithd --split --node-policy hardened`.
+filter, and a view of the node's files that has the state directory and no other disk. Give the node's
+policy above with it: `kithd --split --node-policy hardened`. A hole in the second process is then the
+cluster's store and not root on the node. Without the policy it is one request from root, for the store
+may ask for a container that is.
 
 To try it on a node, start its kithd again with the flag. On kith OS it goes where `--node-policy`
-does. Containers go on running. The log says `two processes (--split): the serving part is confined`.
+does, and the machine starts again. **Turning the flag on or off restarts the node's containers** (on
+kith OS with the machine, elsewhere with kithd, as at any start of it there); what they keep in Volumes
+stays. The log says `two processes (--split): the serving part is confined`.
 
 **To go back**, start kithd without the flag, or with `--split=false` after it. The files of the
 state directory that were given to user 4100 are root's again; nothing else differs.
 
-A node started with `--split` does not do these yet, and says so where one is asked for: `--people`,
-`--mdns`, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up,
-copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity,
-`kith run`, joining with `--roaming`, encrypting a node that runs, adding a FIDO2 key, and updates of
-kith OS (start it without the flag to update).
+**Before you put an older kithd on the node**, take the flag away and start this one once without it.
+An older one does not take the files back, one from before the flag refuses to start with it, and the
+one just before this refuses `--split=false`.
 
-A node that is started with `--people` or `--mdns`, or that has an encrypted Volume, a copy of
-another node's Volume, a VM's disk or a second disk, is not split at all: kithd ends and says which
-it was. It ends too where the second process does not start. On kith OS, where nothing else would
-start the machine's kithd, it goes on as one process instead, with a warning in its log.
+**A directory in the state directory that is a link does not work with it** (`volumes` on another disk,
+say): kithd says which it is and does not start. Mount the other place there instead:
+`mount --bind /mnt/big/volumes /var/lib/kith/volumes`, and a line in `/etc/fstab`.
 
-If either process ends, the other does, and what started kithd (systemd, or kith OS) starts both
-again; containers go on. When the second one keeps failing, the first waits longer each time before
-it ends, up to 10 minutes, and says so.
+A node started with `--split` does not do these yet:
+
+| What | What you see |
+|---|---|
+| `--people`, `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
+| exits, seats, VMs, a Workload's Identity, a Volume another node shares | the Workload says so |
+| a Volume's files read or written by `kith`, `kith run`, netboot, encrypting a node that runs, adding a FIDO2 key | the command says so |
+| giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |
+| backups of a Volume on the node | the Backup's `status.message` says so |
+| git Sources, while the node leads the cluster | the Source is in `error`, and says so |
+| updates of kith OS (start the node without the flag to update it) | the UpdatePlan has the node as failed at once, with the reason |
+| the house's address, while the node leads the cluster | the log says so; no other node has it meanwhile |
+
+Where kithd does not split, or the second process does not start, it ends and says why. On kith OS
+nothing else would start the machine's kithd. There a node that was never split goes on as one process,
+with a warning in its log. One that was waits, says why at its console and tries again, for as long as it
+takes: what is in the way may be what somebody who took the second process left there to have root on the
+network again. Taking the flag out of the node's config is what makes it one process.
+
+If either process ends, the other does, and what started kithd (systemd, or kith OS) starts both again.
+**On kith OS containers go on running through that. On any other system they are started again**, as when
+kithd is started again there without the flag. When the second process keeps failing, the first waits
+longer each time before it ends, up to 10 minutes, and says so. One that does not say for 5 minutes that
+it runs is ended the same way.
+
+An ext4 file system keeps a twentieth of itself back for root, and one process goes on writing the store
+from it when a Volume has filled the disk. On kith OS that is the second process's too. Elsewhere give it
+to its group, once: `tune2fs -g 4100 /dev/DISK`, or `resgid=4100` in the mount options.
 
 The second process is still on the node's network: it reaches what listens on the machine's
 loopback, and abstract `AF_UNIX` sockets. What is done and what is not is in

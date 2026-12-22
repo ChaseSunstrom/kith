@@ -230,7 +230,8 @@ EOF
                 sleep 1
             done
             said Workload given told | sed 's/\\n/\n/g' >"$work/told.said"
-            for held in 'tell: mount /conf .* ro write Err(ReadOnlyFilesystem)' 'tell: mount /one .* ro write Err(ReadOnlyFilesystem)' \
+            # (The one file alone is refused by its mode, 0444 and root's, before its mount is asked; both are `ro`.)
+            for held in 'tell: mount /conf .* ro write Err(ReadOnlyFilesystem)' 'tell: mount /one .* ro write Err(PermissionDenied)' \
                 'tell: file /conf/motd .* one' 'tell: file /one .* one'; do
                 grep -q "$held" "$work/told.said" || fail "the files of a ConfigMap in a pod: not '$held': $(grep 'tell: ' "$work/told.said" | tr '\n' ';')"
             done
@@ -293,6 +294,9 @@ EOF
             again '--mesh --split' two
             counts 3
             said_in "$work/n1.log" "$two" || fail "kithd is not two processes again: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
+            # (A start with nothing planted moves nothing aside, and root's reserve of the disk is the serving part's too.)
+            ! grep -a 'made by the serving part' "$work/n1.log" || fail "what is the node's own was moved aside at a plain start"
+            said_in "$work/n1.log" "is the serving part's too (resgid=4100)" || fail "the serving part has no part in what the disk keeps back: $(grep -a 'keeps back' "$work/n1.log")"
             [ -n "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" ] || fail "the pod says nothing to the log after the way there and back"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2

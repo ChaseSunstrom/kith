@@ -940,6 +940,7 @@ kith node passphrase beta              # asks for one, twice, unseen: typed at b
 kith node passphrase beta --off        # taken away
 kith node pin beta --untried-tpm       # asked of beta's own kithd alone: a PIN, twice, unseen; beta's TPM then opens its state only with it typed at its console
 kith node recovery beta                # beta, running, makes a new recovery key and shows it, once: the old one opens no more
+                                       # (with `wipe` off in beta's policy both open until the new one is typed at beta's console)
 kith node duress beta                  # a duress code for beta, shown once: typed at beta's waiting console, it erases beta's way in
 kith node duress --all                 # one code for the whole cluster (--off takes either away)
 sh ci/vm.sh --test crypt               # all of it, in QEMU, on a disk that is a file
