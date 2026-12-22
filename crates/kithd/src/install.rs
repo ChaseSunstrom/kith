@@ -528,9 +528,17 @@ fn found(image: &File, wanted: &str) -> Result<(u64, u64, u64), String> {
     Err(bad(&format!("no partition named {wanted}")))
 }
 
+/// What the disk's write is doing: the copy of the image, or the clearing of what a reused disk
+/// held past it (`zero_after`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Copying,
+    Clearing,
+}
+
 /// Copy the image to the disk, read it back, and write the node's config. `said` is told
-/// how far the copy is, in percent, each time it moves on.
-pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnMut(u64)) -> Result<(), String> {
+/// which step is going on and how far it is, in percent, each time it moves on.
+pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnMut(Step, u64)) -> Result<(), String> {
     use ring::digest::{Context, SHA256};
     let (length, at, room) = layout(image)?;
     if config.len() as u64 >= config_room(room) {
@@ -546,7 +554,7 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
         disk.write_all(&block[..some]).map_err(io("writing the disk"))?;
         wrote.update(&block[..some]);
         if (copied + some as u64) * 100 / length > copied * 100 / length {
-            said((copied + some as u64) * 100 / length);
+            said(Step::Copying, (copied + some as u64) * 100 / length);
         }
         copied += some as u64;
     }
@@ -573,7 +581,8 @@ pub fn write(image: &mut File, disk: &mut File, config: &str, mut said: impl FnM
                 .into(),
         );
     }
-    zero_after(disk, length, &mut block).map_err(io("clearing the disk past kith OS"))?;
+    zero_after(disk, length, &mut block, CLEAR_STEP, |percent| said(Step::Clearing, percent))
+        .map_err(io("clearing the disk past kith OS"))?;
     put_config(disk, at, room, config)
 }
 
@@ -646,30 +655,52 @@ pub fn config_image(image: &File, yaml: &str) -> Result<String, String> {
     Ok(config)
 }
 
+/// The most a reused disk clears in one step (`zero_after`): a second or so on most disks.
+const CLEAR_STEP: u64 = 1 << 30;
+
 /// What a reused disk held past `from` (an older install's state, someone's files) made to
 /// read as zeros, so the state partition grown over it later shows none of it. The disk
 /// clears the range itself where it can (unmapped, then zeroed in place); else it is written.
-fn zero_after(disk: &mut File, from: u64, block: &mut [u8]) -> std::io::Result<()> {
+/// Done in steps of `step` bytes, and `said` is told how far it is, in percent, after each (a
+/// disk that clears slowly is not silent for hours).
+fn zero_after(disk: &mut File, from: u64, block: &mut [u8], step: u64, mut said: impl FnMut(u64)) -> std::io::Result<()> {
     use nix::fcntl::{FallocateFlags as F, fallocate};
     let end = disk.seek(SeekFrom::End(0))?;
     let Some(len) = end.checked_sub(from).filter(|len| *len > 0) else {
         return Ok(());
     };
-    let (at, len) = (from as i64, len as i64);
-    let cleared = [
-        F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE,
-        F::FALLOC_FL_ZERO_RANGE,
-    ]
-    .into_iter()
-    .any(|how| fallocate(std::os::fd::AsRawFd::as_raw_fd(&*disk), how, at, len).is_ok());
-    if !cleared {
-        block.fill(0);
-        let mut at = from;
-        while at < end {
-            let some = block.len().min((end - at) as usize);
-            disk.write_all_at(&block[..some], at)?;
-            at += some as u64;
+    let percent = |at: u64| (at - from) * 100 / len;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&*disk);
+    let modes = [F::FALLOC_FL_PUNCH_HOLE | F::FALLOC_FL_KEEP_SIZE, F::FALLOC_FL_ZERO_RANGE];
+    // (The first step tells how this disk clears a range; each step after is cleared that way.)
+    let mut how = None;
+    let mut at = from;
+    while at < end {
+        let some = step.min(end - at);
+        let cleared = match how {
+            Some(mode) => fallocate(fd, mode, at as i64, some as i64).is_ok(),
+            None => match modes.into_iter().find(|mode| fallocate(fd, *mode, at as i64, some as i64).is_ok()) {
+                Some(mode) => {
+                    how = Some(mode);
+                    true
+                }
+                None => false,
+            },
+        };
+        if !cleared {
+            // (The disk clears no range: zeros are written from here on.)
+            block.fill(0);
+            let mut written = at;
+            while written < end {
+                let part = (block.len() as u64).min(end - written) as usize;
+                disk.write_all_at(&block[..part], written)?;
+                written += part as u64;
+                said(percent(written));
+            }
+            break;
         }
+        at += some;
+        said(percent(at));
     }
     disk.sync_all()
 }
@@ -1019,9 +1050,21 @@ pub async fn run(source: String) -> ! {
         let line = format!("Writing kith OS to {}.", planned.name);
         let mut tenth = u64::MAX;
         show(&rail_here, AT_WRITING, Some(0), "Installing kith OS", &line, FOOT);
-        if let Err(e) = write(&mut image, &mut disk, &config, |percent| {
-            // The bar moves with each percent; the log says each tenth once.
-            show(&rail_here, AT_WRITING, Some(percent), "Installing kith OS", &line, FOOT);
+        let mut phase = Step::Copying;
+        if let Err(e) = write(&mut image, &mut disk, &config, |step, percent| {
+            // The bar moves with each percent; the log says each tenth once, and the clearing
+            // after the copy says what it is (T-1354).
+            if step != phase {
+                (phase, tenth) = (step, u64::MAX);
+                if step == Step::Clearing {
+                    eprintln!("kithd: install: clearing the disk past kith OS");
+                }
+            }
+            let words = match step {
+                Step::Copying => line.as_str(),
+                Step::Clearing => "Clearing the disk past kith OS.",
+            };
+            show(&rail_here, AT_WRITING, Some(percent), "Installing kith OS", words, FOOT);
             if percent / 10 != tenth {
                 tenth = percent / 10;
                 eprintln!("kithd: install: {}%", tenth * 10)
@@ -1834,12 +1877,12 @@ mod tests {
                 .unwrap()
         };
         let long = format!("kith.hostname={}", "a".repeat(64 << 10));
-        let why = write(&mut open("image"), &mut open("disk"), &long, |_| ()).unwrap_err();
+        let why = write(&mut open("image"), &mut open("disk"), &long, |_, _| ()).unwrap_err();
         assert!(why.contains("longer than"), "{why}");
         assert!(std::fs::read(dir.join("disk")).unwrap().iter().all(|byte| *byte == 0x5a), "the disk was touched");
         let under = format!("kith.hostname={}", "a".repeat((64 << 10) - 1 - "kith.hostname=".len()));
         assert_eq!(under.len(), (64 << 10) - 1);
-        write(&mut open("image"), &mut open("disk"), &under, |_| ()).unwrap();
+        write(&mut open("image"), &mut open("disk"), &under, |_, _| ()).unwrap();
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         let at = 40 * 512;
         assert_eq!(&wrote[at..at + under.len()], under.as_bytes(), "the config was cut or moved");
@@ -1864,10 +1907,47 @@ mod tests {
                 .open(dir.join(name))
                 .unwrap()
         };
-        write(&mut open("image"), &mut open("disk"), "kith.hostname=alpha", |_| ()).unwrap();
+        let mut steps = Vec::new();
+        write(&mut open("image"), &mut open("disk"), "kith.hostname=alpha", |step, percent| {
+            steps.push((step, percent))
+        })
+        .unwrap();
+        // Clearing is a step of its own, reported as it goes, to 100 (the installer says it on
+        // the screen and the console: a disk that clears slowly is not silent for hours, T-1354).
+        let clearing: Vec<u64> = steps
+            .iter()
+            .filter(|(step, _)| *step == Step::Clearing)
+            .map(|(_, percent)| *percent)
+            .collect();
+        assert_eq!(clearing.last(), Some(&100), "the clearing was not reported to 100: {steps:?}");
+        assert!(steps.iter().any(|(step, percent)| *step == Step::Copying && *percent == 100));
         let wrote = std::fs::read(dir.join("disk")).unwrap();
         assert_eq!(wrote.len(), (3 << 20) + 777);
         assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Clearing goes in steps of `step` bytes, each reported as it is done: on a disk with 3 MiB
+    /// past the image, with 1 MiB steps, the percents rise to 100, the tail reads as zeros and
+    /// the image itself is not touched (T-1354).
+    #[test]
+    fn zero_after_reports_each_step_up_to_100() {
+        let dir = std::env::temp_dir().join(format!("kith-install-clear-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("disk"), vec![0x5a; (3 << 20) + 777]).unwrap();
+        let mut disk = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("disk"))
+            .unwrap();
+        let mut block = vec![0; 1 << 20];
+        let mut said = Vec::new();
+        zero_after(&mut disk, 64 * 512, &mut block, 1 << 20, |percent| said.push(percent)).unwrap();
+        assert!(said.len() >= 3 && said.windows(2).all(|pair| pair[0] < pair[1]), "{said:?}");
+        assert_eq!(said.last(), Some(&100));
+        let wrote = std::fs::read(dir.join("disk")).unwrap();
+        assert!(wrote[64 * 512..].iter().all(|byte| *byte == 0));
+        assert!(wrote[..64 * 512].iter().all(|byte| *byte == 0x5a), "the image was touched");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1889,8 +1969,11 @@ mod tests {
         // A disk bigger than the image, with something on it, also where the config goes.
         let mut disk = open("disk", &vec![0xee; 100 * 512]);
         let mut percents = Vec::new();
-        write(&mut from, &mut disk, "kith.hostname=alpha -- --claim", |percent| {
-            percents.push(percent)
+        // (The copy's percents: the clearing after it is a step of its own, checked elsewhere.)
+        write(&mut from, &mut disk, "kith.hostname=alpha -- --claim", |step, percent| {
+            if step == Step::Copying {
+                percents.push(percent)
+            }
         })
         .unwrap();
         assert_eq!(percents.last(), Some(&100));
@@ -1912,7 +1995,7 @@ mod tests {
         // Answers too long for the partition, an image without one, a disk too small: said, not half done.
         let long = "x".repeat(4 * 512);
         assert!(
-            write(&mut from, &mut disk, &long, |_| ())
+            write(&mut from, &mut disk, &long, |_, _| ())
                 .unwrap_err()
                 .contains("longer than")
         );
@@ -1970,7 +2053,7 @@ mod tests {
         assert_eq!(said, planned);
         // ...and writes to a disk: the two files are the same, byte for byte.
         let mut disk = opened(&dir, "disk", &vec![0xee; 64 * 512]);
-        write(&mut opened(&dir, "image", &source), &mut disk, &planned, |_| ()).unwrap();
+        write(&mut opened(&dir, "image", &source), &mut disk, &planned, |_, _| ()).unwrap();
         assert_eq!(
             std::fs::read(dir.join("made")).unwrap(),
             std::fs::read(dir.join("disk")).unwrap()
@@ -2142,7 +2225,7 @@ mod tests {
                 .unwrap()
         };
         let (mut from, mut disk) = (open("image"), open("disk"));
-        write(&mut from, &mut disk, "kith.hostname=alpha", |_| ()).unwrap();
+        write(&mut from, &mut disk, "kith.hostname=alpha", |_, _| ()).unwrap();
         drop(disk);
         let device = dir.join("disk");
         let before = std::fs::read(&device).unwrap();

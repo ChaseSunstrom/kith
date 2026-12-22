@@ -662,7 +662,7 @@ On a screen with 32 bits a pixel (the console's framebuffer), the whole install 
 look of the [installer's page](../install.html), whatever the answers' source (typed, a file on the
 stick, a URL, or the network): each question, then the steps answered as stops on a rail, done one
 by one with what was answered at each (never the join token), the disk's write as a bar that moves
-with each percent (a sealed state's step after it), and an end screen that says the machine is
+with each percent (then, on a disk that held something past the image, "Clearing the disk past kith OS." as a bar of its own, to 100; a sealed state's step after that), and an end screen that says the machine is
 powering off (take the installer out, then start it from its disk), held a few seconds before it
 does. Paper, the site's colours and font, the stop being worked at in blue. The kernel's own
 messages are kept off the picture while it is drawn (the console's log level is turned down, and put
