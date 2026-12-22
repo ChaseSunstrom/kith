@@ -2716,6 +2716,9 @@ mod tests {
         };
         let entry = sign(a, &id, &command).unwrap();
         let said = crate::access_sign::admit(&store, &id, &entry, kith_store::node_id("a"));
-        assert!(said.is_err(), "a leaf the LAN root did not make is not taken away: {said:?}");
+        assert!(
+            said.is_err(),
+            "a leaf the LAN root did not make is not taken away: {said:?}"
+        );
     }
 }

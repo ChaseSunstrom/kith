@@ -83,10 +83,11 @@ impl Lan {
         };
         let left = lan.until.saturating_sub(kith_api::store::now());
         if left < NEAR_END.as_secs() {
-            // (Leaves are not made past it, `issue`; the root is made again by removing `lan.key` and
-            // `lan.crt` and restarting, and every client then trusts the new one.)
+            // (Leaves are not made past it, `issue`. The root is made again on a start with the clock confirmed:
+            // where kithd keeps the clock, a time server must be named (kith.ntp or spec.ntp); otherwise the
+            // owner moves `lan.key` and `lan.crt` away. Every client then trusts the new one.)
             eprintln!(
-                "kithd: the mDNS CA's certificate ends in {} days: a new root is needed, and every client that trusts it must be given it again",
+                "kithd: the mDNS CA's certificate ends in {} days: a new root is made once the clock is confirmed (name a time server, kith.ntp or spec.ntp, where kithd keeps the clock; otherwise move lan.key and lan.crt away by hand), and every client that trusts it must be given it again",
                 left / 86_400
             );
         }
@@ -124,7 +125,7 @@ impl Lan {
         valid_name(label)?;
         let ends = kith_api::store::now() + LEAF_LIFE.as_secs();
         if ends > self.until {
-            return Err("the mDNS CA's certificate ends before a new leaf would: make a new LAN root".into());
+            return Err("the mDNS CA's certificate ends before a new leaf would: a new LAN root is made once this node's clock is confirmed (a time server named: kith.ntp or spec.ntp); otherwise move lan.key and lan.crt away by hand".into());
         }
         self.sign(vec![format!("{label}{LAN_SUFFIX}")])
     }
@@ -178,31 +179,50 @@ impl Ca {
         }
         let read = |file: &str| read_optional(self.dir.as_deref(), file);
         let root = match (read("lan.key")?, read("lan.crt")?) {
-            (Some(key), Some(cert)) => match Lan::read(&key, cert)? {
-                // (A key that is not its certificate's is what a crash between the two writes leaves.)
-                lan if !lan.key_matches() => match confirmed {
-                    true => {
+            (Some(key), Some(cert)) => {
+                let lan = Lan::read(&key, cert.clone())?;
+                match (lan.key_matches(), lan.covers_leaf() || !confirmed) {
+                    // (The pair in use, kept while it can cover a leaf or the clock is not confirmed.)
+                    (true, true) => lan,
+                    (true, false) => {
                         eprintln!(
-                            "kithd: the mDNS CA's key is not its certificate's: a new root is made, and every client that trusts the old one must be given the new one"
+                            "kithd: the mDNS CA's root cannot cover a new leaf: a new root is made, and every client that trusts the old one must be given the new one"
                         );
-                        self.made_root()?
+                        self.made_root(Some((key.as_str(), cert.as_str())))?
                     }
-                    false => return Err("the mDNS CA's key is not its certificate's, and the clock is not confirmed: no root is made until it is".into()),
-                },
-                lan if lan.covers_leaf() || !confirmed => lan,
-                _ => {
-                    eprintln!(
-                        "kithd: the mDNS CA's root cannot cover a new leaf: a new root is made, and every client that trusts the old one must be given the new one"
-                    );
-                    self.made_root()?
+                    // (A key that is not its certificate's: a replacement cut between its two writes. The pair
+                    // kept as `.old` is left as it is, and a new root is made with the clock confirmed.)
+                    (false, _) => {
+                        if !confirmed {
+                            return Err(UNCONFIRMED.into());
+                        }
+                        eprintln!(
+                            "kithd: the mDNS CA's key is not its certificate's (a replacement was cut short): a new root is made, and every client that trusts the old one must be given the new one"
+                        );
+                        self.made_root(None)?
+                    }
                 }
-            },
+            }
             // (No root yet: one is made whatever the clock says; there is nothing to lose.)
-            (None, None) => self.made_root()?,
+            (None, None) => self.made_root(None)?,
+            // (One file of the two. Only a replacement cut short leaves one with its `.old` beside it: then the
+            // root is made again, as above. Without `.old` nothing of a root is kept, and the one left is refused,
+            // as before: it may be the owner's key.)
             _ => {
-                return Err(
-                    "the LAN root's key and certificate are not both there: remove the one left to make a root".into(),
+                let cut_replacement = self.dir.as_deref().is_some_and(|dir| dir.join("lan.crt.old").exists());
+                if !cut_replacement {
+                    return Err(
+                        "the LAN root's key and certificate are not both there: remove the one left to make a root"
+                            .into(),
+                    );
+                }
+                if !confirmed {
+                    return Err(UNCONFIRMED.into());
+                }
+                eprintln!(
+                    "kithd: the mDNS CA's key or certificate is missing (a replacement was cut short): a new root is made, and every client that trusts the old one must be given the new one"
                 );
+                self.made_root(None)?
             }
         };
         let root = Arc::new(root);
@@ -210,19 +230,16 @@ impl Ca {
         Ok(root)
     }
 
-    /// A new root, kept in the directory (`lan.key` first, then `lan.crt`: each whole, so a crash
-    /// mid-write leaves no half of either, and a key with no certificate beside it is refused).
-    fn made_root(&self) -> Fallible<Lan> {
+    /// A new root, kept in the directory. Where `replacing` is the pair in use and it is a working one, that
+    /// pair is kept first (`keep_pair`). Then the key and the certificate are written, each whole: so a
+    /// replacement cut anywhere heals at the next start. Its pair in use is then the old one (replaced
+    /// again, `.old` still whole), a key with the old certificate beside it (replaced again, the same), or the
+    /// new pair.
+    fn made_root(&self, replacing: Option<(&str, &str)>) -> Fallible<Lan> {
         let made = Lan::create()?;
         if let Some(dir) = &self.dir {
-            // (The pair it replaces is kept beside it as `.old` first, each whole: a replacement made in
-            // error can be put back by renaming them, and `held_roots` still trusts the old root.)
-            for file in ["lan.key", "lan.crt"] {
-                match std::fs::rename(dir.join(file), dir.join(format!("{file}.old"))) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("keeping {file}: {e}").into()),
-                }
+            if let Some((key, cert)) = replacing {
+                keep_pair(dir, key, cert)?;
             }
             let put = |file: &str, text: &str| {
                 write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("writing {file}: {e}"))
@@ -233,16 +250,46 @@ impl Ca {
         Ok(made)
     }
 
-    /// The roots this node held: the one in use and the one it replaced (`lan.crt.old`). A leaf one of
-    /// them signed is still this node's to take away after the root changed (`signed_by`).
+    /// The roots this node held: the one in use, the one it replaced last (`lan.crt.old`) and each one
+    /// replaced before (`lan.history`). A leaf one of them signed is still this node's to take away after
+    /// the root changed (`signed_by`).
     pub fn held_roots(&self) -> Vec<String> {
         let held = self.root.lock().unwrap_or_else(|e| e.into_inner());
         let mut roots: Vec<String> = held.as_ref().map(|root| root.cert.clone()).into_iter().collect();
         if let Ok(Some(old)) = read_optional(self.dir.as_deref(), "lan.crt.old") {
             roots.push(old);
         }
+        if let Ok(Some(history)) = read_optional(self.dir.as_deref(), "lan.history") {
+            // (Each certificate of it, as a PEM of its own.)
+            roots.extend(
+                history
+                    .split_inclusive("-----END CERTIFICATE-----")
+                    .map(|pem| pem.trim().to_string())
+                    .filter(|pem| !pem.is_empty()),
+            );
+        }
         roots
     }
+}
+
+/// What a start that may not replace the root says (where the clock is not confirmed): the owner's way out.
+const UNCONFIRMED: &str = "the mDNS CA's root cannot be replaced: this node's clock is not confirmed. Where kithd keeps the clock, name a time server (kith.ntp on the kernel command line, or spec.ntp in the Cluster) so the clock is set from it; otherwise move lan.key and lan.crt out of the CA directory to make a new root";
+
+/// Keeps the pair in use before it is replaced: its certificate in `lan.history` (every root replaced, for
+/// `held_roots`), then `lan.crt.old` and `lan.key.old` (the last pair, for a return by hand). Each file is
+/// whole and synced; run again after a cut, it keeps the same.
+fn keep_pair(dir: &std::path::Path, key: &str, cert: &str) -> Fallible<()> {
+    let put = |file: &str, text: &str| {
+        write_whole(&dir.join(file), text.as_bytes()).map_err(|e| format!("keeping {file}: {e}"))
+    };
+    let mut history = read_optional(Some(dir), "lan.history")?.unwrap_or_default();
+    if !history.contains(cert.trim()) {
+        history.push_str(cert.trim());
+        history.push('\n');
+        put("lan.history", &history)?;
+    }
+    put("lan.crt.old", cert)?;
+    put("lan.key.old", key)
 }
 
 /// The parts of the certificate `der` a check needs, from its DER: the TBS as it was signed (with its
@@ -499,7 +546,10 @@ mod tests {
         let made = Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
         assert_ne!(made.cert, soon.cert, "a confirmed clock replaces it");
         assert_eq!(std::fs::read_to_string(dir.join("lan.crt.old")).unwrap(), soon.cert);
-        assert_eq!(std::fs::read_to_string(dir.join("lan.key.old")).unwrap(), soon.key_pem());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("lan.key.old")).unwrap(),
+            soon.key_pem()
+        );
     }
 
     /// The key is its certificate's whatever the present time: a root that has ended still holds its own
@@ -520,5 +570,77 @@ mod tests {
         assert!(signed_by(&leaf, &root.cert), "its own root's leaf");
         let other = Lan::create().unwrap();
         assert!(!signed_by(&leaf, &other.cert), "another root's");
+    }
+
+    /// The directory a replacement cut short leaves, at `state` (0: the pair in use, nothing kept; 1: its
+    /// history written; 2: and `lan.crt.old`; 3: and `lan.key.old`; 4: the new key written, not its
+    /// certificate; 5: the certificate gone; 6: the key gone).
+    fn cut_at(dir: &std::path::Path, soon: &Lan, fresh_key: &str, state: usize) {
+        let put = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+        put("lan.key", &soon.key_pem());
+        put("lan.crt", &soon.cert);
+        if state >= 1 {
+            put("lan.history", &format!("{}\n", soon.cert.trim()));
+        }
+        if state >= 2 {
+            put("lan.crt.old", &soon.cert);
+        }
+        if state >= 3 {
+            put("lan.key.old", &soon.key_pem());
+        }
+        match state {
+            4 => put("lan.key", fresh_key),
+            5 => std::fs::remove_file(dir.join("lan.crt")).unwrap(),
+            6 => std::fs::remove_file(dir.join("lan.key")).unwrap(),
+            _ => {}
+        }
+    }
+
+    /// A replacement cut short at any of its writes heals at the next start with the clock confirmed. From
+    /// each state, an unconfirmed start writes nothing (it keeps the pair in use, or refuses where the
+    /// pair is not whole); a confirmed one makes a root that covers a leaf, keeps the replaced root as
+    /// `lan.crt.old` and in `held_roots`, and leaves its `.old` key alone.
+    #[test]
+    fn a_replacement_cut_short_heals_at_the_next_start_from_each_state() {
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        let fresh_key = Lan::create().unwrap().key_pem();
+        for state in 0..=6 {
+            let dir = crate::scratch::Scratch::new(&format!("kithd-lan-cut-{state}"));
+            drop(Ca::create().unwrap().keep_in(&dir));
+            cut_at(&dir, &soon, &fresh_key, state);
+            let ca = Ca::create().unwrap().keep_in(&dir);
+            let unconfirmed = ca.lan_root_when(false);
+            match state {
+                0..=3 => assert_eq!(
+                    unconfirmed.unwrap().cert,
+                    soon.cert,
+                    "state {state}: the pair in use is kept"
+                ),
+                _ => assert!(
+                    unconfirmed.is_err(),
+                    "state {state}: no root is made on an unconfirmed clock"
+                ),
+            }
+            let root = ca
+                .lan_root_when(true)
+                .unwrap_or_else(|e| panic!("state {state}: the start heals: {e}"));
+            assert_ne!(
+                root.cert.trim(),
+                soon.cert.trim(),
+                "state {state}: the root is replaced"
+            );
+            root.issue("web")
+                .unwrap_or_else(|e| panic!("state {state}: the new root covers a leaf: {e}"));
+            let held = ca.held_roots();
+            assert!(
+                held.iter().any(|kept| kept.trim() == soon.cert.trim()),
+                "state {state}: the replaced root is still held"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.join("lan.crt.old")).unwrap().trim(),
+                soon.cert.trim(),
+                "state {state}: the replaced certificate is kept as lan.crt.old"
+            );
+        }
     }
 }

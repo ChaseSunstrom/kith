@@ -20,6 +20,7 @@ const DISCOVERED: &str = "kith.dev/discovered";
 
 /// The kinds the write handlers of a worker take (`patch`, `status`, `report`, `apply` and `delete`
 /// below): the ones `own_writes::CLASSES` marks as a control node's own (a test holds the two equal).
+#[cfg(test)]
 pub(crate) const WRITES: &[&str] = &[
     "Node",
     "Workload",

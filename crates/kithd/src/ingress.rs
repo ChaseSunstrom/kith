@@ -1259,7 +1259,7 @@ async fn keep_lan(shared: &Shared, ca: &crate::pki::Ca, prefix: Ipv6Addr, tried:
     // (Said at each start, and once a day after: a root that ends soon is said again, not only once.)
     if lan.near_end() && warn_due(tried, NEAR_END_WARNING, now()) {
         eprintln!(
-            "kithd: ingress: the LAN root's certificate ends within 180 days: a new root is made when it cannot cover a leaf, and every client that trusts it must be given the new one"
+            "kithd: ingress: the LAN root's certificate ends within 180 days: a new root is made when it cannot cover a leaf and this node's clock is confirmed (where kithd keeps the clock, name a time server: kith.ntp or spec.ntp; otherwise move lan.key and lan.crt away by hand), and every client that trusts it must be given the new one"
         );
     }
     let lately =
@@ -1375,16 +1375,19 @@ async fn order(
             .and_then(|service| service.status.clone())
             .map(|status| status["tls"].clone())
             .unwrap_or_default();
-        // (An `ordering` that the node which wrote it no longer does, having lost the lead and not serving
-        // ingress, is no ask: the host is asked by this leader now, and not held off for an hour.)
+        // (An `ordering` is no ask where the node that wrote it does not order any more: it lost the lead and
+        // serves no ingress, or it is dead (`unreachable`). And where this node wrote it and this process has
+        // asked for nothing of the host, it is left by a process that ended: a leader that restarted mid-order
+        // is not held off for an hour.)
         let by = tls["by"].as_str().unwrap_or_default();
         let orders = leader == Some(kith_store::node_id(by))
             || state
                 .store
                 .get(&format!("Node/{by}"))
                 .and_then(|node| node.status.as_ref())
-                .is_some_and(|status| status["serves"]["ingress"] == true);
-        match tls["state"] == "ordering" && !orders {
+                .is_some_and(|status| status["serves"]["ingress"] == true && status["state"] != "unreachable");
+        let left_by_us = by == me && !tried.contains_key(host);
+        match tls["state"] == "ordering" && (!orders || left_by_us) {
             true => None,
             false => tls["at"].as_u64(),
         }
@@ -1605,6 +1608,7 @@ struct Batch {
 /// It returns `batch` as it stands when it ends, and whether it made progress: the account was made, or
 /// an order was made. A batch that ended early (a wait, a failed read, a failed account write) or that
 /// asked for nothing has not, and the loop waits a minute before the next one.
+#[allow(clippy::too_many_arguments)]
 async fn order_batch(
     shared: Arc<Shared>,
     prefix: Ipv6Addr,
@@ -1678,12 +1682,19 @@ async fn order_batch(
     for (host, of) in &wanting {
         // (The store is read again before each order: a host that one before it took too long for may have
         // been removed from its Service, or moved to the cluster's CA, since this batch began.)
+        // (And a host whose certificate is good now, applied by hand meanwhile, is not ordered over.)
         let still = {
             let state = shared.store.lock().expect("nothing panics holding the store");
             let (hosts, _) = exposed(&state.store, prefix);
-            hosts
+            let named = hosts
                 .iter()
-                .any(|(name, now_of)| name == host && now_of.service == of.service && !now_of.cluster)
+                .any(|(name, now_of)| name == host && now_of.service == of.service && !now_of.cluster);
+            let held = secret(&state.store, &tls_secret(host, of));
+            let good = held
+                .get("tls.crt")
+                .zip(held.get("tls.key"))
+                .is_some_and(|(chain, key)| fresh(chain, key, host, now()));
+            named && !good
         };
         if !still {
             continue;
@@ -1701,6 +1712,22 @@ async fn order_batch(
         }
     }
     (batch, progressed)
+}
+
+/// Whether the next batch waits for a change in the store or a minute, after a batch that ended: not after one
+/// that made an order, nor after one a change came during (the change may be what it was waiting for).
+fn ended_hold(progressed: bool, changed_during: bool) -> bool {
+    !progressed && !changed_during
+}
+
+/// What woke `run`'s loop while it waited.
+enum Woke {
+    /// A change in the store.
+    Changed,
+    /// A minute.
+    Minute,
+    /// The batch in hand ended.
+    Ended(Result<(Batch, bool), tokio::task::JoinError>),
 }
 
 /// The order batch in hand, awaited where it runs: pending while none does (`run` selects on it).
@@ -1749,6 +1776,8 @@ pub async fn run(
     // (Set by a batch that made no order or ended early: the next one is not started at once. It waits for a
     // change in the store or a minute, as the loop did before, and is cleared by either.)
     let mut hold = false;
+    // (Whether a change in the store came while the batch in hand ran.)
+    let mut changed_in_batch = false;
     loop {
         let (leading, term) = {
             let metrics = shared.raft.metrics().borrow().clone();
@@ -1842,27 +1871,34 @@ pub async fn run(
             }
             _ => {}
         }
-        let ended = tokio::select! {
-            _ = generation.changed() => None,
-            () = tokio::time::sleep(Duration::from_secs(60)) => None,
-            ended = finished(&mut ordering) => Some(ended),
+        let woke = tokio::select! {
+            _ = generation.changed() => Woke::Changed,
+            () = tokio::time::sleep(Duration::from_secs(60)) => Woke::Minute,
+            ended = finished(&mut ordering) => Woke::Ended(ended),
             _ = stopping.changed() => break,
         };
-        match ended {
+        match woke {
+            // (A change while a batch runs is noted: the batch that ends after it is not held.)
+            Woke::Changed => {
+                changed_in_batch = ordering.is_some();
+                hold = false;
+            }
+            // (The minute: the next batch may start.)
+            Woke::Minute => hold = false,
             // (A batch that ended: one that made no order, or ended early, is not followed at once.)
-            Some(Ok((back, progressed))) => {
+            Woke::Ended(Ok((back, progressed))) => {
                 ordering = None;
                 batch = Some(back);
-                hold = !progressed;
+                hold = ended_hold(progressed, changed_in_batch);
+                changed_in_batch = false;
             }
-            Some(Err(e)) => {
+            Woke::Ended(Err(e)) => {
                 ordering = None;
                 eprintln!("kithd: ingress: an order batch ended without its state: {e}");
                 batch = Some(Batch::default());
                 hold = true;
+                changed_in_batch = false;
             }
-            // (Woken by a change in the store or by the minute: the next batch may start.)
-            None => hold = false,
         }
     }
     if let Some(task) = ordering.take() {
@@ -1982,9 +2018,11 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         };
         shared.submit(apply).await.unwrap();
         let asked = now() - 60;
+        // (An error says the same ask: the store's `tls.at` holds a host off whatever the state. An `ordering`
+        // this node wrote is not an ask of its own (`order`), so it is not the case tested here.)
         let fields = serde_json::Map::from_iter([(
             "tls".to_string(),
-            json!({ "state": "ordering", "by": "a", "at": asked }),
+            json!({ "state": "error", "message": "asked", "by": "a", "at": asked }),
         )]);
         let patch = kith_store::Command::Patch {
             statuses: vec![("Service/shop/web".to_string(), fields)],
@@ -2025,7 +2063,7 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
             .unwrap();
         assert_eq!(
             (status["tls"]["state"].as_str(), status["tls"]["at"].as_u64()),
-            (Some("ordering"), Some(asked))
+            (Some("error"), Some(asked))
         );
         assert!(shared.store.lock().unwrap().store.get(ACCOUNT).is_none());
     }
@@ -4354,7 +4392,8 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = socket.read(&mut buf).await;
-                    let refused = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let refused =
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
                     let _ = socket.write_all(refused).await;
                 });
             }
@@ -4388,8 +4427,15 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let batches = BATCHES.with(|n| n.get());
         stop.send(true).unwrap();
         looping.await.unwrap();
-        assert!(batches <= 3, "{batches} batches in two seconds: a batch that asked nothing wakes the loop at once");
-        assert_eq!(refuser.hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the refused host is asked once");
+        assert!(
+            batches <= 3,
+            "{batches} batches in two seconds: a batch that asked nothing wakes the loop at once"
+        );
+        assert_eq!(
+            refuser.hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the refused host is asked once"
+        );
     }
 
     /// An `ordering` status whose node no longer orders is not an order asked: the host is asked by this
@@ -4411,7 +4457,10 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         let (stop, stopping) = watch::channel(false);
         let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
         let asked = refuser.hits.clone();
-        settles("the host is asked by this leader", || asked.load(std::sync::atomic::Ordering::SeqCst) >= 1).await;
+        settles("the host is asked by this leader", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
         stop.send(true).unwrap();
         looping.await.unwrap();
     }
@@ -4420,13 +4469,17 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
     /// the store again before each order (audit: put() would write a Secret no Service names).
     #[tokio::test]
     async fn a_host_removed_while_an_earlier_order_hangs_is_not_ordered() {
-        let source = exposed_service("first", "a-first.example.org") + &exposed_service("second", "b-second.example.org");
+        let source =
+            exposed_service("first", "a-first.example.org") + &exposed_service("second", "b-second.example.org");
         let shared = leader_with_services("recheck-order", &source).await;
         let refuser = refuser(true).await;
         let (stop, stopping) = watch::channel(false);
         let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
         let asked = refuser.hits.clone();
-        settles("the first host's order is under way", || asked.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+        settles("the first host's order is under way", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
         let gone = kith_store::Command::Delete {
             key: "Service/shop/second".into(),
         };
@@ -4437,5 +4490,101 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         stop.send(true).unwrap();
         looping.await.unwrap();
         assert_eq!(hits, 1, "the host removed meanwhile is asked anyway");
+    }
+
+    /// A host given a good certificate by hand while an earlier order hangs is not ordered over: the store
+    /// is read again before each order (audit: the applied Secret was overwritten).
+    #[tokio::test]
+    async fn a_host_given_a_good_certificate_meanwhile_is_not_ordered() {
+        let source =
+            exposed_service("first", "a-first.example.org") + &exposed_service("second", "b-second.example.org");
+        let shared = leader_with_services("recheck-cert", &source).await;
+        let refuser = refuser(true).await;
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the first host's order is under way", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
+        let (chain, key) = crate::pki::Ca::create()
+            .unwrap()
+            .lan(&["example.org".to_string()])
+            .unwrap()
+            .issue_host("b-second.example.org", now(), Duration::from_secs(3600))
+            .unwrap();
+        let applied = serde_json::from_value::<Resource>(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Secret",
+            "metadata": { "name": "tls-b-second.example.org", "namespace": "shop" },
+            "spec": { "data": { "tls.crt": chain, "tls.key": key } },
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        let command = kith_store::Command::Apply {
+            resources: vec![applied],
+            at: now(),
+        };
+        shared.submit(command).await.unwrap();
+        refuser.held.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let hits = refuser.hits.load(std::sync::atomic::Ordering::SeqCst);
+        let kept = shared
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get("Secret/shop/tls-b-second.example.org")
+            .map(|secret| secret.spec["data"]["tls.crt"].clone());
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+        assert_eq!(hits, 1, "the host given a certificate meanwhile is not asked");
+        assert_eq!(kept, Some(json!(chain)), "the certificate applied by hand is kept");
+    }
+
+    /// An `ordering` status this node wrote for a host it has not asked for in this process is no ask: a
+    /// leader restarted in the middle of an order does not hold its host off for an hour (audit).
+    #[tokio::test]
+    async fn an_ordering_status_this_node_wrote_for_a_host_it_has_not_asked_is_not_an_ask() {
+        let shared = leader_with_services("own-ordering", &exposed_service("nas", "own.example.org")).await;
+        let me = shared.members.me().to_string();
+        let said = kith_store::Command::Patch {
+            statuses: vec![(
+                "Service/shop/nas".to_string(),
+                serde_json::Map::from_iter([(
+                    "tls".to_string(),
+                    json!({ "state": "ordering", "by": me, "at": now() }),
+                )]),
+            )],
+        };
+        shared.submit(said).await.unwrap();
+        let refuser = refuser(false).await;
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the host is asked again by this process", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+    }
+
+    /// Whether the batches wait after one ended: a change in the store that came while it ran is what the
+    /// next one may be waiting for, so it is not held after (audit: a change during a batch waited a minute).
+    #[test]
+    fn a_store_change_during_a_batch_is_not_held_after_it() {
+        assert!(
+            ended_hold(false, false),
+            "a batch that made no order waits for a change or a minute"
+        );
+        assert!(
+            !ended_hold(false, true),
+            "a change came while it ran: the next batch starts"
+        );
+        assert!(
+            !ended_hold(true, false),
+            "a batch that made an order is followed at once"
+        );
     }
 }

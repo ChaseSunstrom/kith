@@ -531,9 +531,20 @@ still work until that leaf expires, at most 30 days on.
 
 The root lasts five years. The CA holder logs a warning on startup, and once a day after that,
 during the last 180 days. When the root has less than 30 days left, it cannot issue a leaf that
-would outlive it, so the CA holder makes a new root on its next start (or as soon as it finds the
-root cannot cover a leaf). It then logs that every client must trust the new root: export it
-again and replace the old trust entry on each client. Every leaf is issued again under the new
+would outlive it, so the CA holder makes a new root on a start, or as soon as it finds the root
+cannot cover a leaf, once its clock is confirmed. Where kithd is not the machine's first process,
+the machine's own clock is taken as confirmed. Where kithd keeps the clock (the machine's first
+process), the clock is confirmed by a time server you name, `kith.ntp` on the kernel command line
+or `spec.ntp` in the Cluster: a network's time alone does not confirm it. So on a machine whose
+only time is from the network, name a time server, or move `lan.key` and `lan.crt` out of the CA
+directory and restart the CA holder to make the new root by hand. Until then it logs why no root
+is made, and leaves are not issued under the old one.
+
+A replacement keeps the old root: its certificate is kept as `lan.crt.old` and in `lan.history`, its
+key as `lan.key.old`, and the new key and certificate are written after them, each whole. A
+replacement cut short by a power cut heals at the next start. The CA holder then makes the root
+again, or keeps the pair it finds. It then logs that every client must trust the new root: export
+it again and replace the old trust entry on each client. Every leaf is issued again under the new
 root. To rotate on purpose, stop the CA holder, move both `lan.key` and `lan.crt` to secure
 offline storage and restart it.
 
