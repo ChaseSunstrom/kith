@@ -102,6 +102,9 @@ struct Slot {
     devices: Vec<PathBuf>,
     /// The read-only input database mounted for this generation, if any.
     input_db: Option<Box<Path>>,
+    /// Whether the input database is not written for the devices the slot has now (a write failed):
+    /// tried again at the next pass.
+    input_stale: bool,
     /// The dmem regions its GPU shares are a ceiling on, and the bytes of each (`claims::Granted`).
     dmem: Vec<(String, u64)>,
     /// The seat whose directory it has at `/run/seat`, and whether to read only.
@@ -251,6 +254,11 @@ struct Controller {
     counted: Option<Instant>,
     /// The removal of scratch set aside and left (`storage::sweep`), beside the count, on its way.
     leftovers: Option<Job<()>>,
+    /// The removal of the directories of gone replicas and pods set aside (`files::set_aside`), and
+    /// of those a kithd that stopped left, on its way; it says whether an error left one behind.
+    gone: Option<Job<bool>>,
+    /// When the removal may start again after one that left directories behind (a tick after it).
+    gone_retry: Option<Instant>,
     /// The state disk is under its reserve with no pod to replace for it, and it was said.
     low: bool,
     /// The pods replaced for what they wrote, when, and the removal of what they wrote once no run
@@ -559,6 +567,8 @@ pub async fn run(
         count: None,
         counted: None,
         leftovers: None,
+        gone: None,
+        gone_retry: None,
         low: false,
         replacing: BTreeMap::new(),
         missed: BTreeSet::new(),
@@ -606,7 +616,21 @@ pub async fn run(
             job.waiting.map(drop).boxed(),
         )
     });
-    let left = wait_for_storage(counts.chain(removals).chain(pruning).collect(), Duration::from_secs(2)).await;
+    // (A removal of set-aside directories, and of the scratch an earlier run left, holds the disk too.)
+    let gone = controller.gone.into_iter().map(|job| {
+        (
+            "the removal of gone directories".to_string(),
+            job.waiting.map(drop).boxed(),
+        )
+    });
+    let leftovers = controller.leftovers.into_iter().map(|job| {
+        (
+            "the removal of scratch left by an earlier run".to_string(),
+            job.waiting.map(drop).boxed(),
+        )
+    });
+    let all = counts.chain(removals).chain(pruning).chain(gone).chain(leftovers);
+    let left = wait_for_storage(all.collect(), Duration::from_secs(2)).await;
     if !left.is_empty() {
         eprintln!(
             "kithd: gave up waiting after 2 s for {}: the state disk may be busy; what a removal left (the scratch and the scratch.* levels beside it, each listed once, at most four directories open, never `..`, never across a file system) goes as trees of their own at its pod's next count, or with its replica directory once the pod is gone; an image half removed is out of the images already, and goes at the next look at them",
@@ -1166,9 +1190,12 @@ fn pulling_from(
         .cloned()
         .collect();
     let stale = ours.iter().any(|other| other.get("pull").is_some());
+    // (Each unit as a worker may report it: the store's `node` and the leader's `restarted` are not
+    // the node's to send back, and `worker::report` refuses the whole report for either. The `pull`
+    // is taken off here and given below.)
     for other in &mut ours {
         if let Some(other) = other.as_object_mut() {
-            other.remove("pull");
+            other.retain(|field, _| field.as_str() != "pull" && crate::worker::UNIT.contains(&field.as_str()));
         }
     }
     let Some(pull) = pull else {
@@ -1338,6 +1365,48 @@ fn taken_back(was: Option<&str>, now: &str) -> Taken {
 /// A stop of an adopted unit that failed is tried again at most every `STOP_RETRY` (`tried`: the last).
 fn retry_due(tried: Option<Instant>) -> bool {
     tried.is_none_or(|at| at.elapsed() >= STOP_RETRY)
+}
+
+/// What the held loop does with an adopted unit nothing wants under its mark.
+#[derive(Debug, PartialEq)]
+enum HeldStep {
+    /// Kept: it is held by an update still going, runs, and its pod is taken back.
+    Keep,
+    /// Stopped: it is not held, its pod could not be taken back, or it has ended (a unit that
+    /// ended answers nobody); a stop that failed before is tried again once its retry is due.
+    Stop,
+    /// Left for the next pass: a stop that failed too lately to be tried again.
+    Wait,
+}
+
+/// Whether the set-aside directories are removed in a job now: some are waiting, and a removal that left
+/// some behind was a tick ago or more (`retry`, its time).
+fn gone_due(pending: bool, retry: Option<Instant>, now: Instant) -> bool {
+    pending && retry.is_none_or(|at| now >= at)
+}
+
+/// What the held loop does with an adopted unit nothing wants under its mark, from its handle: whether
+/// its process ended is asked of it (an ended unit answers nobody), and `adopt` takes its pod back,
+/// asked only for a live unit that `holder` holds.
+fn held_decision(handle: &mut Handle, holder: Option<&str>, adopt: impl FnOnce(&str) -> bool, retry: bool) -> HeldStep {
+    let ended = !matches!(handle.try_wait(), Ok(None));
+    let adopted = match holder {
+        Some(owner) if !ended => adopt(owner),
+        _ => false,
+    };
+    held_step(holder.is_some(), ended, adopted, retry)
+}
+
+/// The keep-or-stop choice for an adopted unit: `held` by an update, `ended` (its process is gone),
+/// `adopted` (its pod taken back, which a held unit needs), `retry` (its last failed stop is due).
+fn held_step(held: bool, ended: bool, adopted: bool, retry: bool) -> HeldStep {
+    if held && !ended && adopted {
+        HeldStep::Keep
+    } else if retry {
+        HeldStep::Stop
+    } else {
+        HeldStep::Wait
+    }
 }
 
 /// The pods of the adopted units `ids` that are [`held`]: they answer without a slot, so they are
@@ -1914,6 +1983,7 @@ impl Controller {
                             notes: template.annotations.clone(),
                             devices: devices.clone(),
                             input_db: None,
+                            input_stale: false,
                             dmem: dmem.clone(),
                             seat: seat.clone(),
                             volumes: mounts_of(unit, &volumes, replica),
@@ -2044,35 +2114,35 @@ impl Controller {
         // status: it only answers till its replacement does. Its pod is taken back here, as a slot's
         // is where it starts (no rule of its pod's link, no Service could reach it), and kept below.
         let mut unwanted: Vec<String> = Vec::new();
-        for (id, (handle, was)) in &self.adopted {
+        for (id, (handle, was)) in self.adopted.iter_mut() {
             if !wanted.get(id).is_none_or(|new| &mark(new) != was) {
                 continue;
             }
             // Its pod is taken back with its owner's egress rules, as a slot's is.
+            let pid = handle.pid();
             let adopt = |pod: &str, owner: &str| {
                 let egress = {
                     let held = shared.store.lock().expect("a handler panicked holding the store");
                     crate::services::egress_of(&held.store, owner, crate::services::mesh_prefix(shared))
                 };
                 let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
-                pods.adopt(
-                    self.logs.parent().unwrap_or(&self.logs),
-                    pod,
-                    handle.pid(),
-                    owner,
-                    egress,
-                )
+                pods.adopt(self.logs.parent().unwrap_or(&self.logs), pod, pid, owner, egress)
             };
             // (One whose pod cannot be taken back answers nobody: stopped, as if not held.)
             let holder = held_by(&self.surging, &wanted, id);
-            let kept = holder.is_some()
-                && match nix::unistd::getuid().is_root() {
-                    true => adopt(pod_of_unit(id), holder.unwrap_or_default())
+            let root = nix::unistd::getuid().is_root();
+            let step = held_decision(
+                handle,
+                holder,
+                |owner| match root {
+                    true => adopt(pod_of_unit(id), owner)
                         .inspect_err(|e| eprintln!("kithd: {id}: {e}"))
                         .is_ok(),
                     false => true,
-                };
-            if !kept && retry_due(self.stuck.get(id).copied()) {
+                },
+                retry_due(self.stuck.get(id).copied()),
+            );
+            if step == HeldStep::Stop {
                 unwanted.push(id.clone());
             }
         }
@@ -2280,6 +2350,11 @@ impl Controller {
         // not given to another, and what waits for it says so in its status.
         let leaving_now = leaving_of(&self.slots, self.left.values().map(|l| (&l.id, &l.devices[..])));
         for (id, slot) in &mut self.slots {
+            // (A database whose write failed is written again first, whatever the devices are now: the
+            // check below skips a slot whose devices did not change, so it would never be tried again.)
+            if needs_input_retry(slot, replace.contains(id)) {
+                retry_input(Path::new("/sys"), id, slot);
+            }
             let (Some(new), Some(handle), false) = (wanted.get(id), &slot.handle, slot.leaving) else {
                 continue;
             };
@@ -2301,7 +2376,10 @@ impl Controller {
                     if !added.is_empty() || changed.contains(id) {
                         eprintln!("kithd: {id}: its input devices changed, and it has them as it runs");
                     }
-                    slot.devices = new.devices.clone();
+                    let before = std::mem::replace(&mut slot.devices, new.devices.clone());
+                    if before != slot.devices {
+                        retry_input(Path::new("/sys"), id, slot);
+                    }
                     slot.message = None;
                 }
                 // Still running: the comparison above does not replace it for this, so the plug
@@ -2357,6 +2435,37 @@ impl Controller {
         let made = shared.pods.lock();
         made.expect("nothing panics holding the pods")
             .keep(|pod| pods.contains(pod));
+        // The directories set aside by the sweep and by the keep above, and any a kithd that stopped
+        // left: removed in a job of their own, which stops with kithd (no pass waits on a tree).
+        let now = Instant::now();
+        if let Some(job) = self.gone.as_mut()
+            && let Some(failed) = job.done(|| {
+                "removing the directories of gone replicas and pods has not ended in 60 s: it goes on".to_string()
+            })
+        {
+            self.gone = None;
+            // (What a removal left behind, by an error or by a thread that did not answer, is tried
+            // again after a tick: a job that starts again at once is a full pass back to back.)
+            if failed != Some(false) {
+                self.gone_retry = Some(now + TICK);
+            }
+        }
+        if self.gone_retry.is_some_and(|at| now >= at) {
+            self.gone_retry = None;
+        }
+        if self.gone.is_none() && gone_due(crate::files::gone_pending(&bases), self.gone_retry, now) {
+            let (bases, stop) = (
+                bases.iter().map(|base| base.to_path_buf()).collect::<Vec<_>>(),
+                self.stop.clone(),
+            );
+            self.gone = Job::start("storage", &shared.changed, move || {
+                let mut failed = false;
+                for base in &bases {
+                    failed |= crate::files::remove_gone(base, &|| stop.load(Ordering::Relaxed));
+                }
+                failed
+            });
+        }
         self.tend_logs(owners);
         // What this node mounts from the others: a start below mounts it, and what no unit
         // here mounts any more is let go.
@@ -2860,6 +2969,11 @@ impl Controller {
         let waiting = self.slots.values().filter(|slot| !slot.held);
         let next = waiting.filter_map(|slot| slot.start_at).min();
         let next = next.map_or(TICK, |at| at.saturating_duration_since(Instant::now()).min(TICK));
+        // (A removal that left directories behind is tried again when its tick is up.)
+        let next = match self.gone_retry {
+            Some(at) => next.min(at.saturating_duration_since(Instant::now())),
+            None => next,
+        };
         // A replica being replaced beside the old is looked at often: its new one answers and its
         // old one goes in about the drain.
         match self.surging.is_empty() {
@@ -3713,6 +3827,36 @@ fn mount_input(state: &Path, sys: &Path, id: &str, slot: &mut Slot, unit: &mut U
     Ok(())
 }
 
+/// Writes again the input database `mount_input` made for a unit, for the input devices it has now:
+/// a plug or an unplug changes what a container sees of `/dev/input` at once, and so its database.
+/// A unit with none of its own (it mounts its own `/run/udev`, or has no input devices) is left alone.
+fn refresh_input(sys: &Path, slot: &Slot) -> Result<(), String> {
+    let Some(host) = slot.input_db.as_deref() else {
+        return Ok(());
+    };
+    let files = crate::udev::files(sys, &slot.devices).map_err(|e| format!("input capabilities: {e}"))?;
+    crate::files::write(host, &files, 0o444).map_err(|e| format!("input database: {e}"))
+}
+
+/// Whether a slot's input database is written again at this pass: its last write failed, its unit runs
+/// (it has a handle), it is not stopping, and no update replaces it. Asked before the plug step, which
+/// skips a slot whose devices did not change: so the retry does not wait for the devices to change.
+fn needs_input_retry(slot: &Slot, replaced: bool) -> bool {
+    slot.input_stale && slot.handle.is_some() && !slot.leaving && !replaced
+}
+
+/// Writes again the input database of a slot whose last write failed (`input_stale`), for the devices
+/// it has now; a failure is said and kept for the next pass.
+fn retry_input(sys: &Path, id: &str, slot: &mut Slot) {
+    match refresh_input(sys, slot) {
+        Ok(()) => slot.input_stale = false,
+        Err(e) => {
+            eprintln!("kithd: {id}: {e}: tried again at the next pass");
+            slot.input_stale = true;
+        }
+    }
+}
+
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
 async fn prepare(
     shared: &std::sync::Arc<Shared>,
@@ -4388,6 +4532,182 @@ mod tests {
         assert_eq!(held["containers"][0]["pull"]["layers"], 1u64 << 16, "{held}");
     }
 
+    /// A held unit that is alive and whose pod is taken back is kept; one whose process ended is
+    /// stopped even though its pod could be taken back; a failed stop waits for `STOP_RETRY` before it
+    /// is tried again; and a unit not held is stopped.
+    #[test]
+    fn held_step_stops_an_ended_held_unit_and_keeps_a_live_one() {
+        assert_eq!(held_step(true, false, true, false), HeldStep::Keep);
+        assert_eq!(
+            held_step(true, true, true, true),
+            HeldStep::Stop,
+            "an ended unit is kept"
+        );
+        assert_eq!(held_step(true, true, true, false), HeldStep::Wait);
+        assert_eq!(
+            held_step(true, false, false, false),
+            HeldStep::Wait,
+            "a stop that failed is retried at once"
+        );
+        assert_eq!(held_step(true, false, false, true), HeldStep::Stop);
+        assert_eq!(held_step(false, false, false, true), HeldStep::Stop);
+        // (A stop that failed a moment ago waits for STOP_RETRY; one never tried is due.)
+        assert!(!retry_due(Some(Instant::now())));
+        assert!(retry_due(None));
+    }
+
+    /// A removal that left directories behind is not started again at once: the next one waits a tick
+    /// (the pass would otherwise run back to back), and one with nothing waiting is not started.
+    #[test]
+    fn a_gone_removal_that_left_directories_waits_a_tick() {
+        let now = Instant::now();
+        assert!(gone_due(true, None, now));
+        assert!(!gone_due(false, None, now), "nothing waits, nothing is started");
+        assert!(!gone_due(true, Some(now + TICK), now), "started again at once");
+        assert!(gone_due(true, Some(now + TICK), now + TICK));
+    }
+
+    /// A database whose write failed is written again with the devices unchanged: the plug step skips a
+    /// slot whose devices did not change, so `retry_input` (asked first, at each pass) is what writes it.
+    #[test]
+    fn a_failed_input_database_write_is_tried_again_with_the_devices_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes in a read-only directory
+        }
+        let root = crate::scratch::Scratch::new("udev-retry");
+        let sys = root.join("sys");
+        for (event, minor, key) in [("event3", "67", "fffffffe"), ("event4", "68", "10000 0 0 0 0")] {
+            let node = sys.join("class/input").join(event);
+            let caps = node.join("device/capabilities");
+            std::fs::create_dir_all(&caps).unwrap();
+            std::fs::write(node.join("dev"), format!("13:{minor}\n")).unwrap();
+            std::fs::write(caps.join("key"), key).unwrap();
+            std::fs::write(caps.join("ev"), "7\n").unwrap();
+            std::fs::write(caps.join("rel"), "3\n").unwrap();
+        }
+        let id = "kith-w_default_desk_0_gui";
+        let mut slot = slot_of("Workload/default/desk", &["/dev/input/event3"], "gui");
+        let mut unit = Unit::default();
+        mount_input(&root, &sys, id, &mut slot, &mut unit).unwrap();
+        let host = unit.mounts[0].host.clone();
+        let data = host.join("data");
+        // The devices change, and the database cannot be written (its directory is read-only): the
+        // write fails, is kept as stale, and the database is left as it was.
+        slot.devices.push("/dev/input/event4".into());
+        std::fs::set_permissions(&host, PermissionsExt::from_mode(0o500)).unwrap();
+        retry_input(&sys, id, &mut slot);
+        assert!(slot.input_stale, "a failed write is not kept for the next pass");
+        assert!(!data.join("c13:68").exists());
+        // The devices are as they are now: the next pass writes the database, though nothing changed.
+        std::fs::set_permissions(&host, PermissionsExt::from_mode(0o755)).unwrap();
+        retry_input(&sys, id, &mut slot);
+        assert!(!slot.input_stale, "the write is not made at the next pass");
+        assert!(data.join("c13:68").exists());
+    }
+
+    /// The retry's condition, asked by the loop before the plug step: a stale database of a running unit
+    /// that is not stopping or replaced is written again, whether or not its devices changed.
+    #[test]
+    fn a_stale_input_database_is_retried_unless_its_unit_is_stopping_or_replaced() {
+        let pid = std::process::id() as i32;
+        let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid)).expect("this process runs");
+        let mut slot = slot_of("Workload/default/desk", &["/dev/input/event3"], "gui");
+        assert!(!needs_input_retry(&slot, false), "not stale");
+        slot.input_stale = true;
+        assert!(!needs_input_retry(&slot, false), "no unit runs");
+        slot.handle = Some(kith_runtime::adopted_for_test(pid, start));
+        assert!(
+            needs_input_retry(&slot, false),
+            "the devices did not change: the retry is still due"
+        );
+        slot.leaving = true;
+        assert!(!needs_input_retry(&slot, false), "a unit stopping is not written");
+        slot.leaving = false;
+        assert!(!needs_input_retry(&slot, true), "a replaced unit is not written");
+    }
+
+    /// The held loop's decision, read from the unit's handle: a live unit whose pod can be taken back is
+    /// kept; one whose process has ended is not kept (its pod is not taken back) and is stopped once its
+    /// retry is due; a unit no update holds is stopped.
+    #[test]
+    fn held_decision_reads_from_the_handle_whether_the_held_unit_ended() {
+        let pid = std::process::id() as i32;
+        let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid)).expect("this process runs");
+        let mut live = kith_runtime::adopted_for_test(pid, start);
+        assert_eq!(held_decision(&mut live, Some("web"), |_| true, false), HeldStep::Keep);
+        assert_eq!(
+            held_decision(&mut live, None, |_| panic!("not held: no pod taken back"), true),
+            HeldStep::Stop
+        );
+        // A process that has exited (the child, waited for) and is not running any more.
+        let mut child = std::process::Command::new("true").spawn().expect("a child process");
+        let ended_pid = child.id() as i32;
+        child.wait().unwrap();
+        let mut ended = kith_runtime::adopted_for_test(ended_pid, 1);
+        assert_eq!(
+            held_decision(
+                &mut ended,
+                Some("web"),
+                |_| panic!("an ended unit's pod is taken back"),
+                false
+            ),
+            HeldStep::Wait
+        );
+        assert_eq!(
+            held_decision(
+                &mut ended,
+                Some("web"),
+                |_| panic!("an ended unit's pod is taken back"),
+                true
+            ),
+            HeldStep::Stop
+        );
+    }
+
+    /// The status a pull writes is sent as a report of this node (`own_writes`), which `worker::report`
+    /// checks: a unit the store kept with its `node` and the leader's `restarted` is refused whole, so
+    /// the pull's report, telling it and clearing it, must be accepted. Through the store, as it is.
+    #[test]
+    fn a_pull_report_of_a_stored_unit_is_accepted_by_worker_report() {
+        let source = "\
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: { name: web }
+spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
+";
+        let mut store = kith_api::store::Store::default();
+        for resource in Resource::from_source(source).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let key = "Workload/default/web";
+        let stored = json!({ "replicas": 1, "containers": [
+            { "name": "web", "replica": 0, "state": "running", "ready": true, "restarts": 0, "restarted": 7 },
+        ]});
+        let said = kith_store::reported(Some(json!({ "nodes": { "0": "a" } })), "a", Some(stored));
+        store.set_status(key, Some(said)).unwrap();
+        let live = store.get(key).and_then(|live| live.status.clone());
+        let unit = json!({ "name": "web", "replica": 0, "state": "starting", "ready": false, "restarts": 0 });
+        let pull = kith_runtime::Progress {
+            layers: 1,
+            layers_total: 2,
+            bytes: 3,
+            bytes_total: 4,
+        };
+        let nothing = |_: &str| false;
+        let who = crate::worker::Worker {
+            name: "a",
+            prefix: None,
+            held: &nothing,
+        };
+        let told = pulling_from(live.as_ref(), "a", false, &unit, Some(pull), false).unwrap();
+        let accepted = crate::worker::report(&store, &who, key, Some(told));
+        assert!(accepted.is_ok(), "the pull's report was refused: {accepted:?}");
+        let cleared = pulling_from(live.as_ref(), "a", false, &unit, None, true).unwrap();
+        let accepted = crate::worker::report(&store, &who, key, Some(cleared));
+        assert!(accepted.is_ok(), "the clear of the pull was refused: {accepted:?}");
+    }
+
     /// A pull is said when another layer is done, when the bytes moved by a twentieth, or after five seconds.
     #[test]
     fn pull_progress_is_said_when_it_moved_enough() {
@@ -4807,6 +5127,54 @@ mod tests {
         assert!(slot.input_db.is_none());
     }
 
+    /// The database follows the input devices a unit has as they are plugged and taken: a device
+    /// plugged in is listed at once and one taken out goes; a unit with no database of its own
+    /// (`input_db` None) is written nothing.
+    #[test]
+    fn refresh_input_follows_the_devices_plugged_and_taken() {
+        let root = crate::scratch::Scratch::new("udev-refresh");
+        let sys = root.join("sys");
+        for (event, minor, key) in [("event3", "67", "fffffffe"), ("event4", "68", "10000 0 0 0 0")] {
+            let node = sys.join("class/input").join(event);
+            let caps = node.join("device/capabilities");
+            std::fs::create_dir_all(&caps).unwrap();
+            std::fs::write(node.join("dev"), format!("13:{minor}\n")).unwrap();
+            std::fs::write(caps.join("key"), key).unwrap();
+            std::fs::write(caps.join("ev"), "7\n").unwrap();
+            std::fs::write(caps.join("rel"), "3\n").unwrap();
+        }
+        let id = "kith-w_default_desk_0_gui";
+        let mut slot = slot_of("Workload/default/desk", &["/dev/input/event3"], "gui");
+        let mut unit = Unit::default();
+        mount_input(&root, &sys, id, &mut slot, &mut unit).unwrap();
+        let data = unit.mounts[0].host.join("data");
+        let listed = || {
+            let mut names: Vec<String> = std::fs::read_dir(&data)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(listed(), ["c13:67"]);
+        slot.devices.push("/dev/input/event4".into());
+        refresh_input(&sys, &slot).unwrap();
+        assert_eq!(listed(), ["c13:67", "c13:68"]);
+        assert!(
+            std::fs::read_to_string(data.join("c13:68"))
+                .unwrap()
+                .contains("ID_INPUT_MOUSE=1")
+        );
+        slot.devices
+            .retain(|device| device.as_path() != Path::new("/dev/input/event3"));
+        refresh_input(&sys, &slot).unwrap();
+        assert_eq!(listed(), ["c13:68"]);
+        // (A unit with no database of its own is not written.)
+        let bare = slot_of("Workload/default/desk", &["/dev/input/event4"], "gui");
+        refresh_input(&sys, &bare).unwrap();
+        assert_eq!(listed(), ["c13:68"]);
+    }
+
     #[tokio::test]
     async fn delete_pod_stops_the_replica_and_starts_it_again_ignoring_policy() {
         let mut slots = BTreeMap::new();
@@ -4838,6 +5206,7 @@ mod tests {
             notes: BTreeMap::new(),
             devices: devices.iter().map(PathBuf::from).collect(),
             input_db: None,
+            input_stale: false,
             dmem: Vec::new(),
             seat: None,
             volumes: Vec::new(),
