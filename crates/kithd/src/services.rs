@@ -2317,6 +2317,8 @@ async fn ask_where(asked: &BTreeMap<(bool, Backend), Vec<IpAddr>>, probed: &mut 
 /// port with one that has not is left to kithd. The ports to kithd for the others go into
 /// `wanted`. First each replica `probed` is forgotten that is not to be asked at the same
 /// addresses now (`asked`): gone from the plans, or its pod let go or made again elsewhere.
+/// (The round uses [`kernel_table`], which also leaves out what the root part would refuse.)
+#[cfg(test)]
 fn kernel_entries(
     plans: &[Plan],
     probed: &mut Probed,
