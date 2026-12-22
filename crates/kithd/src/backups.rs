@@ -34,6 +34,9 @@ const ROUND: Duration = Duration::from_secs(10);
 const KEEP: usize = 7;
 /// A backup that failed is tried again after this long, or after `every` if that is less.
 const AGAIN: u64 = 600;
+/// A backup refused for the size of its archive is tried again after `every`, or after this long
+/// when it has none: the archive is read and hashed whole each time, so it is not made often.
+const OVERSIZE: u64 = 6 * 3600;
 /// A bucket that says nothing for this long is given up on.
 const QUIET: Duration = Duration::from_secs(60);
 
@@ -79,6 +82,7 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             .and_then(|last| last["blob"].as_str())
             .is_some_and(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_none());
         let tried = status["tried"].as_u64();
+        let oversize = status["oversize"] == true;
         let since = tried.max(last);
         let requested = status["asked"]
             .as_u64()
@@ -88,7 +92,14 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             || since.is_none_or(|since| {
                 let wait = spec.every.as_deref().and_then(every);
                 if tried > last {
-                    now.saturating_sub(since) >= wait.unwrap_or(AGAIN).min(AGAIN)
+                    // (A try that failed is again in AGAIN, or sooner by `every`. One refused for its
+                    // size is not tried again for `every`, or for OVERSIZE: its archive is made whole.)
+                    let again = if oversize {
+                        wait.unwrap_or(OVERSIZE)
+                    } else {
+                        wait.unwrap_or(AGAIN).min(AGAIN)
+                    };
+                    now.saturating_sub(since) >= again
                 } else if let Some(wait) = wait {
                     now.saturating_sub(since) >= wait
                 } else {
@@ -874,15 +885,68 @@ fn parallel<F: Future>(work: impl Iterator<Item = F>) -> impl futures_util::Stre
 /// sent and refused there (a multipart upload is not made yet).
 const SINGLE_PUT: u64 = 5 << 30;
 
+/// Why a backup was not made: what it says, and whether the archive is too big for its store
+/// (a retry will not fix that for a long while).
+#[derive(Debug)]
+struct Refused {
+    why: String,
+    oversize: bool,
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Refused { why, oversize: false }
+    }
+}
+
+/// The most one PUT takes at `endpoint`, if it is held to one: AWS refuses more than 5 GiB.
+/// Another store may take more, so it is not held to that.
+fn single_put_limit(endpoint: &str) -> Option<u64> {
+    let host = reqwest::Url::parse(endpoint).ok()?.host_str()?.to_ascii_lowercase();
+    (host == "amazonaws.com" || host.ends_with(".amazonaws.com")).then_some(SINGLE_PUT)
+}
+
+/// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
+/// refused before any PUT is sent.
+async fn upload(
+    bucket: &Bucket,
+    blobs: &Path,
+    blob: &str,
+    object: &str,
+    size: u64,
+    limit: Option<u64>,
+) -> Result<(), Refused> {
+    if let Some(why) = too_big_for_one_put(size, limit) {
+        return Err(Refused { why, oversize: true });
+    }
+    let file = std::fs::File::open(blobs.join(blob)).map_err(|e| e.to_string())?;
+    let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
+    s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
+    Ok(())
+}
+
+/// `backups` without the entries whose Blob the store no longer has: they cannot be restored,
+/// so they must not take a place from one that can.
+fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> Vec<Value> {
+    backups
+        .into_iter()
+        .filter(|entry| match entry["blob"].as_str() {
+            Some(blob) => store.get(&format!("Blob/{namespace}/{blob}")).is_some(),
+            None => true,
+        })
+        .collect()
+}
+
 /// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
-fn too_big_for_one_put(size: u64, limit: u64) -> Option<String> {
+fn too_big_for_one_put(size: u64, limit: Option<u64>) -> Option<String> {
+    let limit = limit?;
     (size > limit).then(|| {
         format!("the archive is {size} bytes, and one PUT to S3 takes at most {limit} bytes: a multipart upload is not made yet")
     })
 }
 
 /// One backup of `job`: what `status.backups` says of it.
-async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, String> {
+async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, Refused> {
     // (Before the volume is read: a Secret that is not there fails at once, every time.)
     let bucket = job
         .spec
@@ -927,12 +991,8 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
     let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
-    if let Some(why) = too_big_for_one_put(size, SINGLE_PUT) {
-        return Err(why);
-    }
-    let file = std::fs::File::open(blobs.join(&blob)).map_err(|e| e.to_string())?;
-    let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
-    s3(&bucket, reqwest::Method::PUT, &object, Some((body, size))).await?;
+    let limit = single_put_limit(&bucket.endpoint);
+    upload(&bucket, &blobs, &blob, &object, size, limit).await?;
     Ok(json!({ "at": at, "size": size, "object": object }))
 }
 
@@ -1012,14 +1072,19 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             let fields = match made {
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
-                    let (kept, gone) = kept(std::mem::take(&mut job.backups), new, keep);
+                    // (An entry whose Blob is gone cannot be restored: it takes no place from one that can.)
+                    let backups = {
+                        let held = shared.store.lock().expect("a handler panicked holding the store");
+                        restorable(&held.store, &job.namespace, std::mem::take(&mut job.backups))
+                    };
+                    let (kept, gone) = kept(backups, new, keep);
                     remove = gone;
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
-                    json!({ "backups": kept, "message": null, "tried": null })
+                    json!({ "backups": kept, "message": null, "tried": null, "oversize": null })
                 }
                 Err(e) => {
-                    eprintln!("kithd: backup {} was not made: {e}", job.key);
-                    json!({ "message": e, "tried": now })
+                    eprintln!("kithd: backup {} was not made: {}", job.key, e.why);
+                    json!({ "message": e.why, "tried": now, "oversize": e.oversize })
                 }
             };
             let statuses = vec![(job.key.clone(), fields.as_object().expect("an object").clone())];
@@ -1553,9 +1618,68 @@ mod tests {
 
     #[test]
     fn an_archive_over_what_one_s3_put_takes_is_refused_by_name_before_it_is_sent() {
-        assert_eq!(too_big_for_one_put(5, 5), None);
-        let why = too_big_for_one_put(6, 5).expect("refused");
+        assert_eq!(too_big_for_one_put(5, Some(5)), None);
+        assert_eq!(too_big_for_one_put(6, None), None, "an endpoint not held to a limit");
+        let why = too_big_for_one_put(6, Some(5)).expect("refused");
         assert!(why.contains("6 bytes") && why.contains("5 bytes"), "{why}");
+    }
+
+    #[test]
+    fn a_backup_refused_for_its_size_waits_its_every_not_ten_minutes() {
+        let refused =
+            store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 2000, "oversize": true }));
+        assert!(due(&refused, "a", 2000 + 3599).is_empty());
+        assert_eq!(due(&refused, "a", 2000 + 3600).len(), 1);
+        // Any other failure is tried again in ten minutes, as before.
+        let other = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 2000 }));
+        assert_eq!(due(&other, "a", 2600).len(), 1);
+    }
+
+    #[test]
+    fn single_put_limit_is_held_to_on_aws_only() {
+        assert_eq!(single_put_limit("https://s3.us-east-1.amazonaws.com"), Some(5 << 30));
+        assert_eq!(single_put_limit("https://bucket.s3.amazonaws.com:443"), Some(5 << 30));
+        assert_eq!(single_put_limit("https://s3.example.org"), None);
+        assert_eq!(single_put_limit("https://minio.lan:9000"), None);
+        assert_eq!(single_put_limit("https://amazonaws.com.evil.example"), None);
+    }
+
+    #[test]
+    fn a_dead_entry_does_not_push_out_the_good_copy_it_keeps_a_place_from() {
+        let store = store(json!({}));
+        // The newest copy's Blob is gone; the good one before it must stay with the new one (keep 2).
+        let entries = vec![
+            json!({ "at": 1, "blob": "x", "size": 1 }),
+            json!({ "at": 2, "blob": "gone", "size": 1 }),
+        ];
+        let live = restorable(&store, "default", entries);
+        let (now_kept, gone) = kept(live, json!({ "at": 3, "blob": "y", "size": 1 }), 2);
+        let ats: Vec<u64> = now_kept.iter().map(|e| e["at"].as_u64().unwrap()).collect();
+        assert_eq!(ats, [1, 3]);
+        assert!(gone.is_empty(), "the good copy is let go: {gone:?}");
+    }
+
+    #[tokio::test]
+    async fn an_archive_over_the_limit_is_refused_before_any_put_and_another_store_is_not_held_to_it() {
+        let (bucket, objects) = fake_s3().await;
+        let blobs = temp("upload");
+        std::fs::write(blobs.join("blob"), vec![7u8; 100]).unwrap();
+        let refused = upload(&bucket, &blobs, "blob", "k/n-1.tar", 100, Some(10))
+            .await
+            .unwrap_err();
+        assert!(refused.oversize, "{refused:?}");
+        assert!(
+            refused.why.contains("100 bytes") && refused.why.contains("10 bytes"),
+            "{}",
+            refused.why
+        );
+        assert!(objects.lock().unwrap().is_empty(), "a PUT was sent");
+        upload(&bucket, &blobs, "blob", "k/n-1.tar", 100, None).await.unwrap();
+        assert_eq!(
+            objects.lock().unwrap().get("/examplebucket/k/n-1.tar").map(Vec::len),
+            Some(100)
+        );
+        let _ = std::fs::remove_dir_all(&blobs);
     }
 
     #[test]

@@ -347,8 +347,10 @@ spec:
 
   Requests are signed (AWS Signature Version 4) and go over `https://` only, to the internet or
   the LAN, not to the node itself, a link-local address or the mesh; redirects are not followed.
-  Each archive is sent in one PUT, which S3 takes up to 5 GiB: a bigger one is refused before it is
-  sent, and `status.message` says its size and that limit (a multipart upload is not made yet).
+  On AWS (an endpoint under `amazonaws.com`) each archive is sent in one PUT, which AWS takes up to
+  5 GiB: a bigger archive is refused before it is sent, and `status.message` says its size and that
+  limit. It is tried again after `every` (six hours with none), since the archive is made whole each
+  time. Other S3-compatible stores are not held to that limit; a multipart upload is not made yet.
   Whoever may apply a Backup chooses where the volumes go, so it needs `get` on `Volume` and
   `Secret` as well as `apply` on `Backup`.
 - Kith can make up to three backups at once on a node. A restore waits for
