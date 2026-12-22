@@ -25,14 +25,14 @@
             # shellcheck disable=SC2046
             vm refused -m 1024 -kernel "$out/vmlinuz" -initrd "$work/other/initrd" -append 'console=ttyS0 kith.install' $(drive delta.disk)
             wait "$vm" || fail "the installer that refused its answers did not start the machine again"
-            grep -aqF 'is not the disk that was named' "$work/refused.log" || fail "a disk of another size than the one named was not refused"
-            grep -aqF 'kithd: init: restarting' "$work/refused.log" || fail "the installer that refused its answers did not start the machine again"
+            machine_said "$work/refused.log" 'is not the disk that was named' || fail "a disk of another size than the one named was not refused"
+            machine_said "$work/refused.log" 'kithd: init: restarting' || fail "the installer that refused its answers did not start the machine again"
             cmp -s -n $((8 << 20)) "$work/held" "$work/delta.disk" || fail "the installer that refused its answers wrote to the disk"
             # shellcheck disable=SC2046
             vm install-delta -m 1024 -kernel "$out/vmlinuz" -initrd "$work/vps/initrd" -append 'console=ttyS0 kith.install' $(drive delta.disk)
             wait "$vm" || fail "install-delta did not end by itself"
-            grep -aqF 'kithd: install: kith OS is on vda' "$work/install-delta.log" || fail "the installer in memory did not install on vda"
-            grep -aqF 'kithd: init: restarting' "$work/install-delta.log" || fail "the installer in memory did not restart the machine"
+            machine_said "$work/install-delta.log" 'kithd: install: kith OS is on vda' || fail "the installer in memory did not install on vda"
+            machine_said "$work/install-delta.log" 'kithd: init: restarting' || fail "the installer in memory did not restart the machine"
             # shellcheck disable=SC2046
             vm delta $(drive delta.disk) -netdev "user,id=out,hostfwd=tcp:127.0.0.1:$((port + 5))-:7443${net_restrict-,restrict=on}" -device virtio-net-pci,netdev=out
             hears delta 'kithd: init: delta is up'

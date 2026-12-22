@@ -73,7 +73,7 @@ print(said[-1] if said else "nothing", end="")
             }
 
             # kithd says once how it holds pods' limits, and the Node says it too.
-            grep -aq "kithd: pods' storage limits are held at the write, by the state disk's project quota" "$work/n1.log" \
+            said_in "$work/n1.log" "kithd: pods' storage limits are held at the write, by the state disk's project quota" \
                 || fail "kithd did not say it holds pods' storage limits at the write: $(grep -a 'storage limits' "$work/n1.log")"
             waited=0
             until storage=$(any GET /v1/resources 2>/dev/null | python3 -c '
@@ -122,12 +122,12 @@ for r in found:
             # the node comes back up from its disk.
             echo 'sendkey ctrl-alt-delete' | socat - "unix-connect:$work/keys1" >/dev/null || fail "QEMU's monitor of n1 did not answer"
             waited=0
-            until [ "$(grep -ac "kithd: pods' storage limits are held at the write" "$work/n1.log")" -ge 2 ] && any GET /v1/resources >/dev/null 2>&1; do
+            until [ "$(said_count "$work/n1.log" "kithd: pods' storage limits are held at the write" G)" -ge 2 ] && any GET /v1/resources >/dev/null 2>&1; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 300 ] || fail "n1 did not start again holding pods' limits at the write: $(grep -a 'storage limits\|reboot:' "$work/n1.log")"
                 sleep 1
             done
-            grep -aq 'reboot: Restarting system' "$work/n1.log" || fail "n1 did not restart: its console says no 'reboot: Restarting system'"
+            said_in "$work/n1.log" 'reboot: Restarting system' || fail "n1 did not restart: its console says no 'reboot: Restarting system'"
             quota Workload again ',"resources":{"storage":"64Mi"},"volumeMounts":[{"scratch":"work","path":"/work"}]' '?/' '^/big' '+/work/fill:1048576' '+/fill:209715200' '#/'
             done_ Workload again
             expect again '?/' "$was" "the pod after kithd started again was not given the removed pod's id, so no id was given again"
@@ -179,7 +179,7 @@ EOF
                 sleep 12
                 any GET "/v1/logs/Workload/default/big-$case?replica=0" >"$work/big-$case.out" 2>/dev/null || true
                 [ "$(grep -o 'quota: done' "$work/big-$case.out" | wc -l)" = 1 ] || fail "big-$case was started again: $(cat "$work/big-$case.out")"
-                ! grep -aq 'replaced: its pod wrote' "$work/n1.log" || fail "a pod held to its limit was replaced: $(grep -a 'replaced: its pod wrote' "$work/n1.log")"
+                ! said_in "$work/n1.log" 'replaced: its pod wrote' || fail "a pod held to its limit was replaced: $(grep -a 'replaced: its pod wrote' "$work/n1.log")"
                 gone Workload "big-$case"
                 gone Workload "small-$case"
                 echo "vm.sh: $case: stopped at $wrote bytes of 200 MiB; the disk lost $((before - after)) bytes; $line" >&2
@@ -280,7 +280,7 @@ EOF
             expect unconfined '?/esc' 'project 0' "an unconfined pod's file stayed in its project"
             expect unconfined '+/esc:104857600' 'wrote 104857600' "a file out of its project took less than it wrote"
             waited=0
-            until grep -aq 'replaced: its pod wrote [0-9]* bytes outside its volumes, over its limit of 67108864' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'replaced: its pod wrote [0-9]* bytes outside its volumes, over its limit of 67108864'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "an unconfined pod that wrote past its limit out of its project was not replaced"
                 sleep 1
@@ -337,7 +337,7 @@ EOF
                 || fail "the machine of kithd's unit tests did not power off: $(tail -n 20 "$work/unit.log")"
             want=$(grep -c 'fn storage_projects_' "$root/crates/kithd/src/controller/storage.rs")
             grep -aq "test result: ok. $want passed" "$work/unit.log" || fail "kithd's storage_projects_ tests, not $want passed: $(grep -a -e 'test result' -e panicked -e 'tests:' "$work/unit.log")"
-            ! grep -aq 'storage_projects_[a-z_]*: skipped' "$work/unit.log" || fail "a storage_projects_ test skipped on a disk that keeps projects: $(grep -ao 'storage_projects_[a-z_]*: skipped' "$work/unit.log")"
+            ! grep -aq 'storage_projects_[a-z_]*: skipped' "$work/unit.log" || fail "a storage_projects_ test skipped on a disk that keeps projects: $(console_lines "$work/unit.log" | grep -ao 'storage_projects_[a-z_]*: skipped')"
             ok unit
 
             for case in said again write scratch unlinked files nodewrite copyup nodecopyup userns noderoot unconfined elsewhere image unit; do

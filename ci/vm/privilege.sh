@@ -87,7 +87,7 @@ EOF
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills kithd was not applied"
             waited=0
-            until grep -aq 'kithd: init: kithd ended' "$work/n1.log"; do
+            until said_in "$work/n1.log" 'kithd: init: kithd ended'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 1200 ] || fail "kithd was not killed: $(grep -a 'kill' "$work/n1.log" | tail -n 3)"
                 sleep 0.1
@@ -107,19 +107,19 @@ EOF
             [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after kithd was killed"
             # The root part ended alone (the test build's hook: a file in the state directory closes the
             # serving part's end of the socket): kithd ends with it, and the keeper starts both again.
-            ends=$(grep -ac 'kithd: init: kithd ended' "$work/n1.log")
+            ends=$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"endroot"},"spec":{"retries":0,"template":{"exec":[
   {"name":"put","command":["/var/lib/kith/tools/pod","put","/var/lib/kith/end-root-part","now"]}]}}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that ends the root part was not applied"
             waited=0
-            until [ "$(grep -ac 'kithd: init: kithd ended' "$work/n1.log")" -gt "$ends" ]; do
+            until [ "$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)" -gt "$ends" ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 1200 ] || fail "kithd did not end with its root part: $(grep -a 'root part' "$work/n1.log" | tail -n 3)"
                 sleep 0.1
             done
-            grep -aq 'kithd: the root part ended: ending, to start both parts again' "$work/n1.log" || fail "kithd ended, but not as the root part's end: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
+            said_in "$work/n1.log" 'kithd: the root part ended: ending, to start both parts again' || fail "kithd ended, but not as the root part's end: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
             ended=$(date +%s%N)
             until patience=1 api 1 GET /v1/resources >/dev/null 2>&1; do
                 [ $(($(date +%s%N) - ended)) -lt 30000000000 ] || fail "kithd did not serve again within 30 s of its root part's end"

@@ -366,7 +366,7 @@ EOF
             had=$now
             plug 'device_add usb-kbd,id=pad,bus=usb.0'
             comes_to "the session to open the keyboard plugged in" -gt
-            grep -aq 'its input devices changed, and it has them as it runs' "$work/n1.log" || fail "the first node did not say it gave the session the keyboard as it ran"
+            said_in "$work/n1.log" 'its input devices changed, and it has them as it runs' || fail "the first node did not say it gave the session the keyboard as it ran"
             plug 'device_del pad'
             # An app as a workload of its own: a client of the seat is beside the session, and
             # finds the socket the session listens on in the seat's directory, which it may
@@ -434,7 +434,7 @@ EOF
                 done
                 ! grep -q 'fill: /fill was there' "$work/$1.out" || fail "$1 started again with what it wrote in its root: $(cat "$work/$1.out")"
                 ! grep -q 'fill: a write failed' "$work/$1.out" || fail "$1 filled its node's state disk before it was replaced: $(cat "$work/$1.out")"
-                grep -aq "kithd: .*$4" "$work"/n?.log || fail "no node said on its console why $1 was replaced"
+                [ "$(logs_said G "kithd: .*$4" "$work"/n?.log)" -gt 0 ] || fail "no node said on its console why $1 was replaced"
                 api 1 DELETE "/v1/resources/Workload/default/$1" >/dev/null || fail "the Workload $1 was not deleted"
                 echo "vm.sh: $1 replaced and started again from an empty root: $line" >&2
             }
@@ -499,13 +499,13 @@ EOF
             done
             gone=$(printf gone | sha256sum | cut -d ' ' -f 1)
             waited=0
-            until grep -aq "kithd: removed image sha256:$gone, unused for [0-9]* s (past its grace)" "$work"/n?.log; do
+            until [ "$(logs_said G "kithd: removed image sha256:$gone, unused for [0-9]* s (past its grace)" "$work"/n?.log)" -gt 0 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 300 ] || fail "the image of the deleted Workload gone was not removed past its grace: $(grep -ah 'kithd: .*image' "$work"/n?.log)"
                 sleep 1
             done
             pod=$(printf pod | sha256sum | cut -d ' ' -f 1)
-            ! grep -aq "kithd: removed image sha256:$pod" "$work/n1.log" || fail "the image of web was removed from the node it runs on: $(grep -a 'kithd: remov' "$work/n1.log")"
+            ! said_in "$work/n1.log" "kithd: removed image sha256:$pod" || fail "the image of web was removed from the node it runs on: $(grep -a 'kithd: remov' "$work/n1.log")"
             asks ask-after web 80
             grep -q 'web-' "$work/ask-after.out" || fail "web did not answer after an image was removed: $(cat "$work/ask-after.out")"
             grep -ah 'kithd: .*image' "$work"/n?.log | tr -d '\r' | sed 's/^/vm.sh: /' >&2

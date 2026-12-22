@@ -470,7 +470,7 @@ EOF
         [ "$test" != mesh ] || dumps=''
         net_restrict=$keep
         tries=0
-        until token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log" 2>/dev/null) && [ -n "$token" ] \
+        until token=$(console_lines "$work/n1.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*') && [ -n "$token" ] \
             && [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 -H 'Content-Type: application/json' -d '{"token":"x","name":"root"}' "https://127.0.0.1:$((port + 1))/v1/claim")" = 403 ]; do
             tries=$((tries + 1))
             [ "$tries" -lt 300 ] || fail "the first node offered no claim, or did not answer"
@@ -528,7 +528,7 @@ for r in found:
             # The second node's DNS is up once it says so: until then node 1 asks a port nothing
             # listens on and the pod gets SERVFAIL ("Try again"), so the Job waits for that line.
             waited=0
-            until grep -aq 'serving DNS on 0.0.0.0:5353' "$work/n2.log" 2>/dev/null; do
+            until said_in "$work/n2.log" 'serving DNS on 0.0.0.0:5353' 2>/dev/null; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 180 ] || fail "the second node did not serve DNS: $(tail -n 3 "$work/n2.log" 2>/dev/null)"
                 sleep 1
@@ -660,7 +660,7 @@ print(",".join(sorted(((n.get("status") or {}).get("os") or {}).get("releaseKeys
         ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
         # (Each takes the keys handed over once it has called the release's slot good.)
         tries=0
-        until [ "$(grep -al 'handed over its release keys' "$work"/n?.log | wc -l)" = 3 ]; do
+        until [ "$(logs_said G 'handed over its release keys' "$work"/n?.log)" = 3 ]; do
             tries=$((tries + 1))
             [ "$tries" -lt 60 ] || fail "not every node took the keys the release handed over"
             sleep 1
@@ -685,7 +685,7 @@ print(",".join(sorted(((n.get("status") or {}).get("os") or {}).get("releaseKeys
         until_says "a release that cannot start stopped at the first node" "^Paused 0 9.0.0-next,9.0.0-next,9.0.0-next .* did not take 9.0.0-broken: it did not come up"
         # (It says so once it has called its own slot good, ten seconds after it started.)
         tries=0
-        until [ "$(grep -al 'slot a did not come up in 3 tries: this is slot b' "$work"/n?.log | wc -l)" = 1 ]; do
+        until [ "$(logs_said G 'slot a did not come up in 3 tries: this is slot b' "$work"/n?.log)" = 1 ]; do
             tries=$((tries + 1))
             [ "$tries" -lt 30 ] || fail "not exactly one node tried the broken release"
             sleep 1
@@ -709,7 +709,7 @@ print(",".join(sorted(((n.get("status") or {}).get("os") or {}).get("releaseKeys
             e2fsck -p -E journal_only "$part" || [ $? = 1 ] || fail "cannot replay node $n's journal"
             debugfs -R 'ls -p /' "$part" >"$work/root.list" 2>/dev/null
             grep -q '^/2/04' "$work/root.list" || fail "cannot read node $n's recovered state"
-            if grep -aqF 'slot a did not come up in 3 tries: this is slot b' "$work/n$n.log"; then
+            if machine_said "$work/n$n.log" 'slot a did not come up in 3 tries: this is slot b'; then
                 debugfs -R 'cat /os-update.json' "$part" 2>/dev/null | python3 -c '
 import json, sys
 marker = json.load(sys.stdin)

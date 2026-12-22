@@ -11,7 +11,7 @@
 # against the leader's word, so the leader is one source and its step is not taken.
             # (Once all three vote: the majority counted is of the voters.)
             waited=0
-            until grep -aq 'cluster members: ReplaceAllVoters({[0-9]*, [0-9]*, [0-9]*})' "$work"/n?.log; do
+            until [ "$(logs_said G 'cluster members: ReplaceAllVoters({[0-9]*, [0-9]*, [0-9]*})' "$work"/n?.log)" -gt 0 ]; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the three nodes did not all become voters: $(grep -ah 'cluster members' "$work"/n?.log | tail -n 3)"
                 sleep 1
@@ -58,7 +58,7 @@
                     return 1
                 fi
                 waited=0
-                until grep -aq 'no time server set its clock' "$work/n2.log" && grep -aq 'no time server set its clock' "$work/n3.log"; do
+                until said_in "$work/n2.log" 'no time server set its clock' && said_in "$work/n3.log" 'no time server set its clock'; do
                     waited=$((waited + 1))
                     [ "$waited" -lt 240 ] || fail "n2 and n3 did not both say the leader's step was not taken: $(grep -ah 'kithd: clock' "$work"/n?.log | tail -n 6)"
                     for n in 2 3; do
@@ -79,7 +79,7 @@
                 [ "$tries" -le 4 ] || fail "no start of four had n1 elected with both followers answering"
             done
             for n in 2 3; do
-                grep -aq 'no time server set its clock: 2 of 3 voters that answered agree' "$work/n$n.log" \
+                said_in "$work/n$n.log" 'no time server set its clock: 2 of 3 voters that answered agree' \
                     || fail "n$n did not say two of three voters agree: $(grep -a 'kithd: clock' "$work/n$n.log" | tail -n 3)"
             done
             # And they keep it, past the next check (a minute: their first found no leader).
@@ -90,6 +90,6 @@
             done
             ahead=$(skew 1) || fail "n1 did not answer"
             [ "$ahead" -gt 28000 ] || fail "n1, the leader, was moved to $ahead s from this machine's time"
-            said=$(grep -ah 'no time server set its clock' "$work/n2.log" | tail -n 1)
+            said=$(console_lines "$work/n2.log" | grep -ah 'no time server set its clock' | tail -n 1)
             echo "vm.sh: ok: three nodes with no time server; all lost power, n1 started again $ahead s ahead and was elected (start $tries); n2 and n3 kept this machine's time within 5 s, and said why: ${said#*kithd: }" >&2
             exit 0

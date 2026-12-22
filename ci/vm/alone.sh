@@ -89,7 +89,7 @@ sys.exit(0 if alone.get("since") and alone.get("until") else 1)'; }
 install_plain 1
 start 1 n1
 hears n1 'sends this token to /v1/claim does: kith1.'
-token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log")
+token=$(console_lines "$work/n1.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*')
 tries=0
 until claimed=$(curl -sfk --max-time 10 -H 'Content-Type: application/json' -d "{\"token\":\"${token##* }\",\"name\":\"root\"}" "https://127.0.0.1:$((port + 1))/v1/claim"); do
     tries=$((tries + 1))
@@ -141,7 +141,7 @@ echo "vm.sh: the worker started again with its control node off" >&2
 
 # Not before its 30 s are up, and then it says so, with the risks, and runs alone.
 sleep 20
-! grep -aqF 'running alone from this node' "$work/n2b.log" || fail "the worker ran alone before its 30 s were up"
+! machine_said "$work/n2b.log" 'running alone from this node' || fail "the worker ran alone before its 30 s were up"
 hears n2b 'running alone from this node'
 hears n2b 'A replica moved off this node meanwhile runs twice'
 hears n2b 'a Job is not started alone'

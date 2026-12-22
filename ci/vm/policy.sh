@@ -42,7 +42,7 @@ for r in found:
                 # 30 s, not once.)
                 said=''
                 for _ in $(seq 30); do
-                    said=$(grep -ao 'kithd: capability bounding set cut: CapBnd [0-9a-f]* CapEff [0-9a-f]*; a later thread: CapBnd [0-9a-f]* CapEff [0-9a-f]*' "$work/${n}.log" | tail -n 1)
+                    said=$(console_lines "$work/${n}.log" | grep -ao 'kithd: capability bounding set cut: CapBnd [0-9a-f]* CapEff [0-9a-f]*; a later thread: CapBnd [0-9a-f]* CapEff [0-9a-f]*' | tail -n 1)
                     [ -n "$said" ] && break
                     sleep 1
                 done
@@ -148,8 +148,8 @@ EOF
                 sleep 10
             done
             printf '%s\n' "$line" | grep -Eq '^[0-9]+ succeeded' || fail "the container on n2 made nothing in the first node's shared volume: $line: $(cat "$work/shared-write-$attempt.err")"
-            grep -aq 'kithd: mounted volume default/data from node n1' "$work/n2.log" || fail "the second node did not say it mounted the first node's volume"
-            grep -aq 'kithd: serving [0-9]* shared volume' "$work/n1.log" || fail "the first node did not say it serves the volume"
+            said_in "$work/n2.log" 'kithd: mounted volume default/data from node n1' || fail "the second node did not say it mounted the first node's volume"
+            said_in "$work/n1.log" 'kithd: serving [0-9]* shared volume' || fail "the first node did not say it serves the volume"
             keygen shared-again n1 from-n2
             printf '%s\n' "$line" | grep -Eq '^[0-9]+ failed' || fail "the container on n1 made a file that the one on n2 made: $line"
             grep -q '/data/from-n2: File exists' "$work/shared-again.err" || fail "the container on n1 did not find what the one on n2 wrote: $(cat "$work/shared-again.err")"

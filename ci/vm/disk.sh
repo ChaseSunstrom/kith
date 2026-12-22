@@ -86,9 +86,9 @@ stop_node() { # LOG
     echo sendkey ctrl-alt-delete | socat - "unix-connect:$work/$1.mon" >/dev/null
     wait "$n1" || fail "$1 did not end within ${time} s of being told to restart"
     forget "$n1"
-    grep -aqF 'reboot: Restarting system' "$work/$1.log" || fail "kithd did not restart the machine ($1) when told"
+    machine_said "$work/$1.log" 'reboot: Restarting system' || fail "kithd did not restart the machine ($1) when told"
     ! grep -aqE 'Kernel panic|EXT4-fs error|panicked at' "$work/$1.log" || fail "$1 panicked, or its file system was found broken"
-    ! grep -aq 'kithd: the data disk .* is not closed' "$work/$1.log" || fail "a data disk was not closed when $1 restarted"
+    ! said_in "$work/$1.log" 'kithd: the data disk .* is not closed' || fail "a data disk was not closed when $1 restarted"
 }
 
 # As call, for a verb run in the background: the answer in OUT and its status in OUT.code.
@@ -114,12 +114,12 @@ stick n1 "$work/n1.yaml"
 blank n1
 vm install-n1 -m 1024 $(drive n1.stick) $(drive n1.disk)
 installed install-n1 vdb
-grep -aqF 'shown this once:' "$work/install-n1.log" || fail "the installer showed no recovery key for n1"
+machine_said "$work/install-n1.log" 'shown this once:' || fail "the installer showed no recovery key for n1"
 
 # The node, with the three disk files beside its own; its cluster claimed by the token it prints.
 node n1
 hears n1 'sends this token to /v1/claim does: kith1.'
-token=$(grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*' "$work/n1.log")
+token=$(console_lines "$work/n1.log" | grep -ao 'sends this token to /v1/claim does: kith1\.[0-9a-f.]*')
 end=$(($(date +%s) + time))
 until claimed=$(curl -sfk --max-time 10 -H 'Content-Type: application/json' -d "{\"token\":\"${token##* }\",\"name\":\"root\"}" "https://127.0.0.1:$((port + 1))/v1/claim"); do
     [ "$(date +%s)" -lt "$end" ] || fail "n1's cluster could not be claimed"
@@ -129,7 +129,7 @@ for part in ca cert key; do
     printf '%s' "$claimed" | (umask 077 && field "$part" >"$work/$part.pem") || fail "the claim was refused: $claimed"
 done
 hears n1 'kithd: data disks: known: none; unknown: '
-said_line=$(grep -ao 'kithd: data disks: .*' "$work/n1.log" | tail -n 1)
+said_line=$(console_lines "$work/n1.log" | grep -ao 'kithd: data disks: .*' | tail -n 1)
 for serial in $known $signed $unknown; do
     case $said_line in *"serial $serial"*) ;; *) fail "the start did not list the disk file with serial $serial: $said_line" ;; esac
 done
@@ -183,7 +183,7 @@ stop_node n1
 node n1b
 hears n1b 'kithd: init: state on /dev/dm-'
 hears n1b 'kithd: data disks: '
-said_line=$(grep -ao 'kithd: data disks: .*' "$work/n1b.log" | tail -n 1)
+said_line=$(console_lines "$work/n1b.log" | grep -ao 'kithd: data disks: .*' | tail -n 1)
 case $said_line in *"serial $known"*mounted*) ;; *) fail "the added disk was not mounted at the next start: $said_line" ;; esac
 case $said_line in *"serial $unknown"*"left alone"*) ;; *) fail "the disk nobody added is not left alone at the next start: $said_line" ;; esac
 end=$(($(date +%s) + time))
