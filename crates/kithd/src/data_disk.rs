@@ -2,10 +2,11 @@
 //! can show: the 4 KiB plain header that says a disk is a kith data disk, the disk's own random
 //! key, and the refusal of a disk that is anyone else's.
 //!
-//! Nothing here maps, mounts or writes a disk on its own: `write_header` is the one write, it
-//! needs the [`Clear`] that [`refuse`] gives for that disk, and the order it comes in (last,
-//! after the mapping) is the add's, not this file's. Nothing here reads more than a disk's
-//! first 4 KiB.
+//! Nothing here maps, mounts or writes a disk on its own. Its writes over a disk's first 4 KiB are
+//! three, each with its own witness (the [`permit`] module): the header, which needs the [`Clear`] that
+//! [`refuse`] gives for that disk; a wipe of a disk `refuse` calls wipeable; and [`remove`]'s zeroing of
+//! the header it has read. The order the header comes in (last, after the mapping) is the add's, not this
+//! file's. Nothing here reads more than a disk's first 4 KiB.
 //!
 //! The add's order of writes ([`add`]), what a disk is to this node ([`standing`], [`off_ours`])
 //! and the remove ([`remove`]) are here too; the mapping step is the [`Mapper`] trait, so a file
@@ -54,7 +55,7 @@ fn room_of(id: &Id) -> [u8; ROOM] {
 /// Write the header for `id` over the first 4 KiB of the disk `refuse` cleared, and sync it.
 /// A disk that was not cleared has no `Clear`, so it cannot be written to here.
 pub fn write_header(clear: &Clear<impl Dev>, id: &Id) -> io::Result<()> {
-    clear.0.write_first(&room_of(id))
+    clear.0.write_first(&room_of(id), permit::header(clear))
 }
 
 /// The id of the header at the start of `file`, or why there is none. Strict: the header is
@@ -113,8 +114,35 @@ pub trait Dev {
     fn removable(&self) -> bool;
     /// Its first 4 KiB, no more; an error when it has fewer.
     fn first(&self) -> io::Result<[u8; ROOM]>;
-    /// Write `room` over its first 4 KiB and sync it. Only [`write_header`] calls it.
-    fn write_first(&self, room: &[u8; ROOM]) -> io::Result<()>;
+    /// Write `room` over its first 4 KiB and sync it. Only a [`permit::First`] lets it, and only the three
+    /// writes of this file issue one.
+    fn write_first(&self, room: &[u8; ROOM], permit: permit::First) -> io::Result<()>;
+}
+
+/// The permit [`Dev::write_first`] takes. Its field is private to this module, so nothing but the three
+/// functions here makes one, each on the witness of its own write (T-1497): a [`Clear`] for the header, a
+/// wipeable refusal for a wipe, a header that is `id`'s for [`remove`]'s zeroing.
+pub mod permit {
+    use super::{Clear, Dev, Id, Refused, parse, ROOM};
+
+    /// The one write over a disk's first 4 KiB that its permit allows.
+    #[derive(Debug)]
+    pub struct First(());
+
+    /// The header of [`write_header`], over a disk [`refuse`] cleared.
+    pub(super) fn header<D: Dev>(_clear: &Clear<'_, D>) -> First {
+        First(())
+    }
+
+    /// A `--wipe` of a disk that `refuse` called wipeable (a signature or a non-empty room); none otherwise.
+    pub(super) fn wipe(refused: &Refused) -> Option<First> {
+        refused.wipeable().then_some(First(()))
+    }
+
+    /// [`remove`]'s zeroing of a disk whose first 4 KiB is `id`'s header; none for any other.
+    pub(super) fn removed(room: &[u8; ROOM], id: &Id) -> Option<First> {
+        (parse(room) == Ok(*id)).then_some(First(()))
+    }
 }
 
 /// The kernel name of the whole disk the system runs from (`sda`, `nvme0n1`, `vda`), never one
@@ -442,7 +470,8 @@ fn add_with<D: Dev>(
     let clear = match refuse(disk, root) {
         Ok(clear) => clear,
         Err(refused) if wipe && refused.wipeable() => {
-            disk.write_first(&[0; ROOM])?;
+            let permit = permit::wipe(&refused).ok_or_else(|| AddError::Refused(refused))?;
+            disk.write_first(&[0; ROOM], permit)?;
             refuse(disk, root).map_err(AddError::Refused)?
         }
         Err(refused) => return Err(AddError::Refused(refused)),
@@ -574,7 +603,8 @@ pub fn remove<D: Dev>(state: &Path, disk: &D, id: &Id, serial: &str, mapper: &mu
         _ => {}
     }
     if !zero {
-        disk.write_first(&[0; ROOM])
+        let permit = permit::removed(&room, id).ok_or("its header is not this disk's")?;
+        disk.write_first(&[0; ROOM], permit)
             .map_err(|e| format!("zeroing its header: {e}"))?;
     }
     forget(state, id).map_err(|e| format!("forgetting its key: {e}"))
@@ -599,7 +629,7 @@ mod support {
             let mut room = [0; ROOM];
             self.0.read_exact_at(&mut room, 0).map(|()| room)
         }
-        fn write_first(&self, room: &[u8; ROOM]) -> io::Result<()> {
+        fn write_first(&self, room: &[u8; ROOM], _permit: permit::First) -> io::Result<()> {
             self.0.write_all_at(room, 0)?;
             self.0.sync_all()
         }
@@ -1411,6 +1441,21 @@ mod remove {
         (dir, disk, state, id)
     }
 
+    /// T-1497: a wipe's permit is issued only for a refusal `refuse` calls wipeable, and remove's only
+    /// for the header of the id it removes. The root and a removable disk never get one.
+    #[test]
+    fn write_first_needs_its_witness() {
+        let id = ID;
+        let other = new_id();
+        assert!(permit::wipe(&Refused::Root).is_none());
+        assert!(permit::wipe(&Refused::Removable).is_none());
+        assert!(permit::wipe(&Refused::Signature("a kith-disk header")).is_some());
+        assert!(permit::wipe(&Refused::NotEmpty).is_some());
+        assert!(permit::removed(&room_of(&id), &id).is_some());
+        assert!(permit::removed(&room_of(&other), &id).is_none());
+        assert!(permit::removed(&[0; ROOM], &id).is_none());
+    }
+
     /// Remove unmaps, zeroes the header's 4 KiB, overwrites the key file's bytes (a handle opened
     /// before still reads zeros) and takes the directory away: the disk is unknown again, and an
     /// add (with no `--wipe`) takes it as new.
@@ -1474,7 +1519,7 @@ mod remove {
     #[test]
     fn remove_finishes_a_cut_remove() {
         let (_dir, disk, state, id) = added("remove-cut");
-        disk.write_first(&[0; ROOM]).unwrap();
+        disk.write_first(&[0; ROOM], permit::removed(&room_of(&id), &id).unwrap()).unwrap();
         let dir = dir_of(&state, &id);
         std::fs::write(dir.join(".key.tmp"), [7u8; 64]).unwrap();
         std::fs::create_dir(dir.join("data")).unwrap();
