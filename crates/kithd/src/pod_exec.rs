@@ -87,37 +87,47 @@ const COMMAND_MAX: usize = 32 << 10;
 const SESSIONS_MAX: usize = 64;
 const PER_CALLER: usize = SESSIONS_MAX / 2;
 
-/// The sessions open now, by the caller that asked. (ponytail: one per process, as a node has one kithd.)
-static OPEN: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
+/// The sessions open on one node, by the caller that asked. Each node has its own (`Shared::sessions`),
+/// so the caps are that node's and a test's node is its own.
+#[derive(Default)]
+pub struct Sessions(std::sync::Mutex<BTreeMap<String, usize>>);
 
 /// A place among the open sessions, given back when it is dropped.
-struct Slot(String);
+pub struct Slot {
+    sessions: Arc<Sessions>,
+    who: String,
+}
 
-/// A place for a session of `who`, or the refusal that says which cap it met.
-fn take(who: &str) -> Result<Slot, Failed> {
-    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-    let full = |why: String| Failed::new(429, "TooManyRequests", why);
-    if open.values().sum::<usize>() >= SESSIONS_MAX {
-        return Err(full(format!(
-            "this node has {SESSIONS_MAX} exec sessions open: try again when one ends"
-        )));
+impl Sessions {
+    /// A place for a session of `who`, or the refusal that says which cap it met.
+    pub(crate) fn take(self: &Arc<Self>, who: &str) -> Result<Slot, Failed> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |why: String| Failed::new(429, "TooManyRequests", why);
+        if open.values().sum::<usize>() >= SESSIONS_MAX {
+            return Err(full(format!(
+                "this node has {SESSIONS_MAX} exec sessions open: try again when one ends"
+            )));
+        }
+        if open.get(who).is_some_and(|n| *n >= PER_CALLER) {
+            return Err(full(format!(
+                "{who} has {PER_CALLER} exec sessions open: end one first"
+            )));
+        }
+        *open.entry(who.to_string()).or_default() += 1;
+        Ok(Slot {
+            sessions: self.clone(),
+            who: who.to_string(),
+        })
     }
-    if open.get(who).is_some_and(|n| *n >= PER_CALLER) {
-        return Err(full(format!(
-            "{who} has {PER_CALLER} exec sessions open: end one first"
-        )));
-    }
-    *open.entry(who.to_string()).or_default() += 1;
-    Ok(Slot(who.to_string()))
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = open.get_mut(&self.0) {
+        let mut open = self.sessions.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.who) {
             *n -= 1;
             if *n == 0 {
-                open.remove(&self.0);
+                open.remove(&self.who);
             }
         }
     }
@@ -299,7 +309,7 @@ pub async fn session<IO>(
 {
     let stop = shared.stop.subscribe();
     // (The slot is held until the session ends, whichever way it goes.)
-    let (run, _slot) = match take(&who.to_string()) {
+    let (run, _slot) = match shared.sessions.take(&who.to_string()) {
         Ok(slot) => (
             prepare(&shared, &who, &verb, &namespace, &pod, &query).await,
             Some(slot),
@@ -566,7 +576,10 @@ async fn exec_here(
         let why = format!("pod {namespace}/{pod} does not run on this node");
         return Err((StatusCode::CONFLICT, why));
     }
-    let slot = take(caller).map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
+    let slot = shared
+        .sessions
+        .take(caller)
+        .map_err(|failed| no(failed, StatusCode::TOO_MANY_REQUESTS))?;
     let run = enter(placed.id, &ask)
         .await
         .map_err(|failed| no(failed, StatusCode::UNPROCESSABLE_ENTITY))?;
@@ -1003,39 +1016,38 @@ mod tests {
         .await;
     }
 
-    /// Held by the tests that fill `OPEN` (the cap's own, and a signed hop's places), which is process-wide:
-    /// one of them at a time, so the others see the places they count.
-    static CAP_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// A caller holds at most `PER_CALLER` sessions and the node `SESSIONS_MAX`: the next is a
     /// named 429, and a place given back is free for the next.
     #[test]
     fn sessions_are_capped_per_caller_and_per_node_and_given_back() {
-        let _cap = CAP_TESTS.blocking_lock();
+        // (This node's own: the caps are per node, and parallel tests each have a node of their own.)
+        let node = Arc::new(Sessions::default());
         // A test runner's sessions on three workers and a tree's stream in beside them (T-1602).
-        let runner: Vec<Slot> = (0..21).map(|_| take("cap-runner").unwrap()).collect();
+        let runner: Vec<Slot> = (0..21).map(|_| node.take("cap-runner").unwrap()).collect();
         drop(runner);
-        let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| take("cap-alice").unwrap()).collect();
-        let refused = take("cap-alice").err().expect("a ninth session of one caller");
+        let mut held: Vec<Slot> = (0..PER_CALLER).map(|_| node.take("cap-alice").unwrap()).collect();
+        let refused = node.take("cap-alice").err().expect("a ninth session of one caller");
         assert_eq!((refused.code, refused.reason), (429, "TooManyRequests"));
         assert!(refused.message.contains("cap-alice"), "{}", refused.message);
-        assert!(take("cap-bob").is_ok(), "another caller is not held up by it");
+        assert!(node.take("cap-bob").is_ok(), "another caller is not held up by it");
         held.pop();
-        let again = take("cap-alice").expect("a place given back is free");
+        let again = node.take("cap-alice").expect("a place given back is free");
         drop((held, again));
         assert!(
-            !OPEN.lock().unwrap().contains_key("cap-alice"),
+            !node.0.lock().unwrap().contains_key("cap-alice"),
             "no entry is left once all are back"
         );
-        let many: Vec<Slot> = (0..SESSIONS_MAX).map(|n| take(&format!("cap-{n}")).unwrap()).collect();
-        let refused = take("cap-last").err().expect("a session over the node's cap");
+        let many: Vec<Slot> = (0..SESSIONS_MAX)
+            .map(|n| node.take(&format!("cap-{n}")).unwrap())
+            .collect();
+        let refused = node.take("cap-last").err().expect("a session over the node's cap");
         assert!(
             refused.message.contains(&SESSIONS_MAX.to_string()),
             "{}",
             refused.message
         );
         drop(many);
-        assert!(take("cap-last").is_ok());
+        assert!(node.take("cap-last").is_ok());
     }
 
     #[test]
@@ -1466,7 +1478,6 @@ spec: {role: rooter, subjects: [dana]}
     /// places are given back (422: the container is not one this node made).
     #[tokio::test]
     async fn signed_exec_hop_is_capped_per_caller_after_its_signature_checks() {
-        let _cap = CAP_TESTS.lock().await;
         let world = crate::api::run::tests::World::new("pod-hop-signed").await;
         world.user("erin");
         for shared in [&world.a, &world.b] {
@@ -1496,7 +1507,9 @@ spec: {role: rooter, subjects: [dana]}
         assert_eq!(status, 422, "a free place: the hop goes on to enter ({why})");
         assert!(why.contains("not a unit made here"), "{why}");
 
-        let held: Vec<Slot> = (0..PER_CALLER).map(|_| take("erin").unwrap()).collect();
+        let held: Vec<Slot> = (0..PER_CALLER)
+            .map(|_| world.b.sessions.take("erin").unwrap())
+            .collect();
         let (status, why) = signed().await;
         assert_eq!(status, 429, "{why}");
         assert!(why.contains("erin has 32 exec sessions open"), "{why}");
@@ -1625,18 +1638,35 @@ spec: {role: rooter, subjects: [dana]}
     /// killed at once).
     #[tokio::test]
     async fn exec_tty_whose_client_fails_is_hung_up_on_before_it_is_killed() {
-        let mark = std::env::temp_dir().join(format!("kith-tty-hup-{}", std::process::id()));
+        // (Its own name: the tty test of the same process makes a directory of `kith-tty-hup-PID`, and a file
+        // of that name here would not be written, so the mark was lost whenever both ran.)
+        let mark = std::env::temp_dir().join(format!("kith-pod-exec-hup-{}", std::process::id()));
         let _ = std::fs::remove_file(&mark);
+        // (Ready: the trap is set when the shell says so, or a hangup that comes first kills it, not the trap.)
         let script = format!(
-            "trap 'echo hup > {}; exit 0' HUP; while true; do echo x; sleep 0.05; done",
+            "trap 'echo hup > {}; exit 0' HUP; echo ready; while true; do echo x; sleep 0.05; done",
             mark.display()
         );
         let run = Entered::on_host(&["sh", "-c", &script], Some(WINDOW)).expect("a process on a pty");
         let (from, _client_in) = tokio::io::duplex(64);
-        let (server, client) = tokio::io::duplex(64);
-        drop(client);
+        let (server, mut client) = tokio::io::duplex(64);
         let (_stop_tx, stop) = watch::channel(false);
         let pumped = tokio::spawn(pump(from, server, run, false, stop));
+        {
+            use tokio::io::AsyncReadExt;
+            let mut seen = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !String::from_utf8_lossy(&seen).contains("ready") {
+                    let mut chunk = [0u8; 64];
+                    let n = client.read(&mut chunk).await.expect("the shell's output");
+                    assert!(n > 0, "the shell ended before it was ready");
+                    seen.extend_from_slice(&chunk[..n]);
+                }
+            })
+            .await
+            .expect("the shell says it is ready");
+        }
+        drop(client);
         tokio::time::timeout(Duration::from_secs(20), pumped)
             .await
             .expect("the session ends")
