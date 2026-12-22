@@ -346,7 +346,20 @@ fn first_mac() -> Option<String> {
     cards.iter().find_map(wired)
 }
 
+/// The name servers `resolvers` last wrote to /run/resolv.conf; None before its first write.
+static WRITTEN: std::sync::Mutex<Option<Vec<IpAddr>>> = std::sync::Mutex::new(None);
+
+/// Whether `servers` are not what was last written (`written`): a file that holds them already is
+/// not written again, so the node's servers are written when they change, whichever card changed them.
+fn differs(written: &Option<Vec<IpAddr>>, servers: &[IpAddr]) -> bool {
+    written.as_deref() != Some(servers)
+}
+
 fn resolvers(servers: &[IpAddr]) {
+    let mut written = WRITTEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !differs(&written, servers) {
+        return;
+    }
     let lines: String = servers.iter().map(|server| format!("nameserver {server}\n")).collect();
     // (The image's root is read-only: its /etc/resolv.conf points here. Where the root
     // can be written and has none, it is pointed here now.)
@@ -358,8 +371,9 @@ fn resolvers(servers: &[IpAddr]) {
     // (Written whole: kithd reads it again while it runs, and half a file is other resolvers.)
     let whole = std::fs::write("/run/resolv.conf.new", lines)
         .and_then(|()| std::fs::rename("/run/resolv.conf.new", "/run/resolv.conf"));
-    if let Err(e) = whole {
-        eprintln!("kithd: init: writing /run/resolv.conf: {e}");
+    match whole {
+        Ok(()) => *written = Some(servers.to_vec()),
+        Err(e) => eprintln!("kithd: init: writing /run/resolv.conf: {e}"),
     }
 }
 
@@ -995,7 +1009,8 @@ struct Has {
 struct Held(Vec<(u32, Has, Vec<IpAddr>)>);
 
 impl Held {
-    /// What the node has.
+    /// What the node has (the tests read it whole; a lease reads what the others hold).
+    #[cfg(test)]
     fn all(&self) -> Has {
         self.0.iter().fold(Has::default(), |all, (_, has, _)| Has {
             way: all.way || has.way,
@@ -1017,17 +1032,24 @@ impl Held {
             })
     }
 
-    /// The name servers the node has: each card's, in card order, each server once.
+    /// The name servers the node has: those of the cards that stand (each card's, in card order, each
+    /// server once). When no card stands with any, the ones the cards offered are the node's: a card
+    /// whose servers were refused because another's stood, when that card has gone, has its own now.
     fn servers(&self) -> Vec<IpAddr> {
-        let mut cards: Vec<&(u32, Has, Vec<IpAddr>)> = self.0.iter().collect();
-        cards.sort_by_key(|(card, ..)| *card);
-        let mut servers: Vec<IpAddr> = Vec::new();
-        for server in cards.into_iter().flat_map(|(_, _, servers)| servers) {
-            if !servers.contains(server) {
-                servers.push(*server);
+        let union = |standing: bool| {
+            let mut cards: Vec<&(u32, Has, Vec<IpAddr>)> =
+                self.0.iter().filter(|(_, has, _)| has.dns == standing).collect();
+            cards.sort_by_key(|(card, ..)| *card);
+            let mut servers: Vec<IpAddr> = Vec::new();
+            for server in cards.into_iter().flat_map(|(_, _, offered)| offered) {
+                if !servers.contains(server) {
+                    servers.push(*server);
+                }
             }
-        }
-        servers
+            servers
+        };
+        let standing = union(true);
+        if standing.is_empty() { union(false) } else { standing }
     }
 
     /// The card `index` gave `what`, and `servers` now: its latest lease replaces what it gave
@@ -1132,8 +1154,7 @@ struct Settled {
 fn settle(held: &mut Held, index: u32, late: bool, gave: Has, servers: &[IpAddr]) -> Settled {
     let may = may(late, held.others(index));
     let took = took(Has::default(), may, gave);
-    let kept = if took.dns { servers.to_vec() } else { Vec::new() };
-    held.add(index, took, kept);
+    held.add(index, took, servers.to_vec());
     Settled {
         may,
         dns: may.dns.then(|| held.servers()),
@@ -1438,7 +1459,13 @@ async fn rescan(
                 match kith_mesh::address4(card.index, address, bits, gateway) {
                     Ok(()) => {
                         // (What it supplies is the node's again: held() was cleared when it went.)
-                        held().add(card.index, fixed_gave(gateway, dns.is_some()), dns.into_iter().collect());
+                        held().add(
+                            card.index,
+                            fixed_gave(gateway, dns.is_some()),
+                            dns.into_iter().collect(),
+                        );
+                        // (Written back: the unplug wrote the servers of the cards left, and these are the node's again.)
+                        resolvers(&held().servers());
                         eprintln!(
                             "kithd: init: {} came after boot: it has {address}/{bits} from the command line",
                             card.name
@@ -1526,7 +1553,11 @@ fn links(options: &Options) -> (Vec<kith_mesh::Card>, Vec<u32>, Option<Fixed>) {
             Err(e) => eprintln!("kithd: init: giving {} {address}/{bits}: {e}", card.name),
         }
         resolvers(&options.dns.into_iter().collect::<Vec<_>>());
-        held().add(card.index, fixed_gave(gateway, options.dns.is_some()), options.dns.into_iter().collect());
+        held().add(
+            card.index,
+            fixed_gave(gateway, options.dns.is_some()),
+            options.dns.into_iter().collect(),
+        );
         let fixed = Fixed {
             mac: card.mac,
             ip: (address, bits, gateway),
@@ -1940,7 +1971,10 @@ pub fn early(again: bool) -> Boot {
         crate::tpm::measure(told);
     }
     if !installing && !again {
-        let grow = grow_at_start(options(&line).0.keep, sealed.as_ref().map(|(_, config)| config.as_path()));
+        let grow = grow_at_start(
+            options(&line).0.keep,
+            sealed.as_ref().map(|(_, config)| config.as_path()),
+        );
         prepare_state(sealed.is_none(), grow);
     }
     // (A node with a lock record whose state is to be encrypted in place, before that state is
@@ -2304,6 +2338,71 @@ mod tests {
         // ...and nothing where another card's stand.
         assert_eq!(lease(&mut held, 4, true, &[b]), None);
         assert_eq!(held.servers(), vec![a]);
+    }
+
+    /// A late card whose name servers were refused because a boot card's stood keeps what its lease
+    /// offered: when that card goes with none left standing, its servers are the node's.
+    #[test]
+    fn init_a_refused_leases_servers_stand_when_the_card_that_held_them_goes() {
+        let (a, b) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let mut held = Held::default();
+        assert_eq!(
+            settle(
+                &mut held,
+                1,
+                false,
+                Has {
+                    dns: true,
+                    ..Has::default()
+                },
+                &[a]
+            )
+            .dns,
+            Some(vec![a])
+        );
+        let refused = settle(
+            &mut held,
+            2,
+            true,
+            Has {
+                dns: true,
+                ..Has::default()
+            },
+            &[b],
+        );
+        assert_eq!(refused.dns, None, "card 1's servers stand: card 2's are refused");
+        assert_eq!(held.servers(), [a]);
+        held.forget(1);
+        assert_eq!(held.servers(), [b], "card 2's offer is the node's once card 1 is gone");
+    }
+
+    /// The name servers written follow the node's: an unplugged fixed card that takes the servers it
+    /// had away, and a replug that gives them back, each change written, and a repeat not written.
+    #[test]
+    fn init_the_servers_written_follow_an_unplug_and_a_replug_of_a_fixed_card() {
+        let a = IpAddr::from([10, 0, 0, 1]);
+        let dns = Has {
+            dns: true,
+            ..Has::default()
+        };
+        let mut written = None;
+        let mut held = Held::default();
+        held.add(5, fixed_gave(None, true), vec![a]);
+        assert!(differs(&written, &held.servers()), "the first write");
+        written = Some(held.servers());
+        held.forget(5);
+        assert!(differs(&written, &held.servers()), "unplugged: the servers are cleared");
+        written = Some(held.servers());
+        held.add(5, dns, vec![a]);
+        assert!(
+            differs(&written, &held.servers()),
+            "replugged: the servers are written back"
+        );
+        written = Some(held.servers());
+        assert!(
+            !differs(&written, &held.servers()),
+            "the same servers are not written again"
+        );
     }
 
     #[test]
@@ -2722,7 +2821,10 @@ mod tests {
         torn[4096..5120].copy_from_slice(&image[4096..5120]);
         torn[12288..12800].copy_from_slice(&image[12288..12800]);
         write(&device, &torn).unwrap();
-        assert!(initialize_state(&device, &seed).unwrap(), "a torn block is copied again");
+        assert!(
+            initialize_state(&device, &seed).unwrap(),
+            "a torn block is copied again"
+        );
         assert_eq!(read(&device).unwrap(), image);
         let mut torn_head = vec![0; 16384];
         torn_head[1024..1536].copy_from_slice(&image[1024..1536]);
@@ -2788,7 +2890,10 @@ mod tests {
             vec![IpAddr::from([10, 0, 0, 3])],
         );
         let mut waiting = vec![(2, "eth1".to_string(), std::time::Instant::now())];
-        assert!(!forget_gone(&mut seen, &found, &mut asking, &mut held, &mut waiting), "card 2 named none");
+        assert!(
+            !forget_gone(&mut seen, &found, &mut asking, &mut held, &mut waiting),
+            "card 2 named none"
+        );
         assert_eq!(seen, [1, 3]);
         assert_eq!(
             held.all(),
