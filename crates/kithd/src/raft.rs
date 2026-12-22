@@ -917,7 +917,14 @@ impl Shared {
                         .find(|was| was.resource.metadata.revision == Some(*to))
                         .map(|was| was.resource.clone())
                 });
-                was.map_or(Ok(()), |was| self.asked_of(&state.store, std::slice::from_ref(&was)))
+                // (A rollback goes back to what applying that revision takes, which `api` asks of people:
+                // the claims and hijacks are asked here of the revision, as they are of an Apply by hand.)
+                was.map_or(Ok(()), |was| {
+                    let resources = std::slice::from_ref(&was);
+                    self.asked_of(&state.store, resources)
+                        .and_then(|()| crate::releases::claims(&state.store, resources))
+                        .and_then(|()| crate::kube::hijacks(&state.store, resources))
+                })
             }
             _ => Ok(()),
         };
@@ -929,7 +936,9 @@ impl Shared {
     }
 
     /// What a write that puts `resources` in place is asked of the store, before it is put in the log
-    /// (`submit_as_logged`): the same for an Apply and for a Rollback of the revision it restores.
+    /// (`submit_as_logged`), for every Apply: kithd's own writes too, so nothing here may refuse what
+    /// the fetcher writes (`releases::claims` refuses a repository's Package by design: people's
+    /// applies are asked that in `api::applied`).
     pub(crate) fn asked_of(&self, store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
         crate::blobs::put_first(store, resources)
             .and_then(|()| crate::exits::admitted(store, resources))
@@ -941,8 +950,6 @@ impl Shared {
                     crate::services::unclaimed(store, crate::mesh::prefix(&cluster.me.ca), resources)
                 })
             })
-            .and_then(|()| crate::releases::claims(store, resources))
-            .and_then(|()| crate::kube::hijacks(store, resources))
     }
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
@@ -2973,6 +2980,43 @@ mod tests {
         assert_eq!(other.submit_node_here(apply(map("not-kept-here"))).await.ok(), Some(false));
         assert!(started.elapsed() < Duration::from_secs(5), "left after {:?}", started.elapsed());
         assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
+    }
+
+    /// What kithd's own fetcher writes is accepted: a Package of a Repository carries the annotation
+    /// that says so, and only people's applies are asked that it is not applied by hand.
+    #[tokio::test]
+    async fn a_package_kithd_fetched_from_a_repository_is_accepted_when_kithd_writes_it() {
+        let (leader, _ca) = leading("package-repo", &[]).await;
+        let text = "apiVersion: kith.dev/v1\nkind: Package\n\
+                    metadata: {name: maps-1.0.0, annotations: {'kith.dev/repository': 'https://registry.example.com'}}\n\
+                    spec: {version: 1.0.0, files: {}}\n";
+        let package = kith_api::Resource::from_source(text).unwrap().remove(0).unwrap();
+        let key = package.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![package],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "the fetcher's own Package was refused");
+        assert!(holds(&leader, &key), "{key} is not stored");
+        // A resource kithd writes again, whose owner (a Release) is gone, is not refused either (what
+        // `claims` says of a people's apply: a Secret kithd keeps, a Node's cordon).
+        let owned = format!(
+            "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: owned, annotations: {{'{}': 'Release/gone'}}}}\n\
+             spec: {{data: {{a: b}}}}\n",
+            crate::releases::OWNER
+        );
+        let owned = kith_api::Resource::from_source(&owned).unwrap().remove(0).unwrap();
+        let owned_key = owned.key();
+        let written = leader
+            .submit_node(Command::Apply {
+                resources: vec![owned],
+                at: kith_api::store::now(),
+            })
+            .await;
+        assert!(written.is_ok(), "a resource whose owner is gone was refused");
+        assert!(holds(&leader, &owned_key), "{owned_key} is not stored");
     }
 
     /// A rollback of a native kind is asked what applying the revision it goes back to is asked: a
