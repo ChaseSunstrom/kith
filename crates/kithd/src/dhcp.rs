@@ -255,15 +255,19 @@ fn frame(mac: [u8; 6], message: &[u8]) -> Vec<u8> {
 /// every few seconds, then every minute. (A task of kithd's one thread, not a thread of
 /// its own: kithd forks containers.) The lease's router becomes the default route only
 /// where `way` says so (a card that came after boot may not replace the node's: init.rs),
-/// and a lease `admit` refuses (its error says why) is not taken.
+/// and a lease `admit` refuses (its error says why) is not taken. When a lease runs out with no
+/// server to renew it, `lost` is told once (the card gives up the way out it held).
 pub async fn keep(
     card: Card,
     hostname: String,
     got: impl Fn(&Lease),
     way: impl Fn() -> bool,
     admit: impl Fn(&Lease) -> Result<()>,
+    lost: impl Fn(),
 ) {
     let (mut wait, mut had, mut routed) = (1, None, false);
+    // (When the last lease runs out, unless a server renews it: then `lost` is told once.)
+    let mut until: Option<std::time::Instant> = None;
     loop {
         let lease = ask(&card, &hostname).await.and_then(|lease| {
             admit(&lease)?;
@@ -288,10 +292,15 @@ pub async fn keep(
                 routed = now;
                 wait = 1;
                 let pause = (lease.secs / 2).clamp(30, 86_400);
+                until = Some(std::time::Instant::now() + Duration::from_secs(u64::from(lease.secs)));
                 had = Some(lease);
                 pause
             }
             Err(e) => {
+                if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                    until = None;
+                    lost();
+                }
                 // (Said once per silence: a card with no cable asks for ever.)
                 if wait == 1 && had.is_none() {
                     eprintln!("kithd: init: {}: no address by DHCP yet: {e}", card.name);
