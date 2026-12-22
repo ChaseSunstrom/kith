@@ -726,7 +726,9 @@ kith node encrypt n1 --cancel     # before that restart: takes the marker and th
 
 `kith node encrypt` is refused for a node that is not drained (or still runs something), is
 already encrypted or marked, or is in its installer. The next start encrypts n1's state in place
-before it is opened, and the node comes back as it was, encrypted. Keep the recovery key it shows:
+before it is opened, and the node comes back as it was, encrypted. A pass that has not begun is
+refused, with nothing written, if the state partition is not plain ext4: that start stops, and
+the marker stays. Keep the recovery key it shows:
 it is shown once, and no log has it. A power cut in the instant between the key and the marker
 stops that start with a message naming it; take the lock record off the config partition to start
 the node plain again.

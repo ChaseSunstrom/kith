@@ -502,11 +502,27 @@ fn check_boot_disk() -> Result<(), String> {
     }
 }
 
+/// Whether the state partition may be grown to the end of its disk at this start: not when the
+/// options keep its size, and not while an encryption in place has begun, whose pass is over the
+/// partition as it was (the partition's end moving under it would leave its tail plain).
+fn may_grow_state(keep: bool, pass_begun: bool) -> bool {
+    !keep && !pass_begun
+}
+
+/// Whether an encryption in place has begun on the node whose config partition is `config`: its
+/// journal holds a pass. A config that cannot be read is taken as begun, so nothing is grown.
+fn pass_begun(config: &std::path::Path) -> bool {
+    std::fs::File::open(config)
+        .ok()
+        .and_then(|config| crate::in_place::begun(&config).ok())
+        .unwrap_or(true)
+}
+
 /// Where the disk this node runs from goes on past its state partition, make the partition
 /// end where the disk does (see `gpt`): the image's is 32 MB, whatever it was written to.
 /// Check for a blank partition *before* growing it. Otherwise the image's
 /// old backup GPT lies inside the extended partition, which is no longer blank.
-fn prepare_state(plain: bool, keep_size: bool) {
+fn prepare_state(plain: bool, grow: bool) {
     let Some(device) = labelled("state") else { return };
     // Only the plain state on our own verity root disk. Never an encrypted
     // partition or a mapping opened with its key, nor a development host.
@@ -520,7 +536,7 @@ fn prepare_state(plain: bool, keep_size: bool) {
             }
         }
     }
-    if keep_size {
+    if !grow {
         return;
     }
     let Some(disk) = disk(&std::path::Path::new("/sys/class/block").join(device.file_name().unwrap_or_default()))
@@ -588,16 +604,19 @@ fn encrypt_in_place(config: &std::path::Path, record: &crate::crypt::Record) -> 
     // (The line a console and the panel the installer draws on show of the pass, at most one a
     // second, and where a resumed pass resumes. No screen is no panel: the console has the line.)
     let mut meter = in_place::Meter::new(total, in_place::CHUNK, resumed, std::time::Instant::now());
-    let mut screen = crate::install::fb::open();
-    let start = meter.start_line();
+    // (The start line and the panel are said once at_boot has decided on a pass: see `open`.)
+    let screen = std::cell::RefCell::new(crate::install::fb::open());
+    let (start, percent) = (meter.start_line(), meter.percent(resumed));
     // (ci/vm/encrypt.sh greps the resumed start with a comma after "in place", and a progress line
     // by "in place: N% of N MB": both stay.)
     let joint = if resumed > 0 { "," } else { ":" };
-    eprintln!("kithd: init: encrypting the state in place{joint} {start}");
-    show_pass(&mut screen, &start, meter.percent(resumed));
     // (The mapping is the whole partition, as the one that opens the state is: what is written
     // through it here is what that one reads.)
     let open = |key: &[u8; 64], run: &mut dyn FnMut(&dyn in_place::Disk) -> std::io::Result<()>| {
+        // (Said only now: at_boot opens the mapping for a pass it runs, and not for a journal it
+        // forgets, or a refusal, which say their own.)
+        eprintln!("kithd: init: encrypting the state in place{joint} {start}");
+        show_pass(&mut screen.borrow_mut(), &start, percent);
         // (One a kithd that died mid-pass left: the pass is resumed from the journal, not the mapping.
         // None is the usual answer, and is not an error.)
         let _ = kith_dm_sys::remove("kith-inplace");
@@ -612,7 +631,7 @@ fn encrypt_in_place(config: &std::path::Path, record: &crate::crypt::Record) -> 
             done += 1;
             if let Some(line) = meter.due(done, std::time::Instant::now()) {
                 eprintln!("kithd: init: encrypting the state in place: {}", line.text);
-                show_pass(&mut screen, &line.text, line.percent);
+                show_pass(&mut screen.borrow_mut(), &line.text, line.percent);
             }
         }
         Ok(())
@@ -729,11 +748,32 @@ fn empty_state(device: &mut impl std::io::Read, mut bytes: u64) -> std::io::Resu
     Ok(true)
 }
 
+/// The head of a state partition, the first bytes of its file system: a first boot's copy of the
+/// seed writes the head last, after a sync of the rest, so a blank head is a copy cut before it.
+const HEAD: u64 = 4096;
+
+/// The seed of a first boot, opened and checked against a partition of `size` bytes: its file, and
+/// its length (a whole ext4 image, as big as the partition at most).
+fn checked_seed(seed: &std::path::Path, size: u64) -> std::io::Result<(std::fs::File, u64)> {
+    use std::io::Error;
+    use std::os::unix::fs::FileExt;
+    let seed = std::fs::File::open(seed)?;
+    let mut superblock = [0; 1024];
+    seed.read_exact_at(&mut superblock, 1024)?;
+    let len = seed.metadata()?.len();
+    if len < HEAD || len > size || ext4_blocks(&superblock).and_then(|(n, b)| n.checked_mul(b)) != Some(len) {
+        return Err(Error::other("invalid state filesystem image or partition too small"));
+    }
+    Ok((seed, len))
+}
+
 /// Read and write through one exclusive open of the unmounted partition.
-/// Check the seed's whole extent and that it fits before changing any byte.
+/// Check the seed's whole extent and that it fits before changing any byte. A blank partition,
+/// or one whose copy of the seed was cut part way (see [`cut_copy`]), gets the seed; anything
+/// else is left as it is and is `false`.
 fn initialize_state(device: &std::path::Path, seed: &std::path::Path) -> std::io::Result<bool> {
-    use std::io::{Error, Seek, SeekFrom};
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    use std::io::{Error, Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut target = std::fs::File::options()
         .read(true)
         .write(true)
@@ -741,21 +781,62 @@ fn initialize_state(device: &std::path::Path, seed: &std::path::Path) -> std::io
         .open(device)?;
     let size = target.seek(SeekFrom::End(0))?;
     target.rewind()?;
-    if !empty_state(&mut target, size)? {
-        return Ok(false);
+    let blank = empty_state(&mut target, size)?;
+    // (A seed that does not check is an error for a blank partition, and for one in use is what
+    // it always was: left as it is.)
+    let (mut seed, len) = match checked_seed(seed, size) {
+        Ok(checked) => checked,
+        Err(e) if blank => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    if !blank {
+        target.rewind()?;
+        if !cut_copy(&mut target, &mut seed, len, size)? {
+            return Ok(false);
+        }
     }
-    let mut seed = std::fs::File::open(seed)?;
-    let mut superblock = [0; 1024];
-    seed.read_exact_at(&mut superblock, 1024)?;
-    let len = seed.metadata()?.len();
-    if len < 4096 || len > size || ext4_blocks(&superblock).and_then(|(n, b)| n.checked_mul(b)) != Some(len) {
-        return Err(Error::other("invalid state filesystem image or partition too small"));
-    }
-    target.rewind()?;
-    if std::io::copy(&mut seed, &mut target)? != len {
+    // (Everything past the head first, synced; then the head, synced. A power cut leaves a blank
+    // head or a whole one, never a head over a copy that is not whole.)
+    seed.seek(SeekFrom::Start(HEAD))?;
+    target.seek(SeekFrom::Start(HEAD))?;
+    if std::io::copy(&mut (&mut seed).take(len - HEAD), &mut target)? != len - HEAD {
         return Err(Error::other("short state filesystem image"));
     }
     target.sync_all()?;
+    seed.rewind()?;
+    target.rewind()?;
+    if std::io::copy(&mut (&mut seed).take(HEAD), &mut target)? != HEAD {
+        return Err(Error::other("short state filesystem image"));
+    }
+    target.sync_all()?;
+    Ok(true)
+}
+
+/// Whether the partition holds a first boot's copy of the seed cut part way, which is to be copied
+/// again: its head is blank, each 4 KiB of the seed's extent is blank or the seed's own, and
+/// nothing past the extent is set. A used file system that lost its superblock is none of these,
+/// as its blocks are not the seed's.
+fn cut_copy(
+    target: &mut impl std::io::Read,
+    seed: &mut impl std::io::Read,
+    len: u64,
+    size: u64,
+) -> std::io::Result<bool> {
+    let blank = |part: &[u8]| part.iter().all(|&byte| byte == 0);
+    let (mut here, mut want) = (vec![0; HEAD as usize], vec![0; HEAD as usize]);
+    let mut at = 0;
+    while at < size {
+        let n = (size - at).min(HEAD) as usize;
+        let inside = len.saturating_sub(at).min(HEAD) as usize;
+        target.read_exact(&mut here[..n])?;
+        seed.read_exact(&mut want[..inside])?;
+        let (copied, past) = here[..n].split_at(inside);
+        let head_ok = at != 0 || blank(&here[..n]);
+        if !head_ok || !blank(past) || (!blank(copied) && copied != &want[..inside]) {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
     Ok(true)
 }
 
@@ -905,15 +986,25 @@ impl Held {
         })
     }
 
-    /// The card `index` gave `more` as well.
-    fn add(&mut self, index: u32, more: Has) {
+    /// What the node has from the cards other than `index`: a card's own lease is not a reason
+    /// for its next one to be refused.
+    fn others(&self, index: u32) -> Has {
+        self.0
+            .iter()
+            .filter(|(card, _)| *card != index)
+            .fold(Has::default(), |all, (_, has)| Has {
+                way: all.way || has.way,
+                dns: all.dns || has.dns,
+                ntp: all.ntp || has.ntp,
+            })
+    }
+
+    /// The card `index` gave `what` now: its latest lease replaces what it gave before (a lease
+    /// that dropped a router or a name server no longer has it).
+    fn add(&mut self, index: u32, what: Has) {
         match self.0.iter_mut().find(|(card, _)| *card == index) {
-            Some((_, has)) => {
-                has.way |= more.way;
-                has.dns |= more.dns;
-                has.ntp |= more.ntp;
-            }
-            None => self.0.push((index, more)),
+            Some((_, has)) => *has = what,
+            None => self.0.push((index, what)),
         }
     }
 
@@ -981,21 +1072,35 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
             ntp: !lease.ntp.is_empty() || lease.router.is_some(),
         };
         let mut held = held();
-        let has = held.all();
+        let has = held.others(index);
         let may = may(late, has);
         if may.ntp {
             crate::clock::learn(&lease.ntp, lease.router.filter(|_| may.way));
         }
-        if may.dns && (gave.dns || !late) {
+        if writes_dns(late, has, gave, may) {
             eprintln!("kithd: init: name servers from the lease: {servers:?}");
             resolvers(&servers);
         }
         held.add(index, took(Has::default(), may, gave));
         drop(held);
         if refused {
-            *PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((index, lease.address));
+            keep_pending(&PENDING, index, lease.address);
         }
     }
+}
+
+/// Whether a lease's name servers are written, given what the other cards hold (`has`) and what
+/// the lease `gave` of what `may` be set. A lease that names none writes nothing where another
+/// card's servers stand, and a card of the boot that names none while none stand clears them (a
+/// node that moved to a network with none). A card that came later writes only what it names.
+fn writes_dns(late: bool, has: Has, gave: Has, may: Has) -> bool {
+    may.dns && (gave.dns || (!late && !has.dns))
+}
+
+/// Keeps a refused late lease as the pending one (`slot`): one at a time, so a newer refusal
+/// replaces it, and `rescan` looks at it each scan.
+fn keep_pending(slot: &std::sync::Mutex<Option<(u32, Ipv4Addr)>>, index: u32, address: Ipv4Addr) {
+    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((index, address));
 }
 
 /// A card of the boot that asks by DHCP and has no lease yet (or is gone): its link index,
@@ -1118,9 +1223,10 @@ fn fixed_gave(gateway: Option<Ipv4Addr>, dns: bool) -> Has {
     }
 }
 
-/// May a lease of a card that came after the boot set the default route?
-fn way_for_late() -> bool {
-    may(true, held().all()).way
+/// May a lease of the card `index`, which came after the boot, set the default route? Only what
+/// the other cards hold counts: its own earlier route is not what keeps it from another.
+fn way_for_late(index: u32) -> bool {
+    may(true, held().others(index)).way
 }
 
 /// A reason to refuse a lease of `address`/`bits` for the late card `own`, or none: the
@@ -1205,10 +1311,32 @@ fn gone(seen: &[u32], found: &[kith_mesh::Card]) -> Vec<u32> {
 /// A card with a device behind it, not a veth, bridge or tunnel that kithd makes itself:
 /// those are never asked for an address.
 fn physical(card: &kith_mesh::Card) -> bool {
-    std::path::Path::new("/sys/class/net")
-        .join(&card.name)
-        .join("device")
-        .exists()
+    physical_under(std::path::Path::new("/sys/class/net"), card)
+}
+
+/// [`physical`] over the network class directory `net` (sysfs's, or a test's).
+fn physical_under(net: &std::path::Path, card: &kith_mesh::Card) -> bool {
+    net.join(&card.name).join("device").exists()
+}
+
+/// The cards of `seen` that `found` no longer lists are unplugged: each leaves `seen`, what it
+/// gave the node and its wait, and the task asking its network ends (a card plugged in again
+/// may give the node anew).
+fn forget_gone(
+    seen: &mut Vec<u32>,
+    found: &[kith_mesh::Card],
+    asking: &mut std::collections::HashMap<u32, tokio::task::AbortHandle>,
+    held: &mut Held,
+    waiting: &mut Vec<Waited>,
+) {
+    for index in gone(seen, found) {
+        seen.retain(|seen| *seen != index);
+        held.forget(index);
+        waiting.retain(|(card, ..)| *card != index);
+        if let Some(task) = asking.remove(&index) {
+            task.abort();
+        }
+    }
 }
 
 /// Every few seconds look for cards that came after boot: bring each up and ask its network
@@ -1244,14 +1372,7 @@ async fn rescan(
             }
         };
         listing = false;
-        for index in gone(&seen, &found) {
-            seen.retain(|seen| *seen != index);
-            held().forget(index);
-            waiting().retain(|(card, ..)| *card != index);
-            if let Some(task) = asking.remove(&index) {
-                task.abort();
-            }
-        }
+        forget_gone(&mut seen, &found, &mut asking, &mut held(), &mut waiting());
         cannot.retain(|index| found.iter().any(|card| card.index == *index));
         for card in late(&seen, &found, physical) {
             if let Err(e) = kith_mesh::up(card.index) {
@@ -1285,7 +1406,13 @@ async fn rescan(
                 card.name
             );
             let (index, admit) = (card.index, admit_late(card.index));
-            let keep = crate::dhcp::keep(card, name.clone(), got(dns, true, index), way_for_late, admit);
+            let keep = crate::dhcp::keep(
+                card,
+                name.clone(),
+                got(dns, true, index),
+                move || way_for_late(index),
+                admit,
+            );
             asking.insert(index, tokio::spawn(keep).abort_handle());
         }
     }
@@ -1294,8 +1421,26 @@ async fn rescan(
 /// Links up, and the address the command line gives the first card. The cards returned
 /// are left to ask their networks: all of them, or with such an address all but the first.
 /// And the link indexes seen, for the scan of cards that come later ([`rescan`]).
+/// How many times the network cards are listed before the listing is given up on.
+const LISTINGS: u32 = 5;
+
+/// The network cards' listing, asked again (`pause` apart, up to `LISTINGS` times) while it
+/// fails: a card the kernel is slow to show must not cost the command line's address. The first
+/// answer that is not an error, or the last error.
+fn listed<T, E>(mut list: impl FnMut() -> Result<T, E>, pause: std::time::Duration) -> Result<T, E> {
+    let mut answer = list();
+    for _ in 1..LISTINGS {
+        if answer.is_ok() {
+            break;
+        }
+        std::thread::sleep(pause);
+        answer = list();
+    }
+    answer
+}
+
 fn links(options: &Options) -> (Vec<kith_mesh::Card>, Vec<u32>, Option<Fixed>) {
-    let (cards, loopback) = match kith_mesh::cards() {
+    let (cards, loopback) = match listed(kith_mesh::cards, std::time::Duration::from_millis(500)) {
         Ok(found) => found,
         Err(e) => {
             eprintln!("kithd: init: listing the network cards: {e}");
@@ -1733,7 +1878,8 @@ pub fn early(again: bool) -> Boot {
         crate::tpm::measure(told);
     }
     if !installing && !again {
-        prepare_state(sealed.is_none(), options(&line).0.keep);
+        let begun = sealed.as_ref().is_some_and(|(_, config)| pass_begun(config));
+        prepare_state(sealed.is_none(), may_grow_state(options(&line).0.keep, begun));
     }
     // (A node with a lock record whose state is to be encrypted in place, before that state is
     // opened under the key the record holds: see `encrypt_in_place`. Also when started again: a
@@ -1742,7 +1888,13 @@ pub fn early(again: bool) -> Boot {
     if let Some((record, config)) = &sealed
         && let Err(e) = encrypt_in_place(config, record)
     {
-        eprintln!("kithd: init: {e}: the state is not opened, and its journal is kept");
+        // (A journal is said to be kept only where there is one: a refusal before any pass has none.)
+        let kept = if pass_begun(config) {
+            ", and its journal is kept"
+        } else {
+            ""
+        };
+        eprintln!("kithd: init: {e}: the state is not opened{kept}");
         POWER_OFF.store(true, Ordering::Relaxed);
         end(false)
     }
@@ -2060,6 +2212,30 @@ mod tests {
         );
     }
 
+    /// A card's own name servers do not make its next lease's write skip the node's: a card of
+    /// the boot that names none writes nothing where another card's stand, and clears them where
+    /// none do; a card that came later writes only what it names, and only where none stand.
+    #[test]
+    fn init_a_lease_writes_name_servers_only_as_the_node_needs() {
+        let (none, dns) = (
+            Has::default(),
+            Has {
+                dns: true,
+                ..Has::default()
+            },
+        );
+        let write = |late, has: Has, gave: Has| writes_dns(late, has, gave, may(late, has));
+        // Card 1 (LAN) named one; card 2 of the boot names none: card 1's stand.
+        assert!(!write(false, dns, none));
+        // Card 1 moved to a network with none, and no other card names one: they are cleared.
+        assert!(write(false, none, none));
+        assert!(write(false, none, dns));
+        // A late card names one where none stand, and not where another card's do.
+        assert!(write(true, none, dns));
+        assert!(!write(true, dns, dns));
+        assert!(!write(true, none, none));
+    }
+
     #[test]
     fn init_a_card_that_went_supplies_no_more_of_what_it_gave() {
         let way = Has {
@@ -2080,18 +2256,31 @@ mod tests {
         held.forget(2);
         assert_eq!(held.all(), dns);
         assert!(may(true, held.all()).way);
-        // A card that gave one thing and then another keeps both until it goes.
+        // A card that gave one thing and then another gives the latest only: a lease that
+        // dropped the name servers no longer has them.
         held.add(3, way);
-        assert_eq!(
-            held.all(),
-            Has {
-                way: true,
-                dns: true,
-                ntp: false
-            }
-        );
+        assert_eq!(held.all(), way);
+        assert_eq!(held.others(3), Has::default());
         held.forget(3);
         assert_eq!(held.all(), Has::default());
+    }
+
+    #[test]
+    fn init_a_late_cards_own_lease_is_not_what_refuses_its_next() {
+        let dns = Has {
+            dns: true,
+            ..Has::default()
+        };
+        let mut held = Held::default();
+        // A late card that was the only one held: its own route and name server are not what
+        // refuses its next lease, so the next may name another router and name server.
+        held.add(5, Has { way: true, ..dns });
+        assert_eq!(held.others(5), Has::default());
+        let next = may(true, held.others(5));
+        assert!(next.way && next.dns);
+        // Another card's name server does refuse it.
+        held.add(6, dns);
+        assert!(!may(true, held.others(5)).dns);
     }
 
     #[test]
@@ -2163,8 +2352,9 @@ mod tests {
         assert_eq!(pending_step(true, true, false), Pending::Forget);
         assert_eq!(pending_step(false, false, false), Pending::Forget);
         // A second refused lease replaces the first: one slot, no thread or task per lease.
-        let slot = std::sync::Mutex::new(Some((3u32, Ipv4Addr::new(10, 0, 3, 15))));
-        *slot.lock().unwrap() = Some((4, Ipv4Addr::new(10, 0, 4, 15)));
+        let slot = std::sync::Mutex::new(None);
+        keep_pending(&slot, 3, Ipv4Addr::new(10, 0, 3, 15));
+        keep_pending(&slot, 4, Ipv4Addr::new(10, 0, 4, 15));
         assert_eq!(*slot.lock().unwrap(), Some((4, Ipv4Addr::new(10, 0, 4, 15))));
     }
 
@@ -2403,6 +2593,127 @@ mod tests {
         assert_eq!(read(&device).unwrap(), bytes);
         assert!(!initialize_state(&device, &seed).unwrap());
         assert_eq!(read(&device).unwrap(), bytes);
+    }
+
+    /// A first boot's copy of the seed cut part way (a blank head, some blocks of the seed) is
+    /// copied again, and one over a used file system (a lost superblock, other blocks) is not.
+    #[test]
+    fn init_a_first_boots_copy_cut_part_way_is_copied_again() {
+        use std::fs::{read, write};
+        let dir = crate::scratch::Scratch::new("cut-copy");
+        let device = dir.join("state");
+        let seed = dir.join("seed");
+        let mut image = vec![0; 16384];
+        image[1024 + 0x38..1024 + 0x3a].copy_from_slice(&[0x53, 0xef]);
+        image[1024 + 4] = 4;
+        image[1024 + 0x18] = 2;
+        image[4096..8192].fill(0x5a);
+        image[8192..12288].fill(0x3c);
+        image[12288..].fill(0x7e);
+        write(&seed, &image).unwrap();
+        // The copy wrote block 1 and 2, and not the head nor block 3.
+        let mut cut = vec![0; 16384];
+        cut[4096..12288].copy_from_slice(&image[4096..12288]);
+        write(&device, &cut).unwrap();
+        assert!(initialize_state(&device, &seed).unwrap());
+        assert_eq!(read(&device).unwrap(), image);
+        assert!(
+            !initialize_state(&device, &seed).unwrap(),
+            "a whole copy is not copied again"
+        );
+        // A used file system that lost its superblock: a blank head, blocks that are not the seed's.
+        let mut used = vec![0; 16384];
+        used[4096..8192].fill(0x11);
+        write(&device, &used).unwrap();
+        assert!(!initialize_state(&device, &seed).unwrap());
+        assert_eq!(read(&device).unwrap(), used);
+    }
+
+    #[test]
+    fn init_a_pass_begun_keeps_the_state_from_growing() {
+        assert!(may_grow_state(false, false), "a fresh node grows");
+        assert!(!may_grow_state(true, false), "a kept size is kept");
+        assert!(
+            !may_grow_state(false, true),
+            "the widen decision is false while a pass has begun"
+        );
+    }
+
+    #[tokio::test]
+    async fn init_a_card_unplugged_ends_its_asking_and_the_others_keep_theirs() {
+        let found = [card(1, "eth0"), card(3, "eth2")];
+        let mut seen = vec![1, 2, 3];
+        let mut asking: std::collections::HashMap<u32, tokio::task::AbortHandle> = [2, 3]
+            .into_iter()
+            .map(|index| (index, tokio::spawn(std::future::pending::<()>()).abort_handle()))
+            .collect();
+        let (two, three) = (asking[&2].clone(), asking[&3].clone());
+        let mut held = Held::default();
+        held.add(
+            2,
+            Has {
+                way: true,
+                ..Has::default()
+            },
+        );
+        held.add(
+            3,
+            Has {
+                dns: true,
+                ..Has::default()
+            },
+        );
+        let mut waiting = vec![(2, "eth1".to_string(), std::time::Instant::now())];
+        forget_gone(&mut seen, &found, &mut asking, &mut held, &mut waiting);
+        assert_eq!(seen, [1, 3]);
+        assert_eq!(
+            held.all(),
+            Has {
+                dns: true,
+                ..Has::default()
+            },
+            "what card 3 gave stays"
+        );
+        assert!(waiting.is_empty(), "card 2 is not waited for");
+        assert!(!asking.contains_key(&2) && asking.contains_key(&3));
+        assert!(!three.is_finished(), "the task of a card still there keeps asking");
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(two.is_finished(), "the task of the card unplugged is ended");
+    }
+
+    #[test]
+    fn init_physical_is_a_card_with_a_device_behind_it() {
+        let dir = crate::scratch::Scratch::new("physical");
+        std::fs::create_dir_all(dir.join("eth0/device")).unwrap();
+        std::fs::create_dir_all(dir.join("veth9")).unwrap();
+        assert!(physical_under(&dir, &card(1, "eth0")));
+        assert!(!physical_under(&dir, &card(2, "veth9")), "a veth has no device");
+        assert!(!physical_under(&dir, &card(3, "eth1")), "a card that is not there");
+    }
+
+    #[test]
+    fn init_listing_the_cards_is_asked_again_while_it_fails() {
+        let mut tries = 0;
+        let answer = listed(
+            || {
+                tries += 1;
+                if tries < 3 { Err("not yet") } else { Ok(tries) }
+            },
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(answer, Ok(3));
+        let mut tries = 0;
+        let answer: Result<u32, &str> = listed(
+            || {
+                tries += 1;
+                Err("down")
+            },
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(answer, Err("down"));
+        assert_eq!(tries, LISTINGS);
     }
 
     #[test]
