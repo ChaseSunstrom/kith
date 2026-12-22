@@ -98,6 +98,9 @@ impl Log {
                     openraft::EntryPayload::Normal(crate::Command::MarkSigned) => 3,
                     openraft::EntryPayload::Normal(crate::Command::MarkChecked) => 4,
                     openraft::EntryPayload::Normal(crate::Command::MarkTimed) => 5,
+                    openraft::EntryPayload::Normal(crate::Command::MarkGuarded) => 6,
+                    // (A command of format 6 raises the file too: a file that holds it is read by no build below 6.)
+                    openraft::EntryPayload::Normal(crate::Command::DeleteVolume { .. }) => 6,
                     _ => 0,
                 };
                 if format > 1 {
@@ -109,6 +112,9 @@ impl Log {
                     }
                 }
                 let value = serde_json::to_vec(&entry).map_err(writing)?;
+                // (Read back as a replica reads it, or not written: an entry no one can read is a
+                // storage error for every reader after, so it is refused here, whole.)
+                serde_json::from_slice::<Entry<TypeConfig>>(&value).map_err(writing)?;
                 table.insert(entry.log_id.index, value.as_slice()).map_err(writing)?;
             }
             Ok(())

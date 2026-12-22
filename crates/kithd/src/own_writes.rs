@@ -11,7 +11,18 @@ use kith_api::Resource;
 use kith_api::store::Store;
 use kith_store::Command;
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+
+/// Whether a rule that a batch adds to what apply accepts runs on `store`: the store's own format
+/// is at least `format` (`kith_store::format_of`). This is the one place that says what such a
+/// rule is decided by. Only the log's marks raise the format, and each node reads it from its own
+/// store, so every node decides an entry the same way, replays included, with no clock, file or
+/// build version involved. A batch's rule is written as
+/// `if decided_at(store, kith_store::GUARDED) { the new rule } else { the rule older builds keep }`.
+pub fn decided_at(store: &Store, format: u32) -> bool {
+    kith_store::format_of(store) >= format
+}
 
 /// Every kind kith knows, and whether a control node may write one of its own as itself. A kind
 /// marked no is refused whatever it names; one marked yes is still checked field by field.
@@ -184,6 +195,34 @@ fn registers(store: &Store, who: &Worker, name: &str, key: &str, fields: &Fields
     worker::mesh_key_elsewhere(store, name, key, fields)
 }
 
+/// What a control node says of a Service's certificate (`ingress`'s `say`, sent by a node that serves
+/// ingress to the leader, which holds it to this): the `tls` status alone, of a Service that exposes
+/// a host, by a node the admin gave `spec.ingress` and whose status says it serves ingress. Nothing
+/// else of a Service is a control node's own to say.
+fn says_tls(store: &Store, name: &str, key: &str, fields: &Fields) -> Result<(), String> {
+    let node = store.get(&format!("Node/{name}"));
+    let serves = node
+        .and_then(|node| node.status.as_ref())
+        .is_some_and(|status| status["serves"]["ingress"] == true);
+    let said = node.is_some_and(|node| node.spec["ingress"] == true);
+    let exposes = store
+        .get(key)
+        .is_some_and(|service| service.spec["expose"]["host"].is_string());
+    let alone = fields.len() == 1 && fields.get("tls").is_some_and(Value::is_object);
+    match serves && said && exposes && alone {
+        true => Ok(()),
+        false => Err(refused(
+            key,
+            "a Service's tls status is said by a node that serves ingress and has the admin's spec.ingress, of a Service that exposes a host",
+        )),
+    }
+}
+
+/// The key of the ConfigMap that holds the ACME account's thumbprint (`ingress::THUMBPRINT`).
+fn thumbprint_key() -> String {
+    format!("ConfigMap/{}", crate::ingress::THUMBPRINT)
+}
+
 /// A resource the control node `who` applies as its own: its own Node only where it has none
 /// yet (and no spec), or a Node it admits by its join; else what a worker may apply of its own.
 fn applied(store: &Store, who: &Worker, resource: &mut Resource) -> Result<(), String> {
@@ -252,6 +291,8 @@ fn rules(
                     own_node(store, name, key, fields)?;
                 } else if let Some(joined) = key.strip_prefix("Node/") {
                     registers(store, &who, joined, key, fields)?;
+                } else if kind_of(key) == "Service" {
+                    says_tls(store, name, key, fields)?;
                 } else {
                     class(kind_of(key))?;
                     worker::patch(store, &who, key, fields)?;
@@ -296,13 +337,14 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed => {
+        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed | Command::MarkGuarded => {
             let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
                 false => Err(refused("the store's format", "only the leader changes it")),
             }
         }
+        Command::DeleteVolume { key } => Err(refused(key, "a control node does not delete a volume")),
         Command::Signed { .. } => Err(refused("a signed change", "only the leader writes them")),
     }
 }
@@ -420,6 +462,9 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
     }
     match command {
         Command::Apply { resources, .. } => {
+            if decided_at(store, kith_store::GUARDED) {
+                within_limit(store, resources)?;
+            }
             let decided: Vec<_> = resources.iter().map(|r| mine(store, prefix, by, r)).collect();
             // (A thing refused here is refused whatever the rest: not left to what a node holds.)
             decided.iter().flatten().cloned().collect::<Result<(), _>>()?;
@@ -431,10 +476,99 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
             if let Some(decided) = takes_away(store, by.1, key) {
                 return decided;
             }
+            if released_lan_leaf(store, prefix, by.0, key).is_ok() {
+                return Ok(());
+            }
         }
         _ => {}
     }
     rules(store, Some(prefix), &|_| false, by.0, command.clone()).map(drop)
+}
+
+/// The most resources one owner may take in one node's Apply at format 6: a render's limit as it stood
+/// when format 6 was raised. Its own constant, not `sources::RESOURCES_LIMIT`: the decision of an
+/// entry in the log must not move when that tuning limit does. It changes only behind a new format.
+pub(crate) const GUARDED_LIMIT: usize = 2000;
+
+/// What a node's Apply may give one owner at format 6 (called only where [`decided_at`] says so):
+/// at most `GUARDED_LIMIT` resources sent, and at most twice that with the ones the store keeps for
+/// the owner that this Apply does not replace. The prune of what a render no longer makes runs after
+/// the Apply (`releases::carry_out`), so a render that renames everything must fit both at once.
+fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    let mut sent: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for resource in resources {
+        if let Some(of) = crate::releases::owner(resource) {
+            sent.entry(of).or_default().insert(resource.key());
+        }
+    }
+    // (Nothing sent has an owner: nothing to count, and the store is not read.)
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+    for held in store.list(None) {
+        let Some(of) = crate::releases::owner(held) else {
+            continue;
+        };
+        if sent.get(of).is_some_and(|names| !names.contains(&held.key())) {
+            *kept.entry(of).or_default() += 1;
+        }
+    }
+    for (of, names) in &sent {
+        let (count, others) = (names.len(), kept.get(of).copied().unwrap_or(0));
+        if count > GUARDED_LIMIT {
+            return Err(not_made(
+                of,
+                format!("it sends {count} resources, and a render may make {GUARDED_LIMIT} at most"),
+            ));
+        }
+        if count + others > 2 * GUARDED_LIMIT {
+            return Err(not_made(
+                of,
+                format!(
+                    "it sends {count} and the store keeps {others} more for it, {} in all (at most {} together): delete the old ones first",
+                    count + others,
+                    2 * GUARDED_LIMIT
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// May `node` take away `key`, the leaf of a LAN name that no exposed Service names any more
+/// (`ingress::keep_lan` takes it away)? Only the node that holds the LAN CA, and only a
+/// `tls-NAME.kith.local` Secret, while no host an exposed Service names has it as its Secret.
+fn released_lan_leaf(store: &Store, prefix: Ipv6Addr, node: &str, key: &str) -> Result<(), String> {
+    let holder = store
+        .get(&format!("Node/{node}"))
+        .and_then(|node| node.status.as_ref())
+        .is_some_and(|status| status["ca"] == true);
+    let parts: Vec<&str> = key.split('/').collect();
+    let lan_leaf = match parts[..] {
+        ["Secret", _, name] => name
+            .strip_prefix("tls-")
+            .and_then(|host| host.strip_suffix(kith_api::kinds::LAN_SUFFIX))
+            .is_some_and(kith_api::kinds::lan_label),
+        _ => false,
+    };
+    if !holder || !lan_leaf {
+        return Err(not_made(key, "only the LAN CA's holder takes away a LAN leaf"));
+    }
+    // (Only a certificate the LAN root issued: a Secret a user applied under a LAN name is not this node's
+    // to take away, whatever its name says.)
+    let issued = store
+        .get(key)
+        .and_then(|leaf| leaf.spec["data"]["tls.crt"].as_str())
+        .is_some_and(crate::pki::lan::issued_under_lan_root);
+    if !issued {
+        return Err(not_made(key, "only a certificate the LAN root issued is taken away"));
+    }
+    let (hosts, _) = crate::ingress::exposed(store, prefix);
+    match hosts.iter().any(|(host, e)| crate::ingress::tls_secret(host, e) == key) {
+        true => Err(not_made(key, "a Service names that LAN name")),
+        false => Ok(()),
+    }
 }
 
 /// Is `resource` what the leader writes for what it is derived from, and may it? `None`: it is not
@@ -447,6 +581,7 @@ fn mine(store: &Store, prefix: Ipv6Addr, by: (&str, bool), resource: &Resource) 
         (Some(of), _) => Some(owned(store, by.1, of, resource)),
         (None, "Volume" | "Job" | "Secret") => Some(made(store, prefix, by, resource)),
         (None, "ConfigMap") if resource.key() == crate::ingress::LAN_CA => Some(made(store, prefix, by, resource)),
+        (None, "ConfigMap") if resource.key() == thumbprint_key() => Some(made(store, prefix, by, resource)),
         (None, "Package") if resource.metadata.annotations.contains_key(REPOSITORY) => {
             Some(fetched(store, by.1, resource))
         }
@@ -491,7 +626,14 @@ fn within(store: &Store, of: &str, resource: &Resource) -> Result<(), String> {
     let owner = store.get(of).ok_or_else(|| format!("{of} is not there"))?;
     let home = owner.metadata.namespace.as_deref();
     let of_source = is(&owner.kind, &["Source"]);
-    if of_source && home == Some("kith-system") {
+    // (At format 6 the exception is for a Source a person wrote: a node's write to a Source it wrote
+    // is held to the namespace rule below, as the older rule did not hold it.)
+    let person_wrote = owner
+        .metadata
+        .annotations
+        .get(crate::releases::WRITER)
+        .is_some_and(|who| !who.starts_with("node "));
+    if of_source && home == Some("kith-system") && (!decided_at(store, kith_store::GUARDED) || person_wrote) {
         return Ok(());
     }
     let kind = resource.kind.as_str();
@@ -702,6 +844,19 @@ fn made(store: &Store, prefix: Ipv6Addr, by: (&str, bool), resource: &Resource) 
                 minute && untimed(&job) == untimed(resource)
             };
             by.1 && !there(&key) && cron.is_some_and(same)
+        }
+        // The account's thumbprint, for the workers that serve ingress: the leader's word, or a serving
+        // node's where the admin gave it `spec.ingress` too, and no other data.
+        "ConfigMap" if key == thumbprint_key() => {
+            let node = store.get(&format!("Node/{}", by.0));
+            let serves = node
+                .and_then(|node| node.status.as_ref())
+                .is_some_and(|status| status["serves"]["ingress"] == true);
+            let said = node.is_some_and(|node| node.spec["ingress"] == true);
+            let data = resource.spec.as_object().filter(|spec| spec.len() == 1);
+            let data = data.and_then(|spec| spec["data"].as_object());
+            let only_thumbprint = data.is_some_and(|data| data.len() == 1 && data["thumbprint"].is_string());
+            only_thumbprint && resource.status.is_none() && (by.1 || (serves && said))
         }
         _ => {
             let node = store.get(&format!("Node/{}", by.0));
@@ -2585,5 +2740,314 @@ mod tests {
                 "{may}: a Workload of a CronJob"
             );
         }
+    }
+
+    /// The ACME thumbprint a control node writes (`ingress::thumbprint_map`) is signed by the leader,
+    /// and by a node that serves ingress only where the admin gave it `spec.ingress` too. No other
+    /// data, no other ConfigMap and no other node's write of it passes (T-1541, T-1515).
+    #[test]
+    fn own_writes_signed_the_thumbprint_is_the_leaders_or_an_ingress_nodes_with_the_admins_word() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b", "c"]);
+        let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let admitted = |store: &Store, me: &pki::Identity, command: Command| {
+            let entry = sign(me, &id, &command).unwrap();
+            crate::access_sign::admit(store, &id, &entry, kith_store::node_id("a"))
+        };
+        let told = apply(vec![crate::ingress::thumbprint_map("abc").unwrap()]);
+        assert_eq!(admitted(&store, a, told.clone()), Ok(()));
+        // Serving, but without the admin's word: refused.
+        let serving = |me: &pki::Identity| serde_json::json!({ "certificate": pki::print_of(&me.cert).unwrap(), "serves": { "ingress": true } });
+        store.set_status("Node/b", Some(serving(b))).unwrap();
+        assert!(admitted(&store, b, told.clone()).is_err());
+        store
+            .apply(named("Node", "b", serde_json::json!({ "ingress": true })))
+            .unwrap();
+        assert_eq!(admitted(&store, b, told.clone()), Ok(()));
+        // The admin's word alone is not enough either (c does not serve).
+        store
+            .apply(named("Node", "c", serde_json::json!({ "ingress": true })))
+            .unwrap();
+        assert!(admitted(&store, c, told.clone()).is_err());
+        // Other data in the map is refused, from the leader too.
+        let extra = resource(serde_json::json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "ConfigMap",
+            "metadata": { "name": "acme", "namespace": "kith-system" },
+            "spec": { "data": { "thumbprint": "abc", "other": "x" } },
+        }));
+        assert!(admitted(&store, b, apply(vec![extra.clone()])).is_err());
+        assert!(admitted(&store, a, apply(vec![extra])).is_err());
+        // Another ConfigMap in the same namespace is refused for the serving node.
+        let elsewhere = resource(serde_json::json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "ConfigMap",
+            "metadata": { "name": "other", "namespace": "kith-system" },
+            "spec": { "data": { "thumbprint": "abc" } },
+        }));
+        assert!(admitted(&store, b, apply(vec![elsewhere.clone()])).is_err());
+        assert!(admitted(&store, a, apply(vec![elsewhere])).is_err());
+    }
+
+    /// A serving node with the admin's `spec.ingress` says the tls status of a Service that exposes a
+    /// host, and nothing else of it, through the write's admission (T-1515). Another node, another field,
+    /// a Service that exposes nothing, or another kind is refused.
+    #[test]
+    fn own_writes_checked_a_serving_node_says_the_tls_status_of_an_exposed_service_alone() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b", "c"]);
+        let b = &nodes[1];
+        store
+            .apply(named("Node", "b", serde_json::json!({ "ingress": true })))
+            .unwrap();
+        let status =
+            serde_json::json!({ "certificate": pki::print_of(&b.cert).unwrap(), "serves": { "ingress": true } });
+        store.set_status("Node/b", Some(status)).unwrap();
+        let exposed = serde_json::json!({
+            "selector": { "app": "web" }, "ports": [{ "port": 80 }],
+            "expose": { "host": "web.example.org", "via": "edge" },
+        });
+        store.apply(named("Service", "web", exposed)).unwrap();
+        store
+            .apply(named(
+                "Service",
+                "plain",
+                serde_json::json!({ "selector": { "app": "p" }, "ports": [{ "port": 80 }] }),
+            ))
+            .unwrap();
+        let said = |key: &str, field: &str, value: serde_json::Value| Command::Patch {
+            statuses: vec![(key.into(), serde_json::Map::from_iter([(field.into(), value)]))],
+        };
+        let tls =
+            serde_json::json!({ "state": "ready", "secret": "Secret/default/tls-web.example.org", "source": "acme" });
+        let decide =
+            |store: &Store, name: &str, command: Command| super::checked(store, None, &|_| false, name, command);
+        assert!(decide(&store, "b", said("Service/default/web", "tls", tls.clone())).is_ok());
+        // Not by a node that does not serve, nor the leader's status that no one serves from.
+        assert!(decide(&store, "c", said("Service/default/web", "tls", tls.clone())).is_err());
+        assert!(decide(&store, "a", said("Service/default/web", "tls", tls.clone())).is_err());
+        // Another field of the Service, a Service that exposes no host, or another kind.
+        assert!(decide(&store, "b", said("Service/default/web", "ports", serde_json::json!([]))).is_err());
+        assert!(decide(&store, "b", said("Service/default/plain", "tls", tls.clone())).is_err());
+        assert!(decide(&store, "b", said("ConfigMap/default/web", "tls", tls.clone())).is_err());
+        let mixed = Command::Patch {
+            statuses: vec![(
+                "Service/default/web".into(),
+                serde_json::Map::from_iter([("tls".into(), tls.clone()), ("ports".into(), serde_json::json!([]))]),
+            )],
+        };
+        assert!(decide(&store, "b", mixed).is_err());
+    }
+
+    /// The kinds a control node writes as itself and the kinds a signed write of its makes (T-1706):
+    /// the CA holder alone takes away a LAN leaf that no exposed Service names, and only a
+    /// `tls-NAME.kith.local` Secret. Another node's delete, a name in use and any other Secret are refused.
+    #[test]
+    fn own_writes_signed_a_lan_leaf_no_service_names_is_taken_away_by_the_ca_holder_alone() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let (a, b) = (&nodes[0], &nodes[1]);
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        // A leaf the LAN root signed (what `keep_lan` made), under each name.
+        let (leaf, _) = pki::lan::Lan::create().unwrap().issue("old").unwrap();
+        let lan = |name: &str| {
+            resource(serde_json::json!({
+                "apiVersion": kith_api::API_VERSION, "kind": "Secret",
+                "metadata": { "name": name, "namespace": "default" }, "spec": { "data": { "tls.crt": leaf } },
+            }))
+        };
+        store.apply(lan("tls-old.kith.local")).unwrap();
+        store.apply(lan("tls-web.kith.local")).unwrap();
+        store.apply(lan("tls-old.example.org")).unwrap();
+        store.apply(lan("acme-account")).unwrap();
+        store
+            .apply(named(
+                "Service",
+                "web",
+                serde_json::json!({ "selector": { "app": "web" }, "ports": [{ "port": 80 }], "lan": {} }),
+            ))
+            .unwrap();
+        let admitted = |me: &pki::Identity, key: &str| {
+            let command = Command::Delete { key: key.into() };
+            let entry = sign(me, &id, &command).unwrap();
+            crate::access_sign::admit(&store, &id, &entry, kith_store::node_id("a"))
+        };
+        assert_eq!(admitted(a, "Secret/default/tls-old.kith.local"), Ok(()));
+        assert!(admitted(b, "Secret/default/tls-old.kith.local").is_err());
+        assert!(admitted(a, "Secret/default/tls-web.kith.local").is_err());
+        assert!(admitted(a, "Secret/default/tls-old.example.org").is_err());
+        assert!(admitted(a, "Secret/default/acme-account").is_err());
+    }
+
+    /// The kinds `CLASSES` marks as a control node's own write (T-1410) are the kinds the worker's
+    /// write handlers take (`worker::WRITES`): a new yes row alone makes this red.
+    #[test]
+    fn the_kinds_a_control_node_writes_as_itself_are_the_workers_write_kinds() {
+        let mine: std::collections::BTreeSet<&str> = CLASSES.iter().filter(|(_, yes)| *yes).map(|(k, _)| *k).collect();
+        let workers: std::collections::BTreeSet<&str> = crate::worker::WRITES.iter().copied().collect();
+        assert_eq!(mine, workers, "CLASSES and worker::WRITES disagree");
+    }
+
+    /// The CA holder takes away a LAN-name Secret only where the LAN root made its leaf: a leaf another
+    /// authority made under a LAN-looking name is kept (audit: the name alone decided it).
+    #[test]
+    fn own_writes_signed_a_released_secret_must_be_a_lan_root_leaf() {
+        let ca = pki::Ca::create().unwrap();
+        let (mut store, nodes) = required(&ca, &["a", "b"]);
+        let a = &nodes[0];
+        let id = pki::fingerprint(&ca.cert).unwrap();
+        let other = ca.lan(&["home.lan".to_string()]).unwrap();
+        let (chain, _) = other
+            .issue_host("old.home.lan", kith_api::store::now(), Duration::from_secs(600))
+            .unwrap();
+        let secret = resource(serde_json::json!({
+            "apiVersion": kith_api::API_VERSION, "kind": "Secret",
+            "metadata": { "name": "tls-old.kith.local", "namespace": "default" },
+            "spec": { "data": { "tls.crt": chain, "tls.key": "unused" } },
+        }));
+        store.apply(secret).unwrap();
+        let command = Command::Delete {
+            key: "Secret/default/tls-old.kith.local".into(),
+        };
+        let entry = sign(a, &id, &command).unwrap();
+        let said = crate::access_sign::admit(&store, &id, &entry, kith_store::node_id("a"));
+        assert!(
+            said.is_err(),
+            "a leaf the LAN root did not make is not taken away: {said:?}"
+        );
+    }
+}
+
+/// The rules a node's own signed writes meet at format 6 (T-1699): a kith-system Source's
+/// exception only where a person wrote the Source, and a count of what one owner takes. Each is
+/// held to what it decided before, at format 5, as an older build decides it.
+#[cfg(test)]
+mod guarded_rules {
+    use super::*;
+
+    /// A store at format 5, or at format 6 (`guarded`), with a kith-system Source `sys` that
+    /// `written_by` wrote (its WRITER annotation).
+    fn store_with_source(guarded: bool, written_by: &str) -> Store {
+        let mut store = Store::default();
+        kith_store::run(&mut store, Command::MarkTimed).unwrap();
+        if guarded {
+            kith_store::run(&mut store, Command::MarkGuarded).unwrap();
+        }
+        let source = serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source",
+            "metadata": { "name": "sys", "namespace": "kith-system",
+                "annotations": { crate::releases::WRITER: written_by } },
+            "spec": { "git": { "url": "https://example.org/a.git" }, "path": "x" },
+        });
+        store.apply(serde_json::from_value(source).unwrap()).unwrap();
+        store
+    }
+
+    /// A Node, which is in no namespace: only a kith-system Source may make one, and only where
+    /// the exception holds.
+    fn node_of(of: &str) -> Resource {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Node",
+            "metadata": { "name": "made", "annotations": { crate::releases::OWNER: of } },
+            "spec": {},
+        }))
+        .unwrap()
+    }
+
+    const SOURCE: &str = "Source/kith-system/sys";
+
+    /// At format 5 the exception stands whoever wrote the Source: a node's write is kept.
+    #[test]
+    fn at_format_5_a_node_written_kith_system_source_still_makes_anything() {
+        for written_by in ["node a", "local socket"] {
+            let store = store_with_source(false, written_by);
+            assert_eq!(within(&store, SOURCE, &node_of(SOURCE)), Ok(()), "{written_by}");
+        }
+    }
+
+    /// At format 6 the exception holds only for a Source a person wrote: one a node wrote makes
+    /// nothing in no namespace, and the person's still makes what it likes.
+    #[test]
+    fn at_format_6_a_node_written_kith_system_source_makes_only_what_its_namespace_holds() {
+        let node_wrote = store_with_source(true, "node a");
+        let refused = within(&node_wrote, SOURCE, &node_of(SOURCE)).unwrap_err();
+        assert!(refused.contains("in no namespace"), "{refused}");
+        let person_wrote = store_with_source(true, "local socket");
+        assert_eq!(within(&person_wrote, SOURCE, &node_of(SOURCE)), Ok(()));
+    }
+
+    /// `n` ConfigMaps of the Source `sys` in kith-system, as a node's Apply would send them.
+    fn made_by_sys(n: usize) -> Vec<Resource> {
+        (0..n)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+                    "metadata": { "name": format!("c{i}"), "namespace": "kith-system",
+                        "annotations": { crate::releases::OWNER: SOURCE } },
+                    "spec": { "data": {} },
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// A node's Apply of more than a render may make, for one owner, is refused at format 6 and
+    /// is not counted at format 5, where it is decided as before.
+    #[test]
+    fn a_node_apply_past_the_render_limit_is_refused_at_format_6_only() {
+        let limit = GUARDED_LIMIT;
+        let apply = Command::Apply {
+            resources: made_by_sys(limit + 1),
+            at: 1,
+        };
+        let prefix = Ipv6Addr::LOCALHOST;
+        let guarded = store_with_source(true, "local socket");
+        let why = signed(&guarded, prefix, ("a", true), &apply).unwrap_err();
+        assert!(why.contains("a render may make"), "{why}");
+        let plain = store_with_source(false, "local socket");
+        let why = signed(&plain, prefix, ("a", true), &apply).err().unwrap_or_default();
+        assert!(!why.contains("a render may make"), "format 5 counted the owner: {why}");
+        let at_limit = Command::Apply {
+            resources: made_by_sys(limit),
+            at: 1,
+        };
+        let why = signed(&guarded, prefix, ("a", true), &at_limit)
+            .err()
+            .unwrap_or_default();
+        assert!(!why.contains("a render may make"), "at the limit: {why}");
+    }
+
+    /// A render that renames everything (its old names are pruned after the Apply) fits while the
+    /// new and the kept together stay within twice the limit; past it, the Apply says what to do (the
+    /// finding that the count of kept resources stuck such an upgrade for ever).
+    #[test]
+    fn a_render_that_renames_everything_fits_within_twice_the_limit() {
+        let prefix = Ipv6Addr::LOCALHOST;
+        let holding = |n: usize| {
+            let mut store = store_with_source(true, "local socket");
+            for old in made_by_sys(n) {
+                let renamed = serde_json::to_value(&old).unwrap();
+                let mut renamed = renamed;
+                renamed["metadata"]["name"] = serde_json::json!(format!("old{}", old.metadata.name));
+                store.apply(serde_json::from_value(renamed).unwrap()).unwrap();
+            }
+            store
+        };
+        let apply = |n: usize| Command::Apply {
+            resources: made_by_sys(n),
+            at: 1,
+        };
+        let full = holding(GUARDED_LIMIT);
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            !why.contains("a render may make") && !why.contains("delete the old ones"),
+            "{why}"
+        );
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT + 1)).unwrap_err();
+        assert!(why.contains("a render may make"), "{why}");
+        let crowded = holding(2 * GUARDED_LIMIT - 500);
+        let why = signed(&crowded, prefix, ("a", true), &apply(1500)).unwrap_err();
+        assert!(why.contains("delete the old ones first"), "{why}");
     }
 }

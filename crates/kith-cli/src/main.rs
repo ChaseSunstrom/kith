@@ -403,7 +403,7 @@ enum IdentityCommand {
         /// The directory to write them in
         #[arg(long, default_value = ".")]
         out: PathBuf,
-        /// Make the key on the node that holds the CA, as before (a cluster below store format 7
+        /// Make the key on the node that holds the CA, as before (a cluster below store format 6
         /// refuses the key made here: this is the way to make the certificate until it is raised)
         #[arg(long)]
         node_key: bool,

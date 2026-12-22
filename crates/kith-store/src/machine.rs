@@ -86,6 +86,13 @@ fn first() -> u32 {
     1
 }
 
+/// Why a snapshot that a sender sent cannot be taken by a build that reads formats up to `reads`:
+/// the store it holds is in a newer format, which opening a snapshot file refuses too (`refuse_newer`,
+/// with the same message). None: it may be taken.
+pub(crate) fn newer_than(state: &State, file: &Path, reads: u32) -> Option<String> {
+    crate::refuse_newer(file, crate::format_of(&state.store), reads).err()
+}
+
 /// The snapshot in `bytes`, if this build knows its format. The number is read on its own
 /// first: the rest of a newer file may not read at all, or worse, may.
 fn read(bytes: &[u8], file: &Path) -> Result<Saved, String> {
@@ -155,6 +162,8 @@ impl Machine {
             StorageIOError::write_snapshot(Some(saved.meta.signature()), AnyError::error(e)).into()
         };
         let bytes = serde_json::to_vec(saved).map_err(|e| failed(&e))?;
+        // (Read back as a load reads it, or not saved: a snapshot nobody can read stops every install.)
+        serde_json::from_slice::<Saved>(&bytes).map_err(|e| failed(&e))?;
         let mut on_disk = self.saved.lock().expect("nothing panics holding the snapshot");
         if saved.meta.last_log_id < *on_disk {
             return Ok(());
@@ -311,6 +320,15 @@ impl RaftStateMachine<TypeConfig> for Machine {
             StorageIOError::read_snapshot(Some(meta.signature()), AnyError::error(e)).into()
         };
         let mut state: State = serde_json::from_slice(snapshot.get_ref()).map_err(failed)?;
+        // A snapshot in a format this build does not read is refused, as opening a file is (the stamp
+        // it would be saved with is derived from the store, so it is the one the store is in).
+        if let Some(why) = newer_than(&state, &self.file, crate::FORMAT) {
+            return Err(StorageIOError::read_snapshot(
+                Some(meta.signature()),
+                AnyError::error(std::io::Error::other(why)),
+            )
+            .into());
+        }
         // (From a node on a build from before a NodeKey kept one revision.)
         state.store.cut_node_key_histories();
         // The description is what Raft agreed on; the state has to say the same.
@@ -333,5 +351,45 @@ impl RaftStateMachine<TypeConfig> for Machine {
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, Failed> {
         self.load()?.map(snapshot).transpose()
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use openraft::{SnapshotMeta, StoredMembership};
+
+    /// A snapshot holding an object `levels` deep is saved when a load reads it back, and not otherwise:
+    /// at 64 it is saved and reads back; at 127 the save is refused and no snapshot file is written.
+    #[test]
+    fn a_snapshot_is_saved_only_when_a_load_reads_it_back() {
+        for (levels, saved) in [(64usize, true), (127, false)] {
+            let dir = std::env::temp_dir().join(format!("kith-snapshot-depth-{}-{levels}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let machine = Machine::open(&dir, Arc::new(|| {}), crate::tests::any()).unwrap();
+            let mut state = State::default();
+            state.store.apply(crate::tests::deep(levels)).unwrap();
+            let snapshot = Saved {
+                format: crate::format_of(&state.store),
+                meta: SnapshotMeta {
+                    last_log_id: None,
+                    last_membership: StoredMembership::default(),
+                    snapshot_id: "depth".into(),
+                },
+                state,
+            };
+            let result = machine.save(&snapshot);
+            assert_eq!(result.is_ok(), saved, "{levels} levels: save");
+            assert_eq!(machine.file.exists(), saved, "{levels} levels: the file");
+            if saved {
+                let bytes = std::fs::read(&machine.file).unwrap();
+                assert!(
+                    read(&bytes, &machine.file).is_ok(),
+                    "{levels} levels: the saved snapshot reads back"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

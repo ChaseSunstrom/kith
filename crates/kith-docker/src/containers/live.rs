@@ -265,9 +265,19 @@ impl Containers {
             return Ok(());
         }
         let mut gone = || hung_up(reader);
-        // (An Err is the client hanging up, or the store failing: there is no one to say it to, or no head to say it in.)
-        if let Ok(code) = self.exit_of(&name, after, &mut gone) {
-            let _ = stream.write_all(wait_json(code).as_bytes());
+        // (A client that hung up is told nothing. A wait that gave up on the store says so in its
+        // body: an empty one would read as a finished container to the client.)
+        match self.exit_of(&name, after, &mut gone) {
+            Ok(code) => {
+                let _ = stream.write_all(wait_json(code).as_bytes());
+            }
+            Err(why) if why.status != 499 => {
+                let said = String::from_utf8_lossy(&why.body).to_string();
+                // (125: Docker's code for an error of its own, not a container's exit code.)
+                let body = json!({"StatusCode": 125, "Error": {"Message": format!("kith: the wait ended before the container did: {said}")}});
+                let _ = stream.write_all(body.to_string().as_bytes());
+            }
+            Err(_) => {}
         }
         let _ = stream.shutdown(Shutdown::Both);
         Ok(())

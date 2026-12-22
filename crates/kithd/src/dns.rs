@@ -924,9 +924,10 @@ pub async fn run(
             }
         }
     };
-    // Answered on a thread of its own: a busy API, controller or Service does not hold a
-    // lookup up. (Where none can be started, on kithd's own, as before. A node may run two of
-    // these at once: `run` is called for its names and for its resolver, in main.rs.)
+    // Give each listener its own runtime so a busy API cannot hold up a lookup.
+    // main.rs can start two kith-dns threads for the nameserver and resolver.
+    // pods::names can start another when the pod gateway binds its own DNS socket.
+    // If spawning fails, answer on the daemon runtime.
     let thread = crate::services::thread("kith-dns".into()).unwrap_or_else(|e| {
         eprintln!("kithd: DNS: starting a thread: {e}");
         tokio::runtime::Handle::current()

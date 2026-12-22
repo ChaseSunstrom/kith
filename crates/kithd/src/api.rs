@@ -531,7 +531,7 @@ pub(crate) fn refused(store: &Store, caller: &Caller, command: &Command) -> Opti
     let asks = match command {
         Command::Apply { resources, .. } => takes(store, resources),
         Command::Rollback { key, to, .. } => back_takes(store, key, *to),
-        Command::Delete { key } => vec![right_of(Verb::Delete, key)],
+        Command::Delete { key } | Command::DeleteVolume { key } => vec![right_of(Verb::Delete, key)],
         // Only the request field can be written by an Identity. The
         // archive list and the outcome belong to the controller.
         Command::Patch { statuses }
@@ -888,7 +888,8 @@ async fn drain_plan(
     Extension(caller): Extension<Caller>,
     Path(name): Path<String>,
 ) -> Reply<Vec<serde_json::Value>> {
-    permit(&shared, &caller, Verb::Get, |_| vec![("Node".to_string(), None)])?;
+    // (The node's own name is asked: a role that names nodes gives its Identity only those.)
+    permit_key(&shared, &caller, Verb::Get, &format!("Node/{name}"))?;
     drains_here(&shared)?;
     let seen = crate::sched::seen_at(&shared, std::time::Instant::now());
     let grace = shared.lost_after;
@@ -898,9 +899,11 @@ async fn drain_plan(
         store.get(&key).ok_or(Error::NotFound(key))?;
         let grants = Grants::of(&caller, store);
         let lines = crate::sched::drain_lines(store, &seen, grace, &name);
+        // (Each line is asked by its own name: a role that names some Workloads shows only those.)
         let may = |line: &serde_json::Value| {
             let kind = line["kind"].as_str().unwrap_or_default();
-            grants.may(&Verb::Get, kind, line["namespace"].as_str(), None)
+            let named = line["key"].as_str().and_then(|key| key.rsplit('/').next());
+            grants.may(&Verb::Get, kind, line["namespace"].as_str(), named)
         };
         Ok(lines.into_iter().filter(may).collect())
     })
@@ -914,7 +917,7 @@ async fn drain_set(
     Path(name): Path<String>,
     Query(options): Query<DrainOptions>,
 ) -> Reply<Vec<Change>> {
-    permit(&shared, &caller, Verb::Apply, |_| vec![("Node".to_string(), None)])?;
+    permit_key(&shared, &caller, Verb::Apply, &format!("Node/{name}"))?;
     drains_here(&shared)?;
     let key = format!("Node/{name}");
     let Json(mut node) = read(&shared, |store| {
@@ -1078,6 +1081,18 @@ async fn delete(
     deleted(&shared, &caller, key).await.map(Json)
 }
 
+/// The command that deletes `key`, decided by the store alone (the entry is decided at apply with
+/// the store at its index, so a signed request derives the same command: `access_sign::derived`).
+/// A Volume at format 6 is a `DeleteVolume`, refused while a user mounts it; below format 6, or any
+/// other kind, a plain `Delete`. kithd's own deletes (prune, a claim that is gone, a controller's
+/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22.
+pub(crate) fn delete_command(store: &Store, key: String) -> Command {
+    match key.starts_with("Volume/") && crate::own_writes::decided_at(store, kith_store::GUARDED) {
+        true => Command::DeleteVolume { key },
+        false => Command::Delete { key },
+    }
+}
+
 /// Delete the resource at `key` as `caller`, if it may: what `DELETE /v1/resources` does.
 pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) -> Result<Resource, ApiError> {
     permit_key(shared, caller, Verb::Delete, &key)?;
@@ -1086,7 +1101,8 @@ pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) 
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    match change(shared, caller, "delete", vec![key.clone()], Command::Delete { key }).await? {
+    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone())))?;
+    match change(shared, caller, "delete", vec![key.clone()], command).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),
     }
@@ -3007,6 +3023,59 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             assert_eq!(status["primary"], "a");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A role that names one node (`names: [n1]`) lets its Identity drain that node and no other,
+    /// as it may apply that node (the finding on drain): the drain route asked for every Node.
+    #[tokio::test]
+    async fn drain_follows_the_names_a_role_gives() {
+        let dir = std::env::temp_dir().join(format!("kithd-drain-names-{}", std::process::id()));
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let source = "
+apiVersion: kith.dev/v1
+kind: Node
+metadata: {name: n1}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Node
+metadata: {name: n2}
+spec: {}
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: {name: one-node}
+spec:
+  rules:
+    - {kinds: [Node], verbs: [apply, get], names: [n1]}
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: {name: carol-one}
+spec: {role: one-node, subjects: [carol]}
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: {name: carol}
+spec: {}
+";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(source).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let carol = || Extension(Caller::Identity("carol".into()));
+        let set = |node: &str| {
+            let options = Query(DrainOptions { step: "drain".into() });
+            drain_set(State(shared.clone()), carol(), Path(node.to_string()), options)
+        };
+        let status = |e: ApiError| e.into_response().status().as_u16();
+        assert!(set("n1").await.is_ok(), "the node it may apply is drained");
+        assert_eq!(set("n2").await.map(drop).map_err(status), Err(403));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

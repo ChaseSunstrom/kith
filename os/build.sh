@@ -224,14 +224,16 @@ cp "$root/os/kernel.config" "$kconfig"
 fwdir=$cache/firmware-$firmware_date
 firmware='' modules='' fwextra='' mstate='' with_qemu=''
 if [ -n "$spec" ]; then
-    bad=$(spec_list features | grep '^?' | head -n 1) || true
+    features=$(spec_list features)
+    bad=$(printf '%s\n' "$features" | grep '^?' | head -n 1) || true
     [ -z "$bad" ] || die "--spec: not a feature, a firmware or a list item: '${bad#?}'"
     # (Globs are words here, not this directory's files.)
     set -f
     # A feature is a piece of kernel config; its `# firmware:` lines are what its driver
     # loads, so a spec that names the feature need not name them.
     globs=$(spec_list firmware)
-    for f in $(spec_list features); do
+    set --
+    for f in $features; do
         case $f in *[!a-z0-9-]*) die "--spec: '$f' is not a feature's name" ;; esac
         # shellcheck disable=SC2012 # (ls of a fixed directory, for a message)
         [ -r "$root/os/features/$f.config" ] ||
@@ -240,6 +242,7 @@ if [ -n "$spec" ]; then
         # has the software key that opens it, and which ships nowhere.)
         [ "$f" != uhid-test ] || [ "$out" = "$root/target/os-fido2" ] ||
             die "--spec: the feature uhid-test (CONFIG_UHID) is for --out target/os-fido2 only, not $out"
+        set -- "$@" "$f"
         { echo "# --spec: $f"; cat "$root/os/features/$f.config"; } >>"$kconfig"
         # (`# modules: state`: its modules go to the state partition, in an image the root pins.)
         ! grep -qx '# modules: state' "$root/os/features/$f.config" || mstate=1
@@ -251,7 +254,7 @@ $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
     # file: all.config has modules, and gpu-amd-phoenix builds the same driver in, so merged the
     # one would be =y and =m by the order of the lines. A spec naming both is refused.)
     # (os/conflicts.sh is the check, and is tested: ci/os-conflicts-test.sh.)
-    sh "$root/os/conflicts.sh" "$root" $(spec_list features) || exit 1
+    sh "$root/os/conflicts.sh" "$root" "$@" || exit 1
     # shellcheck disable=SC2086 # (a list of globs, split on purpose; globbing is off)
     globs=$(printf '%s\n' $globs | LC_ALL=C sort -u)
     for g in $globs; do
@@ -267,7 +270,7 @@ $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
     # modules built are asked again, in assemble).
     if [ -n "$mstate" ]; then
         [ -n "$modules" ] || die "--spec: '# modules: state' is for a kernel with modules (CONFIG_MODULES=y)"
-        ! spec_list features | grep -qx all || die "--spec: '# modules: state' and 'all' do not go together (all keeps its modules in the root)"
+        ! printf '%s\n' "$features" | grep -qx all || die "--spec: '# modules: state' and 'all' do not go together (all keeps its modules in the root)"
         netblk=$(grep -E '^CONFIG_(VIRTIO_(BLK|NET)|BLK_DEV[A-Z0-9_]*|NVME[A-Z0-9_]*|ATA[A-Z0-9_]*|SATA_[A-Z0-9_]*|PATA_[A-Z0-9_]*|SCSI[A-Z0-9_]*|MMC[A-Z0-9_]*|USB_STORAGE|MD[A-Z0-9_]*|DM_[A-Z0-9_]*|EXT4_FS|SQUASHFS[A-Z0-9_]*|NETDEVICES|ETHERNET|NET_VENDOR_[A-Z0-9_]*|E1000E?|IGBV?F?|IGC|IXGBEV?F?|R8169|TIGON3|BNX2X?|MLX[45][A-Z0-9_]*|ATL1[A-Z0-9_]*|ALX|WLAN[A-Z0-9_]*)=m$' "$kconfig" | head -n 1) || true
         [ -z "$netblk" ] || die "--spec: '# modules: state' with a block or network driver as a module ($netblk): the disk and the network come up before the state does"
     fi
@@ -442,7 +445,7 @@ if [ -n "$with_qemu" ]; then
         grep -qxF "$want_on" "$built" || die "vms: the kernel's .config has no $want_on"
     done
 fi
-if [ -n "$spec" ] && spec_list features | grep -qx uhid-test; then
+if [ -n "$spec" ] && printf '%s\n' "$features" | grep -qx uhid-test; then
     grep -qxF 'CONFIG_UHID=y' "$built" || die "the uhid-test kernel's .config has no CONFIG_UHID=y"
 else
     grep -qxF '# CONFIG_UHID is not set' "$built" ||
@@ -531,9 +534,9 @@ if [ -n "$mfw" ]; then
                         echo "$f"
                         [ -h "$f" ] || continue
                         # (A link that leaves the tree stops the build, as the one made above is not made.)
-                        r=$(realpath --relative-to=. "$f")
-                        case $r in .. | ../* | /*) die "a link out of linux-firmware's tree: $f -> $r" ;; esac
-                        echo "$r"
+                        target_path=$(realpath --relative-to=. "$f")
+                        case $target_path in .. | ../* | /*) die "a link out of linux-firmware's tree: $f -> $target_path" ;; esac
+                        echo "$target_path"
                     done
                 done <"$fwlist.named" >"$fwlist.kept"
                 LC_ALL=C sort -u "$fwlist.kept"

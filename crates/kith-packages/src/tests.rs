@@ -601,3 +601,62 @@ fn lookup_finds_a_live_resource_and_is_empty_when_absent() {
     let said = Package::from_files(files).unwrap().render_live(SHOP, &[], &refused);
     assert!(said.unwrap_err().contains("too big"));
 }
+
+#[test]
+fn package_directory_stops_at_the_total_before_decoding_another_template() {
+    let tmp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dir = tmp.join(format!("package-limits-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let templates = dir.join("templates");
+    std::fs::create_dir(&templates).unwrap();
+    let manifest = "name: limits\nversion: 1.0.0\n";
+    for (name, text) in [
+        ("package.yaml", manifest),
+        ("values.yaml", "{}"),
+        ("values.schema.json", "{}"),
+        (NOTES, ""),
+    ] {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.resize(FILE_LIMIT as usize, b' ');
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    // The four regular files fill the byte budget exactly. Empty files still fit.
+    for i in 4..FILES_LIMIT {
+        std::fs::write(templates.join(i.to_string()), []).unwrap();
+    }
+    Package::load(&dir).unwrap();
+    let last = templates.join("4");
+    std::fs::write(&last, [b'a', 0xff]).unwrap();
+    let too_big = Package::load(&dir).unwrap_err();
+    std::fs::write(&last, []).unwrap();
+    std::fs::write(templates.join("extra"), []).unwrap();
+    let too_many = Package::load(&dir).unwrap_err();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(too_big.contains("more than 4194304 bytes"), "{too_big}");
+    assert!(too_many.contains("more than 200 files"), "{too_many}");
+}
+
+#[test]
+fn package_read_stops_after_one_probe_byte() {
+    use std::io::Cursor;
+    for limit in [0, 17, FILE_LIMIT as usize] {
+        let mut input = Cursor::new(vec![b'x'; limit + 64]);
+        let mut left = if limit == FILE_LIMIT as usize {
+            PACKAGE_LIMIT
+        } else {
+            limit
+        };
+        let error = read_package_file(&mut input, &mut left).unwrap_err();
+        assert_eq!(input.position(), limit as u64 + 1);
+        if limit == FILE_LIMIT as usize {
+            assert!(error.contains("bigger than 1048576 bytes"), "{error}");
+        } else {
+            assert!(error.contains("more than 4194304 bytes"), "{error}");
+        }
+    }
+    let mut left = 2;
+    assert_eq!(read_package_file("é".as_bytes(), &mut left).unwrap(), "é");
+    assert_eq!(left, 0);
+    assert!(read_package_file(&[0xff][..], &mut 1).is_err());
+}

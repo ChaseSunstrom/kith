@@ -532,6 +532,23 @@ pub enum Outcome {
 /// after (a mapping that cannot be closed is an error).
 pub type Open<'a> = &'a dyn Fn(&[u8; 64], &mut dyn FnMut(&dyn Disk) -> io::Result<()>) -> io::Result<()>;
 
+/// Where an ext4 superblock's magic is in a partition: the superblock is at 1024, its magic 56 in.
+const EXT4_MAGIC_AT: u64 = 1024 + 0x38;
+
+/// Refuses a partition that is not plain ext4 by its superblock's magic, before a pass that has
+/// not begun writes a byte of it (T-1137 follow-up): nothing is written by the refusal.
+fn plain_ext4(part: &impl Disk) -> io::Result<()> {
+    let mut magic = [0; 2];
+    part.read_at(&mut magic, EXT4_MAGIC_AT)?;
+    if magic == [0x53, 0xEF] {
+        Ok(())
+    } else {
+        Err(bad(
+            "a pass is due, and the state partition is not plain ext4 (no superblock magic): nothing is written",
+        ))
+    }
+}
+
 /// What init does before the state is mounted or opened: decide from the marker, the journal and
 /// the lock record's `key` (the state's, while no other node holds it) whether a pass is due,
 /// and run it over the partition's `total` bytes.
@@ -561,10 +578,15 @@ pub fn at_boot(
         (false, true) => Err(bad(
             "a pass was begun and its marker is gone: the state is part encrypted, and not mounted as either",
         )),
-        (true, _) => {
+        (true, begun_already) => {
             let key = key.and_then(|key| <&[u8; 64]>::try_from(key).ok());
             let key =
                 key.ok_or_else(|| bad("a pass is due, and the lock record holds no key of 64 bytes to do it with"))?;
+            // (A pass not begun starts at the partition's first byte as plain data. A marker that is
+            // written again over a partition already encrypted would encrypt it twice: only plain ext4 goes.)
+            if !begun_already {
+                plain_ext4(part)?;
+            }
             open(key, &mut |mapped| {
                 pass(part, mapped, config, key, (total, CHUNK), &mut *hit)
             })?;
@@ -717,7 +739,7 @@ mod support {
             let (raw, journal) = (make("part", total), make("config", 1 << 20));
             // Random-looking plain data, so that a chunk found anywhere else is found by its start.
             let mut state = 0x2545_F491_4F6C_DD1Du64;
-            let plain: Vec<u8> = (0..total)
+            let mut plain: Vec<u8> = (0..total)
                 .map(|_| {
                     state ^= state << 13;
                     state ^= state >> 7;
@@ -725,6 +747,8 @@ mod support {
                     (state >> 24) as u8
                 })
                 .collect();
+            // (A partition that is ext4 by its superblock's magic, as a state partition is.)
+            plain[EXT4_MAGIC_AT as usize..][..2].copy_from_slice(&[0x53, 0xEF]);
             raw.file.write_all_at(&plain, 0).unwrap();
             Rig {
                 dir,
@@ -1301,6 +1325,39 @@ mod boot {
         assert!(!begun(&rig.journal).unwrap() && forgotten(&rig), "the journal stays");
         // (The next start has nothing to do.)
         assert_eq!(go(&rig).unwrap(), Outcome::Nothing);
+    }
+
+    /// A marked partition that is not plain ext4 is refused before anything is written: the
+    /// marker stays, and the partition and the journal are as they were.
+    #[test]
+    fn a_marked_partition_that_is_not_plain_ext4_is_refused_and_nothing_is_written() {
+        let rig = Rig::new(THREE);
+        rig.raw.write_at(&[0, 0], EXT4_MAGIC_AT).unwrap();
+        rig.raw.sync().unwrap();
+        mark(&rig.journal).unwrap();
+        let before = (rig.raw.on_disk(), rig.journal.on_disk());
+        let why = go(&rig).unwrap_err().to_string();
+        assert!(why.contains("ext4"), "{why}");
+        assert!(before == (rig.raw.on_disk(), rig.journal.on_disk()));
+        assert!(marked(&rig.journal).unwrap());
+    }
+
+    /// A pass that began before the partition stopped being ext4 (its first chunk, which holds
+    /// the magic, is encrypted) still resumes: the check is for a pass not begun.
+    #[test]
+    fn a_begun_pass_resumes_though_the_partition_is_no_longer_ext4() {
+        let rig = Rig::new(THREE);
+        mark(&rig.journal).unwrap();
+        assert!(rig.cut(Point::ChunkDone, 1));
+        rig.crash(Crash::Kept);
+        let at = EXT4_MAGIC_AT as usize;
+        assert_ne!(
+            rig.raw.on_disk()[at..at + 2],
+            [0x53, 0xEF],
+            "the first chunk is encrypted"
+        );
+        assert_eq!(go(&rig).unwrap(), Outcome::Encrypted);
+        rig.assert_encrypted("a resumed pass");
     }
 
     /// A marker and no key (or one that is not a key of 64 bytes) is an error that writes

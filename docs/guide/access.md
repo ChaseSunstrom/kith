@@ -14,7 +14,7 @@ kith identity cert alice --out ~/alice    # on the node the cluster was started 
 writes `alice.crt`, `alice.key` and `ca.crt`, and makes `Identity/alice` if it is not there.
 The key is made on the machine that runs the command: only its public half is sent to the
 node, which signs it, so the node never has `alice.key`. On a cluster that requires signed requests
-whose store format is below 7, that key is refused (the command says so: the format has to be
+whose store format is below 6, that key is refused (the command says so: the format has to be
 raised first), and then
 `kith identity cert alice --node-key` makes the key on the node, as before.
 Then say what she may do:
@@ -325,9 +325,11 @@ that runs `--split` has the socket and no more. Even applied, the serving part s
 network namespace (the host's loopback and abstract `AF_UNIX` sockets stay reachable).
 `docs/adr-privilege.md` says what is done.
 
-`hardened` also stops NodeWorkloads (DaemonSets): turn `host-users` back on to run them. A
-container given a Device, or a mount on a file system that cannot be id-mapped, keeps the node's
-users too, whatever `host-users` says.
+A NodeWorkload (DaemonSet) gets a copy on each matching node whose policy allows its template.
+Its containers keep the node's users, so the scheduler skips `hardened` nodes unless you turn
+`host-users` back on. A container that creates user namespaces also needs `unconfined`.
+A container given a Device, or a mount on a file system that cannot be id-mapped, keeps the
+node's users too, whatever `host-users` says.
 
 What a node refuses is not run there, and the Workload says why. The scheduler reads each Node's
 `status.policy` (`kith get node/NAME -o yaml`): a Workload or Job asking for what a node refuses
