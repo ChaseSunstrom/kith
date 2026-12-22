@@ -3187,6 +3187,8 @@ where
 }
 
 async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body: Value) -> Result<Value, String> {
+    // The store key and the peer URL both use this name as a single path segment.
+    kith_api::check_name(name)?;
     let cluster = shared.cluster.as_ref().ok_or("this node is in no cluster")?;
     // (Asked by a node, this is the node it meant, or nobody is.)
     // (Its mesh address, and its LAN address where `lan_fallback` gives one: read under one lock.)
@@ -4885,6 +4887,23 @@ mod tests {
     /// Another node's keys are asked of that node, as `pass` does, never enrolled here: the
     /// node that is not the one named and does not answer as it is refused, and no touch is
     /// asked at this one. A node that is this one, and is not encrypted, says so.
+    #[tokio::test]
+    async fn at_node_checks_the_node_name_before_looking_up_the_peer() {
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("at-node-name", node(&ca, "a"), &[]).await;
+        // A name is a single resource name both in the store and in the peer URL.
+        for name in ["", "two nodes", "b/c", "b?", "b#"] {
+            let why = at_node(&shared, &Caller::Admin, name, "fido2", json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(why, kith_api::check_name(name).unwrap_err());
+        }
+        let why = at_node(&shared, &Caller::Admin, "rack-1.b", "fido2", json!({}))
+            .await
+            .unwrap_err();
+        assert!(why.contains("not a node known here"), "{why}");
+    }
+
     #[tokio::test]
     async fn key_verb_is_asked_of_the_node_itself() {
         let ca = crate::pki::Ca::create().unwrap();
