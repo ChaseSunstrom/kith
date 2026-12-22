@@ -158,9 +158,13 @@ fn kept(mut backups: Vec<Value>, new: Value, keep: usize) -> (Vec<Value>, Vec<Va
     };
     let (mut kept, mut gone): (Vec<_>, Vec<_>) = backups.into_iter().partition(wanted);
     kept.extend(last);
-    let held = |old: &Value| !old["blob"].is_null() && kept.iter().any(|kept| kept["blob"] == old["blob"]);
-    gone.retain(|old| !held(old));
+    gone.retain(|old| !held(&kept, old));
     (kept, gone)
+}
+
+/// Whether one of `kept` is the same Blob as `old`.
+fn held(kept: &[Value], old: &Value) -> bool {
+    !old["blob"].is_null() && kept.iter().any(|kept| kept["blob"] == old["blob"])
 }
 
 /// When the whole copy was made that the entry `backup` holds the changes since; none if it is whole.
@@ -590,6 +594,31 @@ impl Held {
             Held::Download(file) => file.path(),
         }
     }
+
+    /// The file, if it is the one that was made: the one with the hash its entry says. An older copy,
+    /// or another Backup's under the same passphrase, would restore as well as this one.
+    async fn that_was_made(self, entry: &Value) -> Result<Held, String> {
+        let Some(made) = entry["blob"].as_str().or(entry["hash"].as_str()) else {
+            // (An object an older kithd sent: nothing says which bytes it was.)
+            return Ok(self);
+        };
+        let name = match &self {
+            Held::Download(file) => file.name(),
+            Held::Blob(path) => {
+                let path = path.clone();
+                let read = tokio::task::spawn_blocking(move || crate::blobs::name_of(&path)).await;
+                read.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?
+            }
+        };
+        match name == made {
+            true => Ok(self),
+            false => Err(format!(
+                "the file of the backup made at {} is not the one that was made then: it was changed, or another is in \
+                 its place",
+                entry["at"]
+            )),
+        }
+    }
 }
 
 /// The object `object` of `bucket` downloaded into `blobs`: of a volume of at most `cap` bytes.
@@ -946,7 +975,7 @@ fn bucket(shared: &Shared, namespace: &str, s3: &S3) -> Result<Bucket, String> {
             .cluster
             .as_ref()
             .map(|cluster| crate::mesh::prefix(&cluster.me.ca)),
-        anywhere: false,
+        anywhere: cfg!(test),
     })
 }
 
@@ -1231,7 +1260,7 @@ where
 }
 
 /// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
-/// refused before any PUT is sent.
+/// refused before any PUT is sent. The tag the bucket gave the object, if it gives them.
 async fn upload(
     bucket: &Bucket,
     blobs: &Path,
@@ -1239,21 +1268,63 @@ async fn upload(
     object: &str,
     size: u64,
     limit: Option<u64>,
-) -> Result<(), Refused> {
+) -> Result<Option<String>, Refused> {
     if let Some(why) = too_big_for_one_put(size, limit) {
         return Err(Refused { why, oversize: true });
     }
     let file = std::fs::File::open(blobs.join(blob)).map_err(|e| e.to_string())?;
     let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
-    s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
-    Ok(())
+    let answer = s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
+    Ok(tag_of(&answer))
 }
 
-/// `backups` without the entries that cannot be restored, as the store no longer has a Blob they
-/// need: they must not take a place from one that can.
-fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> Vec<Value> {
-    let can = |entry: &&Value| can_restore(store, namespace, &backups, entry);
-    backups.iter().filter(can).cloned().collect()
+/// The tag of an object: the bucket gives another to other bytes.
+fn tag_of(answer: &reqwest::Response) -> Option<String> {
+    let tag = answer.headers().get(reqwest::header::ETAG)?.to_str().ok()?;
+    (!tag.is_empty() && tag.len() <= 200).then(|| tag.to_string())
+}
+
+/// Whether the file of `entry` is where it was put, with the bytes that were put there. A Blob's are
+/// read: its name is their hash. The bucket is asked how long its object is and for its tag, which
+/// is noted when it is sent; from a bucket that gives no tags the object is read.
+async fn is_there(shared: &Shared, namespace: &str, bucket: Option<&Bucket>, entry: &Value) -> Result<(), String> {
+    let (blobs, size) = (crate::blobs::dir(shared), entry["size"].as_u64().unwrap_or_default());
+    if let Some(blob) = entry["blob"].as_str() {
+        let file = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
+        return Held::Blob(file).that_was_made(entry).await.map(drop);
+    }
+    let (Some(bucket), Some(object)) = (bucket, entry["object"].as_str()) else {
+        return Err("it is in no place that is known".to_string());
+    };
+    if entry["hash"].is_null() {
+        return Err("it was sent by an older kithd, which noted no hash of it".to_string());
+    }
+    let seen = s3(bucket, reqwest::Method::HEAD, object, None).await?;
+    let length = seen.headers().get(reqwest::header::CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    if length != Some(size) {
+        return Err(format!(
+            "the bucket has {} bytes for {object}, not the {size} it was sent",
+            length.map_or("no number of".to_string(), |length| length.to_string())
+        ));
+    }
+    match (entry["tag"].as_str(), tag_of(&seen)) {
+        (Some(sent), Some(now)) if sent == now => Ok(()),
+        (Some(_), Some(_)) => Err(format!(
+            "{object} in the bucket is not what was sent: its tag is another"
+        )),
+        _ => {
+            let file = download(bucket, object, &blobs, size).await?;
+            file.that_was_made(entry).await.map(drop)
+        }
+    }
+}
+
+/// `backups`, and apart from them the entries that cannot be restored, as the store no longer has a
+/// Blob they need: they must not take a place from one that can.
+fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let can = |entry: &Value| can_restore(store, namespace, &backups, entry);
+    backups.iter().cloned().partition(can)
 }
 
 /// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
@@ -1284,6 +1355,12 @@ fn passphrases(store: &Store, namespace: &str, spec: &BackupSpec) -> Result<(Vec
             crate::age::SHORTEST
         ));
     }
+    if first.chars().any(char::is_control) {
+        return Err(format!(
+            "{key}: the passphrase has a line end or another character nobody can type, so `age -d` could not be given \
+             it: write it on one line, in quotes"
+        ));
+    }
     let older = secret
         .data
         .iter()
@@ -1296,13 +1373,16 @@ fn passphrases(store: &Store, namespace: &str, spec: &BackupSpec) -> Result<(Vec
 /// Where this node keeps the pieces of the last whole archive of each incremental Backup.
 const PIECES: &str = "backup-pieces";
 
-/// The archive that the changes of `job` are kept against: the last whole one, if it went where
-/// this one goes. (`backups`: those that can be restored.)
-fn against(backups: &[Value], spec: &BackupSpec) -> Option<u64> {
+/// How long changes are kept against one whole copy: all of them are lost with it.
+const WHOLE_AGAIN: u64 = 30 * 86_400;
+
+/// The archive that the changes of a backup made `now` are kept against: the last whole one, if it
+/// went where this one goes and is not too old. (`backups`: those that can be restored.)
+fn against<'a>(backups: &'a [Value], spec: &BackupSpec, now: u64) -> Option<(u64, &'a Value)> {
     let whole = backups.iter().rev().find(|entry| made_since(entry).is_none())?;
-    whole["at"]
-        .as_u64()
-        .filter(|_| whole["object"].is_string() == spec.s3.is_some())
+    let at = whole["at"].as_u64()?;
+    let fits = whole["object"].is_string() == spec.s3.is_some() && now.saturating_sub(at) < WHOLE_AGAIN;
+    fits.then_some((at, whole))
 }
 
 /// What the list of the pieces of the archive made `at` is kept under: with the Secret it was
@@ -1347,11 +1427,11 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         .as_ref()
         .map(|s3| bucket(shared, &job.namespace, s3))
         .transpose()?;
-    let (secrets, under, base) = {
+    let (secrets, under, there) = {
         let held = shared.store.lock().expect("a handler panicked holding the store");
         let (secrets, under) = passphrases(&held.store, &job.namespace, &job.spec)?;
-        let there = restorable(&held.store, &job.namespace, job.backups.clone());
-        (secrets, under, against(&there, &job.spec))
+        let (there, _) = restorable(&held.store, &job.namespace, job.backups.clone());
+        (secrets, under, there)
     };
     let from = crate::root_part::volume(state, &job.dir)?;
     let blobs = crate::blobs::dir(shared);
@@ -1360,8 +1440,20 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     let list = state.join(PIECES).join(&job.namespace).join(&job.name);
     let incremental = job.spec.incremental == Some(true) && !job.dir.encrypted;
     let spec = job.spec.clone();
+    let whole = against(&there, &spec, at).filter(|_| incremental);
+    let mut known = whole.and_then(|(at, _)| crate::delta::recall(&list, &pieces_name(at, &under, &spec)));
+    // (What changed is worth nothing without the whole copy, and a bucket's own rules may have
+    // taken that away: it is looked for before anything is made against it.)
+    let mut why_whole = None;
+    if let (Some((at, whole)), Some(_)) = (whole, &known)
+        && let Err(why) = is_there(shared, &job.namespace, bucket.as_ref(), whole).await
+    {
+        let why = format!("made whole, as the last whole copy (made at {at}) cannot be relied on: {why}");
+        eprintln!("kithd: backup {}: {why}", job.key);
+        (known, why_whole) = (None, Some(why));
+    }
     let archived = tokio::task::spawn_blocking(move || {
-        let since = incremental.then(|| crate::delta::recall(&list, &pieces_name(base?, &under, &spec)));
+        let since = incremental.then_some(known);
         let made = file::make(from.held(), &into, secrets.first().map(String::as_str), since)?;
         // (Before the store lists the archive: one it never lists is no archive to make another against.)
         if incremental && !made.partial {
@@ -1375,13 +1467,16 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     });
     let made = archived.await.map_err(|e| e.to_string())??;
     let (blob, size) = (made.blob, made.size);
-    let since = base.filter(|_| made.partial);
+    let since = whole.map(|(at, _)| at).filter(|_| made.partial);
     let said = |mut entry: Value| {
         if let Some(since) = since {
             entry["since"] = since.into();
         }
         if job.spec.encrypted_with.is_some() {
             entry["encrypted"] = true.into();
+        }
+        if let Some(why) = &why_whole {
+            entry["message"] = why.as_str().into();
         }
         entry
     };
@@ -1404,7 +1499,11 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         .await?;
         let mut entry = said(json!({ "at": at, "size": size, "blob": blob }));
         if !refused.is_empty() {
-            entry["message"] = crate::blobs::copies_message(&refused);
+            let copies = crate::blobs::copies_message(&refused);
+            entry["message"] = match (&why_whole, copies.as_str()) {
+                (Some(why), Some(copies)) => format!("{why}; {copies}").into(),
+                _ => copies,
+            };
         }
         return Ok(entry);
     };
@@ -1419,8 +1518,16 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         if job.spec.encrypted_with.is_some() { ".age" } else { "" }
     );
     let limit = single_put_limit(&bucket.endpoint);
-    upload(&bucket, &blobs, &blob, &object, size, limit).await?;
-    Ok(said(json!({ "at": at, "size": size, "object": object })))
+    let tag = upload(&bucket, &blobs, &blob, &object, size, limit).await?;
+    let mut entry = said(json!({ "at": at, "size": size, "object": object, "hash": blob }));
+    if let Some(tag) = tag {
+        entry["tag"] = tag.into();
+    }
+    if since.is_some() {
+        let there = is_there(shared, &job.namespace, Some(&bucket), &entry).await;
+        there.map_err(|why| format!("what changed was sent, and is not in the bucket as it was sent: {why}"))?;
+    }
+    Ok(entry)
 }
 
 /// Does a Backup or an Image of `namespace` other than `but` still list `blob`? (The same
@@ -1509,12 +1616,14 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
                     // (An entry whose Blob is gone cannot be restored: it takes no place from one that can.)
-                    let backups = {
+                    let (backups, lost) = {
                         let held = shared.store.lock().expect("a handler panicked holding the store");
                         restorable(&held.store, &job.namespace, std::mem::take(&mut job.backups))
                     };
                     let (kept, gone) = kept(backups, new, keep);
+                    // (What is left of those that cannot be restored goes too: nothing lists it from now on.)
                     remove = gone;
+                    remove.extend(lost.into_iter().filter(|old| !held(&kept, old)));
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
                     made_fields(kept, job.oversize)
                 }
@@ -1722,7 +1831,7 @@ pub async fn restore(
         let fetch = |entry: Value| {
             let (shared, namespace, spec, blobs) = (&shared, &namespace, &spec, &blobs);
             async move {
-                let file = match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
+                let file: Held = match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
                     (Some(blob), _, _) => {
                         let blob = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
                         Held::Blob(blob)
@@ -1732,7 +1841,7 @@ pub async fn restore(
                     }
                     _ => return Err("the backup says neither which blob nor which object it is".to_string()),
                 };
-                Ok((file, entry["encrypted"] == true))
+                Ok((file.that_was_made(&entry).await?, entry["encrypted"] == true))
             }
         };
         let base = match &whole {
@@ -2149,7 +2258,7 @@ mod tests {
             json!({ "at": 1, "blob": "x", "size": 1 }),
             json!({ "at": 2, "blob": "gone", "size": 1 }),
         ];
-        let live = restorable(&store, "default", entries);
+        let (live, _) = restorable(&store, "default", entries);
         let (now_kept, gone) = kept(live, json!({ "at": 3, "blob": "y", "size": 1 }), 2);
         let ats: Vec<u64> = now_kept.iter().map(|e| e["at"].as_u64().unwrap()).collect();
         assert_eq!(ats, [1, 3]);
@@ -2549,21 +2658,35 @@ mod tests {
                     || header("authorization")
                         != authorization(method.as_str(), uri.path(), &signed, &payload, &date, &bucket)
                 {
-                    return (StatusCode::FORBIDDEN, Vec::new());
+                    return (StatusCode::FORBIDDEN, HeaderMap::new(), Vec::new());
                 }
+                // (A bucket gives an object a tag, another to other bytes: this one, but in `untagged`.)
+                let told = |bytes: &[u8]| {
+                    let mut told = HeaderMap::new();
+                    if !uri.path().starts_with("/untagged/") {
+                        told.insert("etag", format!("\"{}\"", blake3::hash(bytes)).parse().unwrap());
+                    }
+                    told
+                };
                 let mut objects = objects.lock().unwrap();
                 match method {
-                    Method::PUT => drop(objects.insert(uri.path().to_string(), body.to_vec())),
+                    Method::PUT => {
+                        objects.insert(uri.path().to_string(), body.to_vec());
+                        return (StatusCode::OK, told(&body), Vec::new());
+                    }
                     Method::DELETE => drop(objects.remove(uri.path())),
                     _ => {
-                        return objects
-                            .get(uri.path())
-                            .map_or((StatusCode::NOT_FOUND, Vec::new()), |found| {
-                                (StatusCode::OK, found.clone())
-                            });
+                        return objects.get(uri.path()).map_or(
+                            (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+                            |found| {
+                                let mut told = told(found);
+                                told.insert("content-length", found.len().into());
+                                (StatusCode::OK, told, found.clone())
+                            },
+                        );
                     }
                 }
-                (StatusCode::OK, Vec::new())
+                (StatusCode::OK, HeaderMap::new(), Vec::new())
             }
         };
         let app = axum::Router::new()
@@ -3280,6 +3403,7 @@ mod tests {
     #[tokio::test]
     async fn an_incremental_encrypted_backup_is_made_listed_and_restored() {
         let (shared, _dir) = crate::blobs::shared_with_blobs("backup-incremental", &[]).await;
+        shared.write_at(Command::MarkFields).await.unwrap();
         let state = shared.logs.parent().unwrap().to_path_buf();
         let me = shared.members.me().to_string();
         let applied = |resources: Value| {
@@ -3329,7 +3453,7 @@ mod tests {
             let job = jobs.pop().expect("one is due");
             assert!(jobs.is_empty());
             let new = make(&shared, &state, &job, at).await.unwrap();
-            let there = restorable(&shared.store.lock().unwrap().store, "default", job.backups.clone());
+            let (there, _) = restorable(&shared.store.lock().unwrap().store, "default", job.backups.clone());
             let (kept, gone) = kept(there, new, job.spec.keep.unwrap() as usize);
             let fields = made_fields(kept, false).as_object().unwrap().clone();
             let statuses = vec![(key.to_string(), fields)];
@@ -3410,8 +3534,10 @@ mod tests {
         let blob = entries[0]["blob"].as_str().unwrap();
         let key = format!("Blob/default/{blob}");
         shared.submit_node(Command::Delete { key }).await.unwrap();
-        let live = restorable(&shared.store.lock().unwrap().store, "default", entries);
-        assert_eq!(live.len(), 1);
+        let (live, lost) = restorable(&shared.store.lock().unwrap().store, "default", entries);
+        // (The Blob of what changed is still there: it is given out to be let go of.)
+        assert_eq!((live.len(), lost.len()), (1, 2));
+        assert!(lost[1]["since"].is_u64() && lost[1]["blob"].is_string());
         assert!(restore(Some(3 * day)).await.is_err());
         // The list of pieces is this Backup's, for as long as it is an incremental one here.
         let lists = pieces_kept(&shared.store.lock().unwrap().store, &state, &me);
@@ -3445,6 +3571,9 @@ mod tests {
                 .unwrap_err()
                 .contains("20 characters")
         );
+        // (What YAML's `|` makes of a line: nobody could give it to `age -d`.)
+        let said_so = said(json!({ "passphrase": "correct horse battery staple\n" })).unwrap_err();
+        assert!(said_so.contains("a line end"), "{said_so}");
         let long = "correct horse battery staple";
         let (all, under) = said(json!({ "a": "other", "passphrase-old": "short", "passphrase": long })).unwrap();
         assert_eq!(all, [long, "short"]);
@@ -3472,6 +3601,173 @@ mod tests {
         ] {
             assert_ne!(first, other);
         }
+    }
+
+    /// Changes are not kept against one whole copy for ever: all of them would be lost with it.
+    #[test]
+    fn a_backup_is_whole_again_after_thirty_days() {
+        let spec: BackupSpec = serde_json::from_value(json!({ "volume": "data", "every": "1h" })).unwrap();
+        let there = [
+            json!({ "at": 1000, "blob": "a" }),
+            json!({ "at": 2000, "blob": "b", "since": 1000 }),
+        ];
+        let day = 86_400;
+        assert_eq!(
+            against(&there, &spec, 1000 + 30 * day - 1).map(|(at, _)| at),
+            Some(1000)
+        );
+        assert_eq!(against(&there, &spec, 1000 + 30 * day), None);
+    }
+
+    /// The whole way by a bucket, encrypted: what changed is said to be kept only while the whole copy it
+    /// needs is there as it was sent; and a restore takes the very files that were made, not others that
+    /// open as well.
+    #[tokio::test]
+    async fn an_incremental_backup_in_a_bucket_leans_on_a_whole_copy_that_is_there() {
+        for name in ["examplebucket", "untagged"] {
+            let (bucket, objects) = fake_s3().await;
+            let (shared, _dir) = crate::blobs::shared_with_blobs(&format!("backup-{name}"), &[]).await;
+            let state = shared.logs.parent().unwrap().to_path_buf();
+            let me = shared.members.me().to_string();
+            let resource = |kind: &str, name: &str, spec: Value| -> kith_api::Resource {
+                serde_json::from_value(json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                    "metadata": { "name": name, "namespace": "default" }, "spec": spec }))
+                .unwrap()
+            };
+            let volume = {
+                let mut held = shared.store.lock().unwrap();
+                let s3 = json!({ "endpoint": bucket.endpoint, "bucket": name, "secret": "keys" });
+                for resource in [
+                    resource("Volume", "data", json!({ "node": me, "path": "data" })),
+                    resource("Volume", "spare", json!({ "node": me, "path": "spare" })),
+                    resource(
+                        "Secret",
+                        "sealed",
+                        json!({ "data": { "passphrase": "one passphrase for all of them" } }),
+                    ),
+                    resource(
+                        "Secret",
+                        "keys",
+                        json!({ "data": { "accessKey": bucket.access, "secretKey": bucket.secret } }),
+                    ),
+                    // (Put, not applied: the bucket of a test is on this machine, and speaks plain HTTP.)
+                    resource(
+                        "Backup",
+                        "nightly",
+                        json!({ "volume": "data", "every": "24h", "keep": 9, "s3": s3,
+                                                          "incremental": true, "encryptedWith": "sealed" }),
+                    ),
+                ] {
+                    held.store.put(resource);
+                }
+                crate::volumes::dir(&held.store, "default", "data").unwrap()
+            };
+            let files = crate::root_part::volume(&state, &volume).unwrap();
+            let mut noise = vec![0; 8 << 20];
+            blake3::Hasher::new().finalize_xof().fill(&mut noise);
+            std::fs::write(files.held().join("big"), &noise).unwrap();
+            let key = "Backup/default/nightly";
+            let day = 86_400;
+            let round = async |at: u64| {
+                std::fs::write(files.held().join("note"), at.to_string()).unwrap();
+                let job = due_after(&shared.store.lock().unwrap().store, &me, 0, at)
+                    .pop()
+                    .expect("one is due");
+                let new = make(&shared, &state, &job, at).await.unwrap();
+                let (kept, _) = kept(job.backups.clone(), new.clone(), 9);
+                let statuses = vec![(key.to_string(), made_fields(kept, false).as_object().unwrap().clone())];
+                shared.submit(Command::Patch { statuses }).await.unwrap();
+                new
+            };
+            let restore = async |at: u64| {
+                let path = RestorePath {
+                    namespace: "default".into(),
+                    name: "nightly".into(),
+                    into: Some("spare".into()),
+                };
+                let which = Restore {
+                    at: Some(at),
+                    replace: true,
+                    into: None,
+                };
+                let done = super::restore(
+                    State(shared.clone()),
+                    Extension(Caller::Admin),
+                    UrlPath(path),
+                    Query(which),
+                );
+                let done = done.await.map(drop).map_err(|e| match e {
+                    ApiError::Store(e) => e.to_string(),
+                    _ => "another error".into(),
+                });
+                let spare = crate::volumes::dir(&shared.store.lock().unwrap().store, "default", "spare").unwrap();
+                let there = crate::root_part::volume(&state, &spare).unwrap();
+                done.map(|()| {
+                    assert!(std::fs::read(there.held().join("big")).unwrap() == noise);
+                    std::fs::read_to_string(there.held().join("note")).unwrap()
+                })
+            };
+            let object = |entry: &Value| format!("/{name}/{}", entry["object"].as_str().unwrap());
+            let (first, second, third) = (round(day).await, round(2 * day).await, round(3 * day).await);
+            assert_eq!(
+                (made_since(&first), made_since(&second), made_since(&third)),
+                (None, Some(day), Some(day))
+            );
+            assert!(object(&second).ends_with(".tar.changes.age"), "{second}");
+            assert_eq!(first["tag"].is_string(), name != "untagged");
+            for at in [day, 2 * day, 3 * day] {
+                assert_eq!(restore(at).await, Ok(at.to_string()), "{name}");
+            }
+            // Two copies change places. Each opens with the passphrase, and is refused as the other.
+            let exchange = |a: &str, b: &str| {
+                let mut objects = objects.lock().unwrap();
+                let (one, other) = (objects[a].clone(), objects[b].clone());
+                objects.insert(a.into(), other);
+                objects.insert(b.into(), one);
+            };
+            exchange(&object(&second), &object(&third));
+            let said = restore(3 * day).await.unwrap_err();
+            assert!(said.contains("is not the one that was made then"), "{said}");
+            exchange(&object(&second), &object(&third));
+            assert!(restore(3 * day).await.is_ok());
+            // Another file of the same length in the place of the whole copy, and then none at all, as a
+            // bucket's own rules may do: each time the next backup is whole, says why, and needs no other.
+            let whole = objects.lock().unwrap()[&object(&first)].clone();
+            let mut other = whole.clone();
+            *other.last_mut().unwrap() ^= 1;
+            objects.lock().unwrap().insert(object(&first), other);
+            let fourth = round(4 * day).await;
+            assert_eq!(made_since(&fourth), None);
+            let why = fourth["message"].as_str().unwrap();
+            assert!(
+                why.contains("made whole, as the last whole copy (made at 86400)"),
+                "{why}"
+            );
+            assert_eq!(made_since(&round(5 * day).await), Some(4 * day));
+            objects.lock().unwrap().remove(&object(&fourth));
+            let sixth = round(6 * day).await;
+            assert!(
+                made_since(&sixth).is_none() && sixth["message"].as_str().unwrap().contains("404"),
+                "{sixth}"
+            );
+            assert_eq!(restore(6 * day).await, Ok((6 * day).to_string()));
+            assert!(restore(5 * day).await.is_err());
+        }
+    }
+
+    /// The cluster's own store: a whole copy whose bytes rotted on the disk is not leaned on either.
+    #[tokio::test]
+    async fn an_incremental_backup_reads_the_whole_copy_it_leans_on() {
+        let bytes = blake3::hash(b"whole").to_hex()[..62].to_string();
+        let (shared, _dir) = crate::blobs::shared_with_blobs("backup-rot", &[(&bytes, crate::blobs::BACKUP)]).await;
+        let file = crate::blobs::dir(&shared).join(&bytes);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let entry = json!({ "at": 1, "size": 5, "blob": bytes });
+        std::fs::write(&file, "whole").unwrap();
+        assert_eq!(is_there(&shared, "default", None, &entry).await, Ok(()));
+        std::fs::write(&file, "whol?").unwrap();
+        let said = is_there(&shared, "default", None, &entry).await.unwrap_err();
+        assert!(said.contains("is not the one that was made then"), "{said}");
     }
 
     /// A whole copy goes once no kept one was made against it, and not before.

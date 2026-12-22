@@ -61,6 +61,13 @@ pub fn named(name: &str) -> bool {
     name.len() == 62 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The name of the bytes in the file at `path`.
+pub(crate) fn name_of(path: &Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().to_hex()[..62].to_string())
+}
+
 /// Bytes on their way into the store: they get their name when all of them are there.
 pub struct Incoming {
     file: std::fs::File,
