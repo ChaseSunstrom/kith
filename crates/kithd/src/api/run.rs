@@ -656,16 +656,26 @@ pub(crate) mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
-    /// The python3 the stand-in runs under: the first on PATH that is not beside a `fence.py`. Sampo's
-    /// write fence is such a shim, and it runs its interpreter in a PID namespace of its own, where
-    /// the `$$` the app reports is not a pid the test can look up (`/proc/<pid>` was kthreadd's).
+    /// The interpreter the stand-in runs under: what the `python3` on PATH says it is, resolved. A
+    /// python3 on PATH may be a wrapper; one that answers with itself falls back to /usr/bin/python3.
     pub(crate) fn real_python3() -> std::path::PathBuf {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path)
-            .filter(|dir| !dir.join("fence.py").exists())
+        let first = std::env::split_paths(&path)
             .map(|dir| dir.join("python3"))
             .find(|python| python.is_file())
-            .unwrap_or_else(|| "/usr/bin/python3".into())
+            .and_then(|python| std::fs::canonicalize(python).ok());
+        let asked = std::process::Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|text| std::fs::canonicalize(text.trim()).ok());
+        let fallback = std::path::Path::new("/usr/bin/python3");
+        match asked {
+            Some(python) if Some(&python) != first.as_ref() => python,
+            _ if fallback.is_file() => fallback.into(),
+            _ => first.unwrap_or_else(|| "python3".into()),
+        }
     }
 
     /// What waypipe would be: `--socket S server -- APP…` joins APP's input and output
