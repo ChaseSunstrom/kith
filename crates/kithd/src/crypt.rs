@@ -145,6 +145,9 @@ pub struct Record {
     /// [`FIDO2_KEYS`]; docs/adr-fido2.md section 4).
     fido2: Vec<Fido2>,
     peers: Vec<String>,
+    /// The lines a later kithd wrote that this one does not know, as they were: kept and written
+    /// back, so that a rewrite by this kithd does not drop what a newer one needs.
+    unknown: Vec<String>,
 }
 
 /// How many `fido2:` lines a record holds: two keys, so a lost one does not lock the node
@@ -503,8 +506,10 @@ impl Record {
             let (sum, rest) = summed.split_once('\n')?;
             (unhex(sum)?[..] == *digest::digest(&digest::SHA256, rest.as_bytes()).as_ref()).then_some(())?;
         }
-        let mut lines = text.lines();
-        (lines.next()? == FIRST).then_some(())?;
+        // (The sum's line, checked above, is the second one when there is a sum: it is no line of the record.)
+        let summed = text.lines().nth(1).is_some_and(|line| line.starts_with("sum: "));
+        let mut lines = text.lines().skip(if summed { 2 } else { 1 });
+        (text.lines().next()? == FIRST).then_some(())?;
         let mut record = Record::default();
         for line in lines {
             // (A seal line cut to its bare name is an unreadable one, not a damaged record.)
@@ -576,8 +581,8 @@ impl Record {
                 "duress" => record.duress = unhex(value).filter(|key| key.len() == 32),
                 "duress-all" => record.duress_all = unhex(value).filter(|key| key.len() == 32),
                 "peers" => record.peers = value.split_whitespace().map(str::to_string).collect(),
-                // (A line of a later kithd's.)
-                _ => {}
+                // (A line of a later kithd's: kept as it is, and written back as it is.)
+                _ => record.unknown.push(line.to_string()),
             }
         }
         (record.secret.len() == 32).then_some(record)
@@ -619,6 +624,11 @@ impl Record {
             if let Some(key) = key {
                 text += &format!("{name}: {}\n", hex(key));
             }
+        }
+        // (Before the peers, which are the lines trimmed first to fit: these are not.)
+        for line in &self.unknown {
+            text += line;
+            text += "\n";
         }
         // (Last, with as many whole peers as fit the room and its ending zero: the rest are
         // left out, as a node finds its peers again.)
@@ -884,6 +894,7 @@ fn sealed_record(key: &[u8; 64], secret: &[u8; 32], recovery: &[u8; 16]) -> Reco
         next: None,
         pin_next: None,
         peers: Vec::new(),
+        unknown: Vec::new(),
         seen: false,
         duress: None,
         duress_all: None,
@@ -4944,6 +4955,7 @@ mod tests {
             next: Some(vec![4; 20]),
             pin_next: Some(vec![5; 20]),
             peers: vec!["10.0.0.1:7443".into(), "[fd00::2]:7443".into()],
+            unknown: Vec::new(),
         };
         // A tpm-pin: that cannot be read counts as there, and asks no PIN; the rest is read.
         let unread = b"kith-lock v1\nsecret: 0707070707070707070707070707070707070707070707070707070707070707\ntpm-pin: 00 zz\nduress: 0606\n"; // pragma: allowlist secret
@@ -5769,6 +5781,7 @@ mod fido2_fixture {
             pin_next: Some(vec![5; 200]),
             fido2: Vec::new(),
             peers: (0..40).map(|n| format!("10.0.{n}.1:7443")).collect(),
+            unknown: Vec::new(),
         }
     }
 
@@ -7210,5 +7223,29 @@ mod key_dup {
             "{refused}"
         );
         assert_eq!(Record::read(&path).unwrap().unwrap(), record);
+    }
+}
+
+/// A lock record a later kithd wrote, with a line this one does not know: what this one writes
+/// back keeps that line as it was, under a sum that still verifies.
+#[cfg(test)]
+mod unknown_lines {
+    use super::*;
+
+    #[test]
+    fn a_line_this_kithd_does_not_know_is_written_back_as_it_was() {
+        let rest = format!(
+            "secret: {}\nrecovery: {}\nfuture-seal: 0a1b2c\n",
+            hex(&[7; 32]),
+            hex(&[1; 16])
+        );
+        let sum = digest::digest(&digest::SHA256, rest.as_bytes());
+        let later = format!("{FIRST}\nsum: {}\n{rest}", hex(sum.as_ref()));
+        let mut record = Record::parse(later.as_bytes()).expect("a later record is read");
+        assert_eq!(record.key, None, "a line it does not know opens nothing");
+        record.seen = true;
+        let written = record.text();
+        assert!(written.contains("\nfuture-seal: 0a1b2c\n"), "{written}");
+        assert!(Record::parse(written.as_bytes()).is_some(), "the sum does not verify");
     }
 }
