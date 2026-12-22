@@ -2896,6 +2896,57 @@ pub(crate) mod pinned_peer {
     }
 
     #[tokio::test]
+    async fn a_lease_report_that_already_matches_the_leader_does_not_extend_the_log() {
+        let ca = pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let (pa, pb) = (pki::print_of(&a.cert).unwrap(), pki::print_of(&b.cert).unwrap());
+        let leader = shared_of("lease-noop-a", Cluster::new(a.clone(), Some(ca)).unwrap(), &[]).await;
+        let home = serving(leader.clone(), &a).await;
+        let old = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
+        let next = SocketAddr::from((old.ip(), old.port() + 1));
+        for (name, address, pin) in [("a", home.clone(), &pa), ("b", old.to_string(), &pb)] {
+            register(
+                &leader,
+                name,
+                &address,
+                kith_store::node_id(name),
+                pin,
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        leader.write_at(Command::MarkRegistration).await.unwrap();
+        let other = shared_with("lease-noop-b", b, &[at("a", &home, Some(pa))]).await;
+        {
+            let mut state = other.store.lock().unwrap();
+            state.store.check();
+            let mut status = state.store.get("Node/a").unwrap().status.clone().unwrap();
+            status["raftId"] = kith_store::node_id("a").to_string().into();
+            state.store.set_status("Node/a", Some(status)).unwrap();
+        }
+        let last = || leader.raft.metrics().borrow().last_log_index.unwrap();
+        let before = last();
+        leader
+            .report_endpoint("address", home.parse().unwrap(), 0)
+            .await
+            .unwrap();
+        let local = last();
+        other.report_endpoint("address", old, 0).await.unwrap();
+        let remote = last();
+        other.report_endpoint("address", next, 0).await.unwrap();
+        let moved = last();
+        other.report_endpoint("address", next, 0).await.unwrap();
+        assert_eq!(local, before, "the leader repeated its own address");
+        assert_eq!(remote, before, "a returning member repeated its address");
+        assert_eq!(moved, before + 1, "the new address must commit once");
+        assert_eq!(last(), moved, "a repeated report after a move");
+        let state = leader.store.lock().unwrap();
+        let status = state.store.get("Node/b").unwrap().status.as_ref().unwrap();
+        assert_eq!(endpoint(status), Some(("address", next)));
+    }
+
+    #[tokio::test]
     async fn a_lease_report_tries_another_peer_until_the_log_confirms_it() {
         let ca = pki::Ca::create().unwrap();
         let (a, b, c) = (node(&ca, "a"), node(&ca, "b"), node(&ca, "c"));

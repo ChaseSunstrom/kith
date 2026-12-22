@@ -975,6 +975,9 @@ async fn write(
         let done = tokio::spawn(access_sign::within(signed, async move {
             let turn = shared.turn(&command, who.as_ref()).await?;
             let proposed = shared.proposal(command).map_err(Error::Invalid)?;
+            if who.is_none() {
+                shared.check_endpoint_report(&proposed).await?;
+            }
             let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(proposed)).await;
             drop(turn);
             Ok(match written {
@@ -1432,6 +1435,9 @@ impl Shared {
             };
             let turn = self.turn(&command, who).await?;
             let proposed = self.proposal(entry.clone()).map_err(Error::Invalid)?;
+            if HERE.try_with(|_| ()).is_ok() && OWN.try_with(|_| ()).is_ok() {
+                self.check_endpoint_report(&proposed).await?;
+            }
             let written = tokio::time::timeout(PATIENCE, self.raft.client_write(proposed)).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
@@ -1538,11 +1544,62 @@ impl Shared {
                 };
                 match result {
                     Err(Error::Conflict(why)) if why == OTHER_ENDPOINT => reason = Error::Conflict(why),
+                    Err(Error::Conflict(why)) if why == CURRENT_ENDPOINT => return Ok(()),
                     other => return other,
                 }
             }
         }
         Err(reason)
+    }
+
+    /// Called under the endpoint turn, after proposal checks. A stale
+    /// replica may agree with the report even though the leader does not.
+    /// Only a quorum-confirmed read can answer in place of a write.
+    async fn check_endpoint_report(&self, proposal: &Command) -> Result<(), Error> {
+        let command = match proposal {
+            Command::Signed { command, .. } => command.as_ref(),
+            plain => plain,
+        };
+        let Command::Patch { statuses } = command else {
+            return Ok(());
+        };
+        let [(node, patch)] = statuses.as_slice() else {
+            return Ok(());
+        };
+        if patch.len() != 1
+            || !node.starts_with("Node/")
+            || !(patch.contains_key("address") || patch.contains_key("lan"))
+        {
+            return Ok(());
+        }
+        let matches = |store: &kith_api::store::Store| {
+            let Some(status) = store.get(node).and_then(|resource| resource.status.as_ref()) else {
+                return false;
+            };
+            crate::cluster::endpoint(status).is_some_and(|(field, _)| patch.get(field) == status.get(field))
+        };
+        if !matches(&self.store.lock().expect("nothing panics holding the store").store) {
+            return Ok(());
+        }
+        if !matches!(
+            tokio::time::timeout(PATIENCE, self.raft.ensure_linearizable()).await,
+            Ok(Ok(_))
+        ) {
+            // Fall through to the normal write, including leader redirection.
+            return Ok(());
+        }
+        let Some(cluster) = &self.cluster else { return Ok(()) };
+        let id = pki::fingerprint(&cluster.me.ca).map_err(Error::Invalid)?;
+        let leader = self.raft.metrics().borrow().id;
+        let state = self.store.lock().expect("nothing panics holding the store");
+        if matches(&state.store) {
+            // Forwarded entries can defer admission until apply. Check
+            // even those here. A conflict consumes no signature and makes
+            // no claim that a new entry committed or a nonce was taken.
+            access_sign::admit(&state.store, &id, proposal, leader).map_err(Error::Invalid)?;
+            return Err(Error::Conflict(CURRENT_ENDPOINT.into()));
+        }
+        Ok(())
     }
 
     async fn send_endpoint(
@@ -1790,6 +1847,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
     }
 }
 
+const CURRENT_ENDPOINT: &str = "the leader already holds this LAN endpoint";
 const OTHER_ENDPOINT: &str = "the leader needs the other LAN endpoint field";
 
 /// What came of sending a change to the leader.
