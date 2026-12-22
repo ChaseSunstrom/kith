@@ -543,9 +543,8 @@ fn running_log_entries(node: &Node) -> Option<String> {
     log_entries(&copy).ok()
 }
 
-/// Every member's kithd reads store format 5, and says so with each answer to Raft's calls:
-/// the leader marks the store (formats 2 through 5), every control node's log holds the four
-/// marks (and so says format 5), and a node started again on that state serves. (Not behind KITH_E2E: it pulls nothing.)
+/// All members advertise the format they can read. Both logs must contain a
+/// mark for every upgrade from format 1, and both nodes must serve after restart.
 #[test]
 fn the_store_is_marked_once_every_member_reads_its_format() {
     let test = "mark";
@@ -555,12 +554,21 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     });
     let token = alpha.ok(&["node", "token"]);
     let mut beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
-    let mark = r#""payload":{"Normal":"Mark"}"#;
-    let signing = r#""payload":{"Normal":"MarkSigned"}"#;
-    let checked = r#""payload":{"Normal":"MarkChecked"}"#;
-    let timed = r#""payload":{"Normal":"MarkTimed"}"#;
-    let marks = [mark, signing, checked, timed];
-    let marked = |node: &Node| running_log_entries(node).is_some_and(|log| marks.iter().all(|m| log.contains(m)));
+    // Use the store's version mapping for every marker, with an independent
+    // check of the wire name introduced by format 6.
+    let complete = |log: &str| {
+        let entries: Vec<serde_json::Value> = serde_json::from_str(log).unwrap();
+        let mut marks = std::collections::BTreeMap::new();
+        for entry in &entries {
+            let command = &entry["payload"]["Normal"];
+            if let Some(name) = command.as_str().filter(|name| name.starts_with("Mark")) {
+                let mark = serde_json::from_value(command.clone()).unwrap();
+                marks.insert(kith_store::came_in(&mark), name);
+            }
+        }
+        marks.get(&6) == Some(&"MarkGuarded") && marks.keys().copied().eq(2..=kith_store::FORMAT)
+    };
+    let marked = |node: &Node| running_log_entries(node).is_some_and(|log| complete(&log));
     wait_for("both logs to hold the marks", || marked(&alpha) && marked(&beta));
     // Each answers Raft's calls with the format its kithd reads: what a leader waits to hear
     // from every member before it marks. (Asked as beta, of alpha, and the other way.)
@@ -575,7 +583,8 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     };
     for (of, by) in [(&alpha, &beta), (&beta, &alpha)] {
         let said = says(of, by);
-        assert!(said.contains("x-kith-store: 5"), "{said}");
+        let header = format!("x-kith-store: {}", kith_store::FORMAT);
+        assert!(said.lines().any(|line| line == header), "{said}");
     }
     // What is made now is of its entry in the log: both nodes answer, and agree.
     let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: { a: '1' } }\n";
@@ -585,12 +594,19 @@ fn the_store_is_marked_once_every_member_reads_its_format() {
     alpha.stop();
     beta.stop();
     for node in [&alpha, &beta] {
-        assert!(marks.iter().all(|m| store_holds(node, m)), "{}", node.dir.display());
-        let snapshot = std::fs::read_to_string(node.dir.join("state/raft/snapshot.json")).unwrap_or_default();
+        let raft = node.dir.join("state/raft");
         assert!(
-            snapshot.is_empty() || snapshot.starts_with(r#"{"format":5,"#),
-            "{snapshot:.80}"
+            complete(&log_entries(&raft.join("log.redb")).unwrap()),
+            "{}",
+            node.dir.display()
         );
+        match std::fs::read(raft.join("snapshot.json")) {
+            Ok(bytes) => {
+                let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(snapshot["format"], kith_store::FORMAT);
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     }
     // Started again on the marked state, each serves what it had.
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
