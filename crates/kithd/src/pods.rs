@@ -8,8 +8,7 @@
 //! Only where kithd is root. Elsewhere a pod shares the node's network like any replica.
 //
 // ponytail: a pod's numbers are kept in memory: kithd starts with no containers (it
-// removes what an earlier one left), so with no pods. Names of the pods themselves (a
-// StatefulSet's `web-0.web`) are not served yet.
+// removes what an earlier one left), so with no pods.
 
 use crate::Shared;
 use std::collections::{BTreeMap, BTreeSet};
