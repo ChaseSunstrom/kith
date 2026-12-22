@@ -2124,18 +2124,28 @@ fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
                 if unsafe { libc::fstat(at.as_raw_fd(), &mut parent) } < 0 {
                     return Err(Error::last_os_error());
                 }
-                // SAFETY: mkdirat reads `name`, which lives through the call. (A name made there
-                // meanwhile, a link say, is EEXIST, and the open after refuses a link.)
-                let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), parent.st_mode & 0o7777) };
-                if made < 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                    return Err(Error::last_os_error());
-                }
-                adopt_made(&at, &name, &parent, xdev)?
+                make_step(&at, &name, &parent, xdev)?
             }
             other => other.map_err(|e| Error::new(e.kind(), format!("`{step}` of `{part}`: {e}")))?,
         };
     }
     Ok(at)
+}
+
+/// Makes the step `name` under `at` as a directory of `parent`'s mode, which an open found missing a
+/// moment ago. A name that is there already (made in the gap, by a container writing the volume)
+/// is opened as it is, with the owner and mode its maker gave it.
+fn make_step(at: &OwnedFd, name: &std::ffi::CStr, parent: &libc::stat, xdev: bool) -> Result<OwnedFd> {
+    // SAFETY: mkdirat reads `name`, which lives through the call. (A name made there meanwhile, a
+    // link say, is EEXIST, and the open after refuses a link.)
+    let made = unsafe { libc::mkdirat(at.as_raw_fd(), name.as_ptr(), parent.st_mode & 0o7777) };
+    if made == 0 {
+        return adopt_made(at, name, parent, xdev);
+    }
+    match Error::last_os_error().raw_os_error() {
+        Some(libc::EEXIST) => one_step(at, name, xdev, true),
+        _ => Err(Error::last_os_error()),
+    }
 }
 
 /// The step `name` under `at`, open as a path. Nothing is entered across a mount unless `xdev` is
@@ -3305,6 +3315,32 @@ mod tests {
         let err = adopt_made(&at, c"planted", &parent, true).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
         assert_eq!(owner(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A step whose name is there already, made in the gap after an open found nothing (a container
+    /// writing the volume made it, mode 0700), is opened as it is: its owner and mode are its maker's,
+    /// not the parent's.
+    #[test]
+    fn a_step_found_in_the_gap_keeps_the_owner_and_mode_its_maker_gave_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("kith-gap-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("step")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        std::fs::set_permissions(dir.join("step"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let at: OwnedFd = std::fs::File::open(&dir).unwrap().into();
+        // SAFETY: fstat writes `parent`, a zeroed `stat` of its own; `at` is an open descriptor.
+        let mut parent: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(at.as_raw_fd(), &mut parent) }, 0);
+        make_step(&at, c"step", &parent, true).unwrap();
+        let mode = std::fs::metadata(dir.join("step")).unwrap().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o700,
+            "the parent's mode {:o} was given to a step another made",
+            parent.st_mode & 0o7777
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
