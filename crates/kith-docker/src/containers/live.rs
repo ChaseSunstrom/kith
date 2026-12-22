@@ -191,28 +191,27 @@ impl Containers {
         let name = name_of(&doc).to_string();
         let st = state(&doc);
         let mut doc = doc;
-        // Read from where the log stands now: an exited container's log holds the runs before this
-        // one, which are not sent again.
-        let logs = flag(query, "logs");
         // Only an attach that asks for the stream waits for the start (`docker start -a` does): `logs`
         // alone sends what the log holds and ends.
+        let logs = flag(query, "logs");
         let waits = !st.running && flag(query, "stream");
-        let fresh = if logs || waits {
-            LogFrom::Start
-        } else {
-            LogFrom::Tail(0)
-        };
         let created = st.status == "created";
-        let kind = doc["kind"].clone();
-        // A stopped container's place in its log is read now, before any start: Tail is worked out at the
-        // first read, which would come after the start. A read that fails leaves no place to keep.
-        let mut tap = (!created && !st.running && !logs)
-            .then(|| {
-                let mut tap = self.tap(&doc, wants, LogFrom::Tail(0));
-                let (_, failed) = tap.poll(&*self.store);
-                failed.is_none().then_some(tap)
-            })
-            .flatten();
+        let shape = doc["kind"].clone();
+        // A stopped container's tap is made now, and read once before any start: Tail is worked out at the
+        // first read, which would come after the start, so the read keeps the place where the log stands
+        // (the runs before this one are not sent again). `logs` sends what the read gives, now. A read
+        // that fails keeps no place, and the tap reads from Tail(0) at its first read that works.
+        let mut tap = (!created).then(|| self.tap(&doc, wants, if logs { LogFrom::Start } else { LogFrom::Tail(0) }));
+        if let Some(early) = tap.as_mut().filter(|_| !st.running) {
+            let (backlog, _) = early.poll(&*self.store);
+            if logs {
+                for (piece, data) in backlog {
+                    if out.put(piece, &data).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if waits {
             // `docker start -a` attaches before it starts, as a created container is attached to.
             let started = starts(&doc);
@@ -237,12 +236,13 @@ impl Containers {
                 }
             }
         }
-        // A tap made before the start is kept while it reads the same resource: a stopped Workload is a
-        // Job again once started, with a log of its own. Otherwise the log is read from the run that
-        // follows (a created container's log is new: all of it is that run's).
+        // The tap made before the start is kept while the resource is the same kind: its place (or, with no
+        // place, Tail(0)) is in the log the run reads. A created container, or one that started as another
+        // kind (a stopped Job parked as a Workload is a Job again), has a log of its own, which is read from
+        // its start: all of it is that run's.
         let mut tap = match tap {
-            Some(tap) if doc["kind"] == kind => tap,
-            _ => self.tap(&doc, wants, fresh),
+            Some(tap) if doc["kind"] == shape => tap,
+            _ => self.tap(&doc, wants, LogFrom::Start),
         };
         self.follow(&name, &mut tap, true, &mut out, reader, true);
         let _ = stream.shutdown(Shutdown::Both);
