@@ -315,8 +315,8 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
     stored(&state.canonicalize().unwrap(), DIGEST);
     let root = Direct::with(Fake::default(), &book).under(policy(""));
     let units = socket::Units::default();
-    let (ours, theirs): (Vec<_>, Vec<_>) = (0..3).map(|_| socketpair().unwrap()).unzip();
-    let [quick, middle, bulk] = <[OwnedFd; 3]>::try_from(ours).unwrap();
+    let (ours, theirs): (Vec<_>, Vec<_>) = (0..4).map(|_| socketpair().unwrap()).unzip();
+    let lanes = <[OwnedFd; 4]>::try_from(ours).unwrap();
     let id = "w_a_b_0_c";
     std::thread::scope(|scope| {
         for end in theirs {
@@ -324,7 +324,7 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
             scope.spawn(move || socket::serve_units(root, end, &confined(), units));
         }
         // (Dropped at the end of the scope's closure: every lane's thread ends with its socket.)
-        let socket = Socket::lanes(quick, middle, bulk);
+        let socket = Socket::lanes(lanes);
         let image = lying(DIGEST);
         let made = socket.create(Create {
             id,
@@ -340,6 +340,207 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
         assert!(!units.has(id));
     });
     assert_eq!(root.hands.reached(), ["create", "start", "kill", "delete"]);
+}
+
+/// The four sockets of a serving part, each served by `root` in a thread of its own while `then` runs.
+fn over_lanes(root: &Direct<Fake>, then: impl FnOnce(&Socket)) {
+    let units = socket::Units::default();
+    let (ours, theirs): (Vec<_>, Vec<_>) = (0..4).map(|_| socketpair().unwrap()).unzip();
+    let lanes = <[OwnedFd; 4]>::try_from(ours).unwrap();
+    std::thread::scope(|scope| {
+        for end in theirs {
+            let units = &units;
+            scope.spawn(move || socket::serve_units(root, end, &confined(), units));
+        }
+        // (Dropped at the end: every lane's thread ends with its socket.)
+        then(&Socket::lanes(lanes));
+    });
+}
+
+/// A create that was given up on is done all the same, and its unit is held with nobody to delete it:
+/// each try after it was refused, for as long as kithd ran.
+#[test]
+fn a_unit_made_too_late_for_its_answer_is_deleted_before_it_is_made_again() {
+    let (book, state) = book("late-create");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let hands = Fake {
+        took: Some(Duration::from_millis(400)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    let create = |socket: &Socket, id: &str| {
+        let (image, unit) = (&lying(DIGEST), &plain());
+        let (out, err) = (written(), written());
+        socket
+            .create(Create {
+                id,
+                image,
+                unit,
+                out,
+                err,
+            })
+            .map(drop)
+    };
+    over_socket(&root, &confined(), |mut socket| {
+        root.hands.fail("create_late", true);
+        socket.deadline = Duration::from_millis(100);
+        let why = create(&socket, "w_a_b_0_c").unwrap_err();
+        assert!(why.contains("in time"), "{why}");
+        // (While it is still being made it is not made again.)
+        let why = create(&socket, "w_a_b_0_c").unwrap_err();
+        assert!(why.contains("not deleted yet"), "{why}");
+        root.hands.fail("create_late", false);
+        socket.deadline = Duration::from_secs(30);
+        assert_eq!(create(&socket, "w_a_b_0_c"), Ok(()));
+        // One whose Workload is gone is never made again: it goes once the pods that stay are told.
+        root.hands.fail("create_late", true);
+        socket.deadline = Duration::from_millis(100);
+        assert!(create(&socket, "w_a_b_1_c").is_err());
+        socket.deadline = Duration::from_secs(30);
+        let _ = socket.request(more(More::PodsKeep { pods: BTreeSet::new() }));
+    });
+    assert_eq!(root.hands.reached(), ["create", "delete", "create", "create", "delete"]);
+}
+
+/// A big volume whose owner changes is walked for minutes: by a call of its own, beside which other units
+/// are made, and never twice.
+#[test]
+fn a_big_volume_is_given_beside_the_other_units_and_before_its_own_is_made() {
+    let (book, state) = book("long-give");
+    let state = state.canonicalize().unwrap();
+    stored(&state, DIGEST);
+    let data = on_disk(state.join("volumes/shop/data"));
+    let hands = Fake {
+        took: Some(Duration::from_millis(600)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    root.hands.fail("gives_long", true);
+    over_lanes(&root, |socket| {
+        let create = |id: &str, mounts: Vec<Mount>| {
+            let (image, unit) = (&lying(DIGEST), &Unit { mounts, ..plain() });
+            let (out, err) = (written(), written());
+            socket
+                .create(Create {
+                    id,
+                    image,
+                    unit,
+                    out,
+                    err,
+                })
+                .map(drop)
+        };
+        let big = Mount {
+            give: true,
+            ..mount(&data, "/data")
+        };
+        std::thread::scope(|scope| {
+            let long = scope.spawn(|| create("w_a_b_0_c", vec![big]));
+            while !root.hands.reached().contains(&"give") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(create("w_a_b_1_c", Vec::new()), Ok(()));
+            assert!(!long.is_finished(), "the other unit waited for the volume");
+            assert_eq!(long.join().unwrap(), Ok(()));
+        });
+        // What may not be made is given nothing either.
+        let pki = on_disk(state.join("pki"));
+        let theirs = Mount {
+            give: true,
+            ..mount(&pki, "/data")
+        };
+        assert!(create("w_a_b_2_c", vec![theirs]).is_err());
+    });
+    assert_eq!(root.hands.reached(), ["give", "create", "create", "create_held"]);
+}
+
+/// A probe's time runs while it waits: it does not wait for a container that is being made.
+#[test]
+fn a_program_is_run_in_a_container_while_another_is_made() {
+    let (book, state) = book("enter-lane");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let hands = Fake {
+        took: Some(Duration::from_millis(600)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    root.hands.fail("create_late", true);
+    over_lanes(&root, |socket| {
+        std::thread::scope(|scope| {
+            let made = scope.spawn(|| {
+                let (image, unit) = (&lying(DIGEST), &plain());
+                let (id, out, err) = ("w_a_b_0_c", written(), written());
+                socket
+                    .create(Create {
+                        id,
+                        image,
+                        unit,
+                        out,
+                        err,
+                    })
+                    .map(drop)
+            });
+            while root.hands.reached().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // (These hands enter nothing: that it is answered at all is what is asked here.)
+            let enter = more(More::Enter {
+                id: "w_a_b_1_c".into(),
+                argv: vec!["true".into()],
+                options: kith_runtime::Options::default(),
+            });
+            assert!(socket.request(enter).is_err());
+            assert!(!made.is_finished(), "it waited for the container that is being made");
+            assert_eq!(made.join().unwrap(), Ok(()));
+        });
+    });
+}
+
+/// The process of a unit that is in a lane's hand is in no list, and its end is not for the one that
+/// collects what nobody waits for.
+#[test]
+fn nothing_is_collected_as_nobodys_while_a_unit_is_in_hand() {
+    let units = socket::Units::<String>::default();
+    let (one, other) = (units.in_hand(), units.in_hand());
+    assert!(units.still().is_none());
+    drop(one);
+    assert!(units.still().is_none());
+    drop(other);
+    assert!(units.still().is_some());
+
+    // And each call that takes or makes one has it in hand.
+    let (book, state) = book("in-hand");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let hands = Fake {
+        took: Some(Duration::from_millis(300)),
+        ..Fake::default()
+    };
+    let root = Direct::with(hands, &book).under(policy(""));
+    root.hands.fail("create_late", true);
+    let units = socket::Units::default();
+    let (socket, end) = Socket::pair(Duration::from_secs(30)).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| socket::serve_units(&root, end, &confined(), &units));
+        let making = scope.spawn(move || {
+            let (image, unit) = (&lying(DIGEST), &plain());
+            let (id, out, err) = ("w_a_b_0_c", written(), written());
+            socket
+                .create(Create {
+                    id,
+                    image,
+                    unit,
+                    out,
+                    err,
+                })
+                .map(drop)
+        });
+        while root.hands.reached().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(units.still().is_none(), "a unit that is being made is in no list");
+        assert_eq!(making.join().unwrap(), Ok(()));
+    });
+    assert!(units.still().is_some());
 }
 
 #[test]
@@ -382,11 +583,17 @@ fn what_is_asked_beyond_the_requests_is_refused_by_what_it_says() {
         scratch("w_a_b_0", "tmp"),
         enter("w_a_b_0_c", &["sh"]),
         More::Clock { us: 1, rtc: true },
+        More::Nvidia {
+            address: "0000:01:00.0".into(),
+        },
         More::Volume(place("shop", "data", "a/b")),
     ] {
         assert_eq!(check(good.clone()), None, "{good:?}");
     }
     for bad in [
+        More::Nvidia {
+            address: "../../../x".into(),
+        },
         // A port kithd serves on, no port, and what is no address of a machine.
         open("0.0.0.0", 7443),
         open("0.0.0.0", OWN_PORTS[0]),

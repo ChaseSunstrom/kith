@@ -1103,25 +1103,7 @@ impl Runtime {
             }
             // (A volume is its user's on disk as it is in the container: an id-mapped mount
             // shows its owners as they are. A new one is root's until given.)
-            for volume in unit
-                .mounts
-                .iter()
-                .filter(|volume| gives(volume, user.uid(), uid.is_root()))
-            {
-                let left = give_volume(volume, &unit.namespace, user.uid(), user.gid()).ctx(format!(
-                    "{what}: giving {} to user {}",
-                    volume.host.display(),
-                    user.uid()
-                ))?;
-                if left > 0 {
-                    eprintln!(
-                        "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
-                         not given to user {}: no later start gives them, and the workload may find them not its own",
-                        volume.host.display(),
-                        user.uid()
-                    );
-                }
-            }
+            give_volumes(id, unit, user.uid(), user.gid())?;
         }
         fs::create_dir_all(&bundle).ctx(&what)?;
         let build = || {
@@ -3175,6 +3157,69 @@ fn give_output(output: &File, user: u32, group: u32, keeper: Option<u32>) -> io:
         }
         None => Ok(()),
     }
+}
+
+/// How many entries a volume has at least, for giving it to be a walk that others wait for.
+const LONG: usize = 256;
+
+/// Whether to give `unit` its volumes takes long enough to be done before it is made, by [`give`]: one
+/// that is not its user's yet, or is looked through at each start, and has more than a few entries.
+/// (Only what to do first is chosen by this: a container that has the volume may change it meanwhile.)
+pub fn gives_long(image: &Image, unit: &Unit) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let root = nix::unistd::getuid().is_root();
+    if !root || !unit.mounts.iter().any(|volume| volume.give) {
+        return Ok(false);
+    }
+    let (user, _) = who(image, unit, shifts(image, unit) == Ok(true)).map_err(crate::Error)?;
+    let long = |volume: &Mount| {
+        let at = volume.source();
+        let theirs = fs::metadata(&at).is_ok_and(|meta| meta.uid() == user);
+        gives(volume, user, root) && (!theirs || volume.private) && more_than(&at, LONG)
+    };
+    Ok(unit.mounts.iter().any(long))
+}
+
+/// Whether `dir` has more than `most` entries in it, all told.
+fn more_than(dir: &Path, most: usize) -> bool {
+    let (mut seen, mut left) = (0, vec![dir.to_path_buf()]);
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > most {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                left.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// What [`Runtime::create`] does first for the container `id`, on its own: its volumes given to its user
+/// (see [`gives_long`]). A create of the same unit then has nothing of that left to do.
+pub fn give(id: &str, image: &Image, unit: &Unit) -> Result<()> {
+    let (user, group) = who(image, unit, shifts(image, unit) == Ok(true)).map_err(crate::Error)?;
+    give_volumes(id, unit, user, group)
+}
+
+fn give_volumes(id: &str, unit: &Unit, user: u32, group: u32) -> Result<()> {
+    let root = nix::unistd::getuid().is_root();
+    for volume in unit.mounts.iter().filter(|volume| gives(volume, user, root)) {
+        let left = give_volume(volume, &unit.namespace, user, group).ctx(format!(
+            "creating container `{id}`: giving {} to user {user}",
+            volume.host.display()
+        ))?;
+        if left > 0 {
+            eprintln!(
+                "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
+                 not given to user {user}: no later start gives them, and the workload may find them not its own",
+                volume.host.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether a mount is made the container's user's before it starts: one kith made for it, for a user

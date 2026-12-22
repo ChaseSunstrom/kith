@@ -196,6 +196,51 @@ EOF
                 [ "$waited" -lt 600 ] || fail "kithd did not serve again after a link was left where a directory was"
                 sleep 0.05
             done
+            # What a container of another user is given and only reads: a Volume with many files of root's, which are
+            # given it by a request of their own before it is made; and a ConfigMap's files, whole and one alone,
+            # which are its own to read, no container's to write, and change while it runs.
+            cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"litter"},"spec":{"retries":0,"template":{"exec":[
+  {"name":"litter","command":["/var/lib/kith/tools/pod","litter","/var/lib/kith/volumes/default/big/data","2000"]}]}}}]
+EOF
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that fills a Volume was not applied"
+            waited=0
+            until probed litter | grep -q 'litter: 2000 files'; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "the Volume was not filled: $(probed litter | head -n 5) $(units Job litter)"
+                sleep 1
+            done
+            settings() { # TEXT: the ConfigMap, which says it
+                printf '[{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":"settings"},"spec":{"data":{"motd":"%s"}}}]' "$1" >"$work/apply.json"
+                any POST /v1/apply "$work/apply.json" >/dev/null || fail "the ConfigMap was not applied"
+            }
+            settings one
+            cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"big"},"spec":{"node":"n1","path":"data"}},
+ {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"given"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
+  {"name":"big","image":"kith.test/pod:1","runAsUser":1234,"command":["/bin/pod","count","/data"],"volumeMounts":[{"volume":"big","path":"/data"}]},
+  {"name":"told","image":"kith.test/pod:1","runAsUser":1234,"command":["/bin/pod","tell","/conf","/one"],"volumeMounts":[
+   {"configMap":"settings","path":"/conf"},{"configMap":"settings","path":"/one","subPath":"motd"}]}]}}}]
+EOF
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the pod of another user was not applied"
+            waited=0
+            until said Workload given big | grep -q 'began: step 1' && said Workload given told | grep -q 'tell: watching'; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "the pod of another user did not get its Volume and its files: $(units Workload given) $(said Workload given big | tail -c 600) $(said Workload given told | tail -c 600)"
+                sleep 1
+            done
+            said Workload given told | sed 's/\\n/\n/g' >"$work/told.said"
+            for held in 'tell: mount /conf .* ro write Err(ReadOnlyFilesystem)' 'tell: mount /one .* ro write Err(ReadOnlyFilesystem)' \
+                'tell: file /conf/motd .* one' 'tell: file /one .* one'; do
+                grep -q "$held" "$work/told.said" || fail "the files of a ConfigMap in a pod: not '$held': $(grep 'tell: ' "$work/told.said" | tr '\n' ';')"
+            done
+            settings two
+            waited=0
+            until said Workload given told | sed 's/\\n/\n/g' | grep -q 'tell: file /conf/motd .* two'; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "a ConfigMap changed, and not its files in the pod: $(said Workload given told | tail -c 600)"
+                sleep 1
+            done
             # A program run in the pod, which counts in its Volume how often it was run. (By a kith with TLS to a
             # node, which the plain one has not: in a folder of its own.)
             cargo build -q --manifest-path "$root/Cargo.toml" --target-dir "$root/target/remote" -p kith-cli --features remote >&2 || fail "no kith with TLS to a node"
@@ -216,7 +261,7 @@ EOF
             }
             counts 1
             # (What killed kithd is over: a start of the machine would run it again.)
-            for job in strike strikeserving plant; do
+            for job in strike strikeserving plant litter; do
                 api 1 DELETE "/v1/resources/Job/default/$job" >/dev/null || fail "the Job $job was not deleted"
             done
             # MORE: the machine stopped as by its power button, and started with these arguments.
@@ -250,5 +295,5 @@ EOF
             said_in "$work/n1.log" "$two" || fail "kithd is not two processes again: $(grep -a 'split' "$work/n1.log" | tail -n 5)"
             [ -n "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" ] || fail "the pod says nothing to the log after the way there and back"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; started without the flag and with it again, an exec in the pod found its Volume as it left it" >&2
             exit 0

@@ -1163,6 +1163,15 @@ pub trait Hands {
     /// Whether `path` is the network namespace of a pod this root part made.
     fn owns_netns(&self, path: &Path) -> bool;
     fn create(&self, create: Create) -> Result<Self::Made, String>;
+    /// Whether the volumes of `unit` take long to be given to its user, and so are given before it is
+    /// made ([`Hands::give`]).
+    fn gives_long(&self, _image: &Image, _unit: &Unit) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// The volumes of the unit `id` given to its user, which [`Hands::create`] else does.
+    fn give(&self, _id: &str, _image: &Image, _unit: &Unit) -> Result<(), String> {
+        Err("these hands give nothing".into())
+    }
     /// An exec unit: a command of the node's own, in a cgroup but no container.
     fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Self::Made, String>;
     /// The units a run before this one left, and these hands take back, by id with the mark each
@@ -1636,6 +1645,14 @@ impl Hands for Today<'_> {
         made.map(Made::from).map_err(|e| e.to_string())
     }
 
+    fn gives_long(&self, image: &Image, unit: &Unit) -> Result<bool, String> {
+        kith_runtime::gives_long(image, unit).map_err(|e| e.to_string())
+    }
+
+    fn give(&self, id: &str, image: &Image, unit: &Unit) -> Result<(), String> {
+        kith_runtime::give(id, image, unit).map_err(|e| e.to_string())
+    }
+
     fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Made, String> {
         let runtime = self.runtime.ok_or("this root part has no runtime")?;
         let made = runtime.exec(id, unit, out, err);
@@ -1825,6 +1842,13 @@ impl<'a, H: Hands> Direct<'a, H> {
             policy: self.policy.clone().unwrap_or_else(crate::policy::get),
             root: nix::unistd::getuid().is_root(),
         }
+    }
+
+    /// The volumes of the unit `id` given to its user before it is made ([`Hands::give`]), if a unit
+    /// may be made as `unit` is ([`check_unit`]).
+    fn give(&self, id: &str, image: &Image, unit: &Unit) -> Result<(), String> {
+        check_unit(id, unit, &self.ground(), &|path| self.hands.owns_netns(path))?;
+        self.hands.give(id, image, unit)
     }
 }
 
@@ -2238,12 +2262,11 @@ impl<H: Hands> Direct<'_, H> {
     }
 }
 
-/// This process is the serving part: from here every [`Direct`] asks over these three sockets
+/// This process is the serving part: from here every [`Direct`] asks over these four sockets
 /// ([`socket::Lane`]). Once only.
-pub fn serving(lanes: [OwnedFd; 3]) -> Result<(), String> {
-    let [quick, units, bulk] = lanes;
+pub fn serving(lanes: [OwnedFd; 4]) -> Result<(), String> {
     SPLIT
-        .set(Socket::lanes(quick, units, bulk))
+        .set(Socket::lanes(lanes))
         .map_err(|_| "the root part is split already".into())
 }
 
@@ -2255,7 +2278,7 @@ pub fn remains() -> Vec<(String, Vec<PathBuf>, Made)> {
         .collect()
 }
 
-/// What the root part holds, for all three of its serving part's sockets.
+/// What the root part holds, for all of its serving part's sockets.
 pub struct Holding {
     pub pods: Mutex<Pods>,
     pub runtime: Result<Runtime, String>,
@@ -2708,8 +2731,20 @@ mod tests {
             path == Path::new(NETNS)
         }
 
+        fn gives_long(&self, _: &Image, unit: &Unit) -> Result<bool, String> {
+            let long = self.failing.lock().unwrap().contains(&"gives_long");
+            Ok(long && unit.mounts.iter().any(|mount| mount.give))
+        }
+
+        fn give(&self, _: &str, _: &Image, _: &Unit) -> Result<(), String> {
+            self.slow("give")
+        }
+
         fn create(&self, create: Create) -> Result<String, String> {
             self.said("create");
+            if self.failing.lock().unwrap().contains(&"create_late") {
+                std::thread::sleep(self.took.unwrap_or_default());
+            }
             if create.unit.mounts.iter().any(|mount| mount.held.is_some()) {
                 self.said("create_held");
             }
@@ -5896,6 +5931,8 @@ mod tests {
             assert!(why.contains("in time"), "{why}");
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
             drop(stuck);
+            // (Another thread answers the next: on a machine that is busy, later than that.)
+            socket.deadline = Duration::from_secs(30);
             // The lock is let go: the next call is answered.
             let tcp = socket_of(socket.request(ask("127.0.0.1", 0, Proto::Tcp)));
             assert!(TcpListener::from(tcp).local_addr().is_ok());

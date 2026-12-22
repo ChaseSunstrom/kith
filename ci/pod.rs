@@ -36,6 +36,7 @@
 //!   pod node b|c NUMBERS PATH  make at PATH a node of the block or character device whose
 //!                              MAJOR:MINOR the file NUMBERS holds (one of /sys), read from
 //!                              it, and say how both went
+//!   pod litter DIR N           make N files in DIR, in ten directories, and say how many
 //!   pod put FILE TEXT          after three seconds, write TEXT to FILE
 //!   pod link TARGET PATH       make PATH a link to TARGET, and say how it went
 //!   pod tick [N]               say which process it is and when it started, then `tick N`
@@ -1014,6 +1015,15 @@ fn main() {
                     }
                 }
             }
+        }
+        ["litter", dir, count] => {
+            let count: u32 = count.parse().expect("a number");
+            for n in 0..count {
+                let at = format!("{dir}/{}", n % 10);
+                std::fs::create_dir_all(&at).expect("a directory to fill");
+                std::fs::write(format!("{at}/{n}"), "x").expect("a file in it");
+            }
+            println!("litter: {count} files");
         }
         ["put", file, text] => {
             std::thread::sleep(Duration::from_secs(3));
