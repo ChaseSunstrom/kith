@@ -477,10 +477,18 @@ text above, the safe way was taken, and each is said here:
   over what arrives. The follower refuses a signed change on a route whose signature
   the leader cannot check. A Mark is the node's own and is allowed through. Unsigned,
   a restore still names the backup it chose with `at=`, and a write reaches the leader as
-  a store command. Where a hop rewrites a signed request (the logs hop's `here=true`, a
-  `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
-  under `required`, so it fails closed. Sign at the node that has the thing, and the
+  a store command. Where a hop rewrites a signed request (a `kith run` spec, a lock's
+  body, a volume file put), the leader refuses the mismatch under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
+- **`kith logs` carries a second signature, for the node the unit runs on** (T-1360,
+  `x-kith-signed-there`): over the path that node is asked, `here=true` included, and with it as
+  the target. The node called checks it, asks as its signer and passes it on as `x-kith-signed`, and
+  the node with the unit takes it by the rule it had: no rule of who is taken changed. The CLI makes it
+  only once the read was refused without it. It learns the node from the one it calls, which may lie:
+  a taken one gets one read for each the user makes (`logs -f` makes one a poll), all of the unit the
+  user named, at one node, and never a signature for `*`. The node called writes each that does not
+  hold to its audit log, and of those that do one a minute for each caller, signer and path.
+  Who may read the unit at the node called is still asked of the caller's own Roles.
 - **The admin signs over TLS too** (T-1360). With required signing, `kith --server`
   signs apply, delete and rollback. Format 10 adds drain and undrain. Each uses the
   same key and target as at the socket (`who=local socket`, target `*`).

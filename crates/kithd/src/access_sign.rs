@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex};
 /// The header a signer puts on its request, and every node passes on unchanged.
 pub const SIGNED: &str = "x-kith-signed";
 
+/// The header with a second signature, for the node a read is passed on to ([`pass_on_there`]).
+pub const THERE: &str = kith_api::SIGNED_THERE;
+
 /// How far past this node's clock a signature may say it lasts: a signer's clock that runs
 /// fast. Past it the header is refused, so the nonce cache holds at most this long.
 const AHEAD: u64 = 600;
@@ -1005,6 +1008,96 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     }
 }
 
+/// The signatures of reads that held, by caller and what each read: the minute its last line was written in,
+/// and how many came since. One a minute is written: a followed log would push the rest out of the audit log.
+struct Lines(BTreeMap<(String, String), (u64, u32)>);
+
+impl Lines {
+    /// Most held, and most of one caller. What a caller reads past that in one minute shares one line of its
+    /// own; what is read once the table is full, by whomever, shares one that names nobody.
+    const MOST: usize = 256;
+    const EACH: usize = 32;
+    const MANY: &'static str = "several callers";
+    const REST: &'static str = "GET /v1/logs of other units";
+
+    /// The lines due as `caller` reads `what` in this `minute`: who and what, and how many came since its last.
+    fn due(&mut self, caller: &str, what: &str, minute: u64) -> Vec<(String, String, u32)> {
+        let mut lines = Vec::new();
+        let mut place = (caller.to_string(), what.to_string());
+        let theirs = |all: &BTreeMap<(String, String), (u64, u32)>| all.keys().filter(|(who, _)| who == caller).count();
+        if !self.0.contains_key(&place) {
+            if self.0.len() >= Self::MOST || theirs(&self.0) >= Self::EACH {
+                // (What came since the last line of an entry that goes is written down as it does.)
+                self.0.retain(|(who, what), (written, since)| {
+                    let stays = *written == minute;
+                    if !stays && *since > 0 {
+                        lines.push((who.clone(), what.clone(), *since));
+                    }
+                    stays
+                });
+            }
+            if theirs(&self.0) >= Self::EACH {
+                place.1 = Self::REST.into();
+            }
+            if self.0.len() >= Self::MOST && !self.0.contains_key(&place) {
+                place = (Self::MANY.into(), Self::REST.into());
+            }
+        }
+        match self.0.get_mut(&place) {
+            Some((written, since)) if *written == minute => *since += 1,
+            held => {
+                let since = held.map_or(0, |(_, since)| *since);
+                lines.push((place.0.clone(), place.1.clone(), since));
+                self.0.insert(place, (minute, 0));
+            }
+        }
+        lines
+    }
+}
+
+/// `call`, a GET of `path` passed on to `node`, as asked by whoever signed `header` for that node and that
+/// path: under `required` no other word for who asked stands there. One that does not hold is refused
+/// here, by the same check that node makes. The audit log says that `caller` sent it, to read the output of
+/// `key`, held or not; of the ones that held, which a followed log sends twice a second, one a minute
+/// ([`Lines`]).
+pub fn pass_on_there(
+    shared: &Shared,
+    caller: &Caller,
+    call: reqwest::RequestBuilder,
+    (node, key): (&str, &str),
+    path: &str,
+    header: &str,
+) -> Result<reqwest::RequestBuilder, String> {
+    let asked = Asked {
+        method: "GET",
+        path,
+        body: &[],
+    };
+    static HELD_LINES: Mutex<Lines> = Mutex::new(Lines(BTreeMap::new()));
+    // (By the resource it is of: one path has many spellings.)
+    let what = format!("GET /v1/logs/{key} at node {node}");
+    let signed = match check(shared, header, &[node], &asked) {
+        Ok(signed) => signed,
+        Err(why) => {
+            shared.audit.record(caller, "signed", vec![what], Err(why.clone()));
+            return Err(format!("refused: the signature for node {node} does not hold: {why}"));
+        }
+    };
+    let what = format!("{what}, signed by {}", signed.who);
+    let due = {
+        let mut lines = HELD_LINES.lock().expect("nothing panics holding the lines");
+        lines.due(&caller.to_string(), &what, now() / 60)
+    };
+    for (who, what, since) in due {
+        let more = (since > 0).then(|| format!("and {since} more since the last line"));
+        let what = [what].into_iter().chain(more).collect();
+        shared.audit.record(&who, "signed", what, Ok(()));
+    }
+    Ok(call
+        .header(SIGNED, signed.header)
+        .header(crate::access::FOR, signed.who.to_string()))
+}
+
 /// The request back, its body read whole, and what it holds: its room in `rooms`, held until
 /// the signature has been checked. A body with nothing in it holds one MiB; one that says its
 /// length holds that; one that says none holds [`LIMIT`] while it is read, and gives back the rest
@@ -1451,6 +1544,55 @@ mod tests {
             path: "/v1/logs/Workload/default/web?follow=true",
             body: b"abc",
         }
+    }
+
+    #[test]
+    fn a_held_read_is_written_down_once_a_minute_and_the_table_is_bounded() {
+        let mut lines = Lines(BTreeMap::new());
+        let line = |who: &str, what: &str, since: u32| (who.to_string(), what.to_string(), since);
+        assert_eq!(lines.due("alice", "web", 1), [line("alice", "web", 0)]);
+        assert!(lines.due("alice", "web", 1).is_empty());
+        assert_eq!(lines.due("carol", "web", 1), [line("carol", "web", 0)]);
+        assert!(lines.due("alice", "web", 1).is_empty());
+        assert_eq!(
+            lines.due("alice", "web", 2),
+            [line("alice", "web", 2)],
+            "with those since"
+        );
+        assert!(lines.due("alice", "web", 2).is_empty());
+
+        // One caller that reads one unit after the other: a line for each up to its share, then one for the rest.
+        let mut written = Vec::new();
+        for unit in 0..1000 {
+            written.extend(lines.due("alice", &format!("unit {unit}"), 3));
+        }
+        assert_eq!(written.len(), Lines::EACH + 2, "{written:?}");
+        // (What came since the last line of the one that made room is not lost.)
+        assert!(written.contains(&line("alice", "web", 1)), "{written:?}");
+        assert_eq!(written.last(), Some(&line("alice", Lines::REST, 0)));
+        assert_eq!(
+            lines.due("dave", "web", 3),
+            [line("dave", "web", 0)],
+            "others have their own"
+        );
+
+        // Many callers: past the whole table one line that names none of them.
+        let mut written = Vec::new();
+        for who in 0..1000 {
+            written.extend(lines.due(&format!("caller {who}"), "web", 3));
+            assert!(lines.0.len() <= Lines::MOST + 1);
+        }
+        let last = written.last().unwrap();
+        assert_eq!(last, &line(Lines::MANY, Lines::REST, 0));
+        let named = written.iter().filter(|(who, _, _)| who.starts_with("caller")).count();
+        assert_eq!(written.len(), named + 1);
+        // The next minute has room again, and writes down what the shared lines counted.
+        let written = lines.due("erin", "web", 4);
+        let of = |who: &str| written.iter().find(|line| line.0 == who).map(|line| line.2);
+        assert_eq!(of("alice"), Some(1000 - 1 - Lines::EACH as u32), "{written:?}");
+        assert_eq!(of(Lines::MANY), Some(1000 - 1 - named as u32), "{written:?}");
+        assert_eq!(of("erin"), Some(0), "{written:?}");
+        assert_eq!(lines.0.len(), 1);
     }
 
     /// A request that declares `length` bytes of body and never sends them.
