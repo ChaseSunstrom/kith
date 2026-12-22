@@ -296,12 +296,8 @@ fn rules(
         // an older follower's relayed write ends with, a no-op, and taken (this build's is an
         // empty Patch). A signed entry is the leader's to write from the request it checked:
         // never another node's own write.
-        Command::Mark | Command::MarkSigned | Command::MarkChecked => {
-            let made = match command {
-                Command::Mark => 2,
-                Command::MarkSigned => 3,
-                _ => 4,
-            };
+        Command::Mark | Command::MarkSigned | Command::MarkChecked | Command::MarkTimed => {
+            let made = kith_store::came_in(&command);
             match kith_store::format_of(store) >= made {
                 true => Ok(command),
                 false => Err(refused("the store's format", "only the leader changes it")),
@@ -345,6 +341,7 @@ pub fn sign(me: &crate::pki::Identity, cluster: &str, command: &Command) -> Opti
         let base64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let (sig, key) = (base64(sig.as_ref()), base64(pair.public_key().as_ref()));
         Some(Command::Signed {
+            proposed_at: None,
             header: format!("v1; who={who}; target=*; expires={expires}; nonce={nonce}; sig={sig}; key={key}"),
             method: "POST".into(),
             path: OWN.into(),
@@ -916,21 +913,28 @@ mod tests {
         let ca = pki::Ca::create().unwrap();
         let shared: Arc<Shared> = shared_with("own-signed", node(&ca, "sign-c"), &[]).await;
         let signed = || Command::Signed {
+            proposed_at: None,
             header: String::new(),
             method: "POST".into(),
             path: "/v1/apply".into(),
             body: String::new(),
             command: Box::new(Command::Patch { statuses: vec![] }),
         };
-        for format in 1..=4 {
+        for format in 1..=5 {
             match format {
                 2 => shared.store.lock().unwrap().store.mark(),
                 3 => shared.store.lock().unwrap().store.sign(),
                 4 => shared.store.lock().unwrap().store.check(),
+                5 => shared.store.lock().unwrap().store.record_entry_time(0),
                 _ => {}
             }
             // A mark the store has made already is an older follower's barrier: taken, a no-op.
-            for (made, command) in [(2, Command::Mark), (3, Command::MarkSigned), (4, Command::MarkChecked)] {
+            for (made, command) in [
+                (2, Command::Mark),
+                (3, Command::MarkSigned),
+                (4, Command::MarkChecked),
+                (5, Command::MarkTimed),
+            ] {
                 match checked(&shared, "sign-c", command) {
                     Ok(_) => assert!(format >= made, "format {format}: format {made}'s mark taken"),
                     Err(said) => assert!(format < made && said.contains("only the leader changes it"), "{said}"),
@@ -1505,6 +1509,7 @@ mod tests {
         };
         let swapped = apply(vec![volume("db", "b", "data")]);
         let entry = Command::Signed {
+            proposed_at: None,
             header: header.clone(),
             method: method.clone(),
             path: path.clone(),
@@ -1514,6 +1519,7 @@ mod tests {
         assert!(admitted(&store, &entry).unwrap_err().contains("signature or body"));
         let bare_key = header.split("; key=").next().unwrap().to_string();
         let entry = Command::Signed {
+            proposed_at: None,
             header: bare_key,
             method,
             path,

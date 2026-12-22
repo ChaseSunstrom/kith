@@ -2696,6 +2696,7 @@ spec: { role: session, subjects: [alice] }
             }
         };
         let forged = kith_store::Command::Signed {
+            proposed_at: None,
             header: "v1; who=local socket; target=*; expires=1; nonce=00; sig=AA==".into(),
             method: "POST".into(),
             path: "/v1/apply".into(),

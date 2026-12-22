@@ -133,6 +133,10 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     checked: bool,
+    /// Latest leader time of a signed entry whose nonce was taken. Absent before format 5.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry_time: Option<u64>,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -369,12 +373,49 @@ impl Store {
         self.checked
     }
 
-    /// The signers' books of `from` in place of these, and whether it is checked: what an
+    /// Latest signed entry time, starting at zero with the format 5 mark.
+    #[cfg(feature = "signing")]
+    pub fn entry_time(&self) -> Option<u64> {
+        self.entry_time
+    }
+
+    /// Record the format mark (zero), or the proposal time after consuming a nonce.
+    #[cfg(feature = "signing")]
+    pub fn record_entry_time(&mut self, time: u64) {
+        self.entry_time = Some(time.max(self.entry_time.unwrap_or_default()));
+    }
+
+    /// Only the log and the store decide this, including when a replica replays an old log.
+    #[cfg(feature = "signing")]
+    pub fn check_entry_time(&self, proposed_at: Option<u64>, expires: u64) -> Result<(), Error> {
+        let Some(latest) = self.entry_time else {
+            return Ok(());
+        };
+        let Some(time) = proposed_at else {
+            return Err(Error::Invalid(
+                "a signed entry without the leader's time in format 5".into(),
+            ));
+        };
+        if expires.saturating_add(SIGNED_SKEW) < time {
+            return Err(Error::Invalid(format!(
+                "signature expired at {expires}, proposed at {time}"
+            )));
+        }
+        if time.saturating_add(SIGNED_SKEW) < latest {
+            return Err(Error::Invalid(format!(
+                "entry proposed at {time}, latest signed entry at {latest}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Keep the signers' books, format and entry time of `from`: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
     pub fn keep_signers(&mut self, from: Store) {
         self.signers = from.signers;
         self.checked = from.checked;
+        self.entry_time = from.entry_time;
     }
 
     /// Would [`Store::nonce`] take `nonce`? The same refusals, nothing changed.
