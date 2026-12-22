@@ -295,8 +295,8 @@ spec:
   the day. Reapplying a Volume cancels deletion once the node sees it.
 - An Image of the volume is unencrypted, and so is a Backup unless it says `encryptedWith`.
 - Raise `size` and the volume is that big once its node has restarted: it stays open while the node
-  runs, and grows when it is opened. Where the disk has no room for it, it opens as it was, and
-  the node's log says so. A smaller `size` changes nothing.
+  runs, and grows when it is opened. Where the disk has no room for it, or its file system cannot be
+  grown, it opens as it was, and the Volume's status says so. A smaller `size` changes nothing.
 - It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
   absolute directories on its `PATH` and runs it with an empty environment. If `PATH` is
@@ -451,8 +451,8 @@ spec:
   to it for an exact backup, and the workloads that use a volume before restoring it. Deleting a
   Backup leaves what it made.
 
-**Smaller, and encrypted.** Once every node runs this version (an older one makes no copy of a
-Backup that says either):
+**Smaller, and encrypted.** Both are refused until every node is updated (from store format 11 on: a
+node of an older version could not take in a Backup that says either):
 
 ```yaml
 apiVersion: kith.dev/v1
@@ -468,14 +468,23 @@ spec:
 - `incremental: true` keeps what changed since the last whole copy (`since` in `status.backups` says
   which), in pieces of about 1.3 MiB. A copy that would be more than half the whole is made whole, and
   so is the first on a node, one after the passphrase changed, one that goes to another place than
-  the last, and every one of an encrypted Volume (what is compared is a list on the node's own disk).
+  the last, one when the last whole copy is 30 days old, and every one of an encrypted Volume (what is
+  compared is a list on the node's own disk).
   A whole copy stays for as long as a kept one needs it, so there can be one or more over `keep`. If it
   is lost, so are those: raise `copies`, or leave `incremental` out where each copy must stand alone.
+  Before each one kithd looks whether the whole copy is there as it was made (it reads a Blob; it asks
+  a bucket for the object's length and tag), and else makes a whole one, whose `message` in
+  `status.backups` says why. A bucket with a rule that deletes what is older than N days takes the
+  whole copy first: give it 30 days more than you keep copies.
   The node reads the whole volume every time, and needs room for the archive beside it.
 - `encryptedWith` encrypts each copy before it leaves the node, in the cluster's blob store or the
   bucket. It is an [age](https://age-encryption.org) file: **keep the passphrase somewhere outside the
   cluster**, and with it `age -d nightly-….tar.age | tar x` opens a whole copy with no kith at all.
-  Without it nobody opens one. (One of only what changed takes kith to put together.)
+  Without it nobody opens one. A copy of only what changed (`….changes.age`) cannot be opened that
+  way: it takes kith to put together. For the day the cluster is gone, have a Backup without
+  `incremental`. A passphrase is one line, of characters that can be typed.
+- A restore takes the very file that was made, by its hash in `status.backups`: one that was changed,
+  or another copy in its place, is refused.
 - To change the passphrase, set `passphrase` to the new one and keep the old one in the same Secret
   under a name that starts so (`passphrase-2025`), until no copy made with it is kept.
 - A restore opens the copy on the volume's node, and the archive is in kithd's state directory in the
@@ -532,7 +541,9 @@ spec:
   a layer more: a file takes the place of the one at its path, and none can be taken away. The
   entrypoint, arguments, variables and working directory are that Image's unless said here (an
   `entrypoint` of its own does away with the other's `cmd`). When that Image is made again, so is
-  this one. Its Volume must be on a control node. An image from a registry becomes such a base with a
+  this one, under the same tag: give it a new one, as nodes keep what they pulled. Once it is made it
+  needs the other no more. Its Volume must be on a control node, and `from` is taken once every node is
+  updated. An image from a registry becomes such a base with a
   build that copies its own builder, once:
 
   ```sh

@@ -583,9 +583,11 @@ Only the newest version is fixed. There are no security releases of older ones.
   (a sync, an incremental Backup) is a list of pieces of that one and of new bytes: each
   number in it is checked against the pieces there are and the length allowed before
   anything is built, and what is built has to have the hash the list names. Whoever writes
-  the bucket can still give a restore an archive of their own, unless the Backup is
-  `encryptedWith` a passphrase: then a file that it does not open, or that is not
-  encrypted where the status says it was made so, is refused.
+  the bucket can take a copy away or spoil it, and give a restore nothing else in its place:
+  the status has each file's hash (an object an older kithd sent has none, and is taken as it
+  is), and a restore compares it, encrypted or not. A copy of what changed is made only against a
+  whole one that is there: a Blob is read, a bucket asked for the object's length and the tag it
+  gave it when it was sent.
   An unpack that fails opens what
   it unpacked to its owner and removes it, holding open only the directories it is
   inside of, through no link, and one that finds such a leftover beside the Volume does
@@ -1632,11 +1634,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
 - **A shared host (`expose.link`, `kith share`) is open to whoever has its link**, passed on
   or read over a shoulder: it is a key, not a login, and one key for every visitor. The
   ingress checks it (its SHA-256 is all the store has) on every request before anything
-  reaches the Service, takes its own cookie out of what it passes on, and ends the host for
-  all at its time. The key is in the address of the first page only, which gives it to no
-  other site and is kept in no cache. Whoever may apply a Service can share any
-  Service of the namespace, as they could expose it to all. An older kithd does not
-  know the field and serves no such host.
+  reaches the Service, takes its own cookie and the key out of what it passes on, and ends the
+  host for all, open connections included, at its time or when its Service is deleted. The key is
+  in the address of ingress's own first page only, which gives it to no other site and is kept in
+  no cache; who follows the link again is sent on to the address without it. Whoever may apply a Service can share any
+  Service of the namespace, as they could expose it to all. The field is
+  refused until every node is updated (store format 11).
 - **A host that no Namespace keeps goes to whoever exposes it first**, and, with
   `--acme`, has a certificate ordered for it. Keep the hosts you serve with a
   Namespace's `hosts`. Where none is kept, the first Service is the one the store says
