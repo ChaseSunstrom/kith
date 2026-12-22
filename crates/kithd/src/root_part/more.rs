@@ -76,6 +76,9 @@ pub enum More {
         floor: SystemTime,
         tidy: Option<SystemTime>,
     },
+    /// The minor NVIDIA's driver gives its card at this place on the PCI bus: its files are in no /proc but
+    /// the node's.
+    Nvidia { address: String },
     /// The address the network gave this machine, where kithd asked for one.
     Address,
     /// The clock set to `us` microseconds since 1970 (`rtc`: the hardware one).
@@ -152,6 +155,7 @@ pub enum Said {
     Number(u32),
     Pod(Given),
     Address(Option<Ipv4Addr>),
+    Minor(Option<u32>),
     Counted(Vec<Counted>),
     Unused {
         tidied: u64,
@@ -232,6 +236,10 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
             })
         }
         More::Unused { keep, .. } => few("references", keep.len()),
+        More::Nvidia { address } => match crate::devices::is_pci_address(address) {
+            true => Ok(()),
+            false => Err("no place on the PCI bus".into()),
+        },
         More::Clock { us, .. } => match *us > 0 {
             true => Ok(()),
             false => Err("a time before 1970".into()),
@@ -459,6 +467,10 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             Ok((Said::Unused { tidied, unused }, Vec::new()))
         }
         More::Address => Ok((Said::Address(crate::init::address()), Vec::new())),
+        More::Nvidia { address } => {
+            let minor = crate::devices::minor(Path::new("/proc"), &address);
+            Ok((Said::Minor(minor), Vec::new()))
+        }
         More::Clock { us, rtc } => done(crate::clock::set_here(us, rtc).map_err(text)),
         More::Enter { id, argv, options } => {
             let events = rest.events.clone().ok_or("this root part tells nothing")?;
@@ -682,6 +694,15 @@ pub fn yes(more: More) -> Result<bool, String> {
 pub fn path(more: More) -> Result<PathBuf, String> {
     said(more, Vec::new(), |said| match said {
         Said::Path(path) => Some(path),
+        _ => None,
+    })
+}
+
+/// The minor of NVIDIA's card at `address` on the PCI bus.
+pub fn nvidia(address: &str) -> Result<Option<u32>, String> {
+    let address = address.into();
+    said(More::Nvidia { address }, Vec::new(), |said| match said {
+        Said::Minor(minor) => Some(minor),
         _ => None,
     })
 }
