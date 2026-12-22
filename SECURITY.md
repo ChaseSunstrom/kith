@@ -1173,9 +1173,14 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     changes. At format 7 with required signing, access changes need an admin
     signature and an Identity certificate request must include its public key.
     A returning machine cannot tell from a snapshot or the log alone whether
-    it missed a revocation or Node deletion. Until T-1819 is resolved, check
-    access rules and live Nodes against a separate trusted record before
-    letting users back in.
+    it missed a revocation or Node deletion. With required signing it asks its
+    other voters to compare access records and Node identities. A discrepancy
+    is reported in the log, in `kith node status` and as `current: false` on
+    the signing route. **A returning machine can still act on old rights until
+    it catches up.** The warning does not block requests, snapshot installation,
+    leader work or worker views. A compromised daemon can also lie about its
+    read-back of a change. Check access and live Nodes against a separate trusted
+    record before letting users back in. Keep a suspect machine isolated.
     The initial copy of the store and ordinary workload data in snapshots
     still depend on a trusted source. See docs/adr-taken-node.md for upgrade and
     catch-up limits. One Cluster that

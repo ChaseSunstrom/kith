@@ -667,10 +667,17 @@ fn signs(tag: &str, args: &[&str], method: &str, path: &str) {
     let said = format!("{err}{}", String::from_utf8_lossy(&out.stdout));
     assert!(!said.contains(PASSPHRASE), "{said}");
     let asked = asked.lock().unwrap();
-    let changes: Vec<&Asked> = asked.iter().filter(|(method, ..)| method != "GET").collect();
-    let [change] = changes[..] else {
-        panic!("{args:?}: {asked:?}")
-    };
+    let mut requests = asked.iter().filter(|(method, ..)| method != "GET");
+    let change = requests.next().expect("one signed change");
+    if method == "DELETE" {
+        // The write is followed by a read under the Identity's Roles.
+        // It must name the deleted Node and carry no admin signature.
+        let (verb, route, signature, body) = requests.next().expect("check the deletion");
+        assert_eq!((verb.as_str(), route.as_str()), ("POST", "/v1/access-readback"));
+        assert!(signature.is_none());
+        assert_eq!(body, r#"{"Node/n2":null}"#);
+    }
+    assert!(requests.next().is_none(), "unexpected additional request for {args:?}");
     assert_eq!((change.0.as_str(), change.1.as_str()), (method, path));
     assert!(is_admins(&cluster, change), "{change:?}");
     // (Nor is the passphrase, or anything but the signature it made, ever sent.)

@@ -92,6 +92,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/signing", get(crate::access_sign::signing))
         .route("/v1/watch", get(watch))
         .route("/v1/resources", get(list))
+        .route("/v1/access-readback", post(crate::continuity::readback::check))
         .route("/v1/resources/{*key}", get(get_one).delete(delete))
         .route("/v1/history/{*key}", get(history))
         .route("/v1/rollback/{*key}", post(rollback))
@@ -410,7 +411,11 @@ pub(crate) fn unheld(rights: Vec<Right>, store: &Store, may: impl Fn(&Right) -> 
 
 /// A refusal, with the reason, unless `caller` has each of `rights`. The refusal goes in
 /// the audit log.
-fn allowed(shared: &Shared, caller: &Caller, rights: impl FnOnce(&Store) -> Vec<Right>) -> Result<(), ApiError> {
+pub(crate) fn allowed(
+    shared: &Shared,
+    caller: &Caller,
+    rights: impl FnOnce(&Store) -> Vec<Right>,
+) -> Result<(), ApiError> {
     let (refused, stored) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let grants = Grants::of(caller, &state.store);

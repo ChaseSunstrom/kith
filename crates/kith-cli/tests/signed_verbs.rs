@@ -494,7 +494,33 @@ impl Kithd {
         let out = kith.wait_with_output().unwrap();
         let said = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
         let got = self.got.lock().unwrap().clone();
-        let changes = got.into_iter().filter(|got| got.method != "GET").collect();
+        let mut changes: Vec<_> = got.into_iter().filter(|got| got.method != "GET").collect();
+        // The mock returns each applied resource unchanged. A confirmation
+        // must follow that write, request exactly its keys and values, and
+        // carry the socket signature only at the local socket.
+        if let [write, check] = changes.as_slice()
+            && check.path == "/v1/access-readback"
+        {
+            assert_eq!((write.method.as_str(), write.path.as_str()), ("POST", "/v1/apply"));
+            assert_eq!(check.method, "POST");
+            if self.at[0] == "--socket" {
+                assert!(check.is_signed(&self.id));
+            } else {
+                assert!(check.signature.is_none());
+            }
+            let sent: Vec<Value> = serde_json::from_str(&write.body).unwrap();
+            let [resource] = sent.as_slice() else {
+                panic!("expected a single access change");
+            };
+            let kind = resource["kind"].as_str().unwrap();
+            assert!(matches!(kind, "Cluster" | "KindDefinition"));
+            let key = format!("{kind}/{}", resource["metadata"]["name"].as_str().unwrap());
+            assert_eq!(
+                serde_json::from_str::<Value>(&check.body).unwrap(),
+                json!({(key):resource})
+            );
+            changes.pop();
+        }
         (out.status.success(), said.concat(), changes)
     }
 }
