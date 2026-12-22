@@ -669,7 +669,9 @@ messages are kept off the picture while it is drawn (the console's log level is 
 back when the picture is handed back), and a failure is written as text where it can be read. With
 no such screen the install is text only, as before. The answers are still typed, one line each, as
 above, and the text stays on the serial line. An encrypted install's recovery key is shown on the screen too. When the
-answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; an
+answers were typed, that screen holds until a key is pressed, or for five minutes, then clears; with no screen, the
+console says "Write this key down, then press Enter." and the install waits for that line the same
+way (five minutes at most) before it powers off; an
 install that was given its answers (from a file, a URL, or the network) does not stop for it. The
 picture is cleared from the text console when the installer hands the screen back. The key is
 written to the serial line as before, and to no log or kernel ring.

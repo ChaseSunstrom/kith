@@ -767,6 +767,26 @@ fn screen() -> std::sync::MutexGuard<'static, Option<fb::Device>> {
     SCREEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Hold a recovery key that was just shown, where the install is answered at the console: on
+/// the screen, if there is one, until a line is typed or `wait` goes by, then cleared.
+fn hold_recovery_key(
+    screen: &mut Option<fb::Device>,
+    recovery: &str,
+    typed: &std::sync::mpsc::Receiver<String>,
+    wait: std::time::Duration,
+) -> std::io::Result<()> {
+    let Some(device) = screen.as_mut() else {
+        // (Text only: the key is held at the console, where the install was typed, until a line
+        // is typed, so that it can be written down before the machine powers off.)
+        eprintln!("kithd: install: Write this key down, then press Enter.");
+        return wait_for_key_line(typed, wait);
+    };
+    let mut frame = device.frame();
+    let key = format!("Recovery key:\n{recovery}");
+    fb::draw_question(&mut frame, &fb::STOPS, fb::STOPS.len() - 1, &key, fb::KEY);
+    fb::hold_until_key(device, &frame, || wait_for_key_line(typed, wait))
+}
+
 /// Take the framebuffer if there is one (and it is not held yet): whether one is held.
 fn open_screen() -> bool {
     let mut held = screen();
@@ -1124,19 +1144,13 @@ pub async fn run(source: String) -> ! {
                     // goes by), then cleared.
                     let held = tokio::task::spawn_blocking(move || {
                         let mut held = screen();
-                        let Some(device) = held.as_mut() else {
-                            return Ok(());
-                        };
-                        let mut frame = device.frame();
-                        let key = format!("Recovery key:\n{recovery}");
-                        fb::draw_question(&mut frame, &fb::STOPS, fb::STOPS.len() - 1, &key, fb::KEY);
                         let typed = typed.lock().expect("nothing panics holding the keyboard");
-                        fb::hold_until_key(device, &frame, || wait_for_key_line(&typed, KEY_WAIT))
+                        hold_recovery_key(&mut held, &recovery, &typed, KEY_WAIT)
                     });
                     match held.await {
                         Ok(Ok(())) => {}
-                        Ok(Err(e)) => eprintln!("kithd: install: the recovery key's screen: {e}"),
-                        Err(e) => eprintln!("kithd: install: the recovery key's screen: {e}"),
+                        Ok(Err(e)) => eprintln!("kithd: install: the recovery key's hold: {e}"),
+                        Err(e) => eprintln!("kithd: install: the recovery key's hold: {e}"),
                     }
                 }
             }
@@ -1796,6 +1810,22 @@ mod tests {
         assert!(told.is_ok(), "{told:?}");
         // Disk, Name, Address, Join (its address and its token), Encryption, Erase: fb::STOPS.
         assert_eq!(stops, [0, 1, 2, 3, 3, 4, 5]);
+    }
+
+    /// An encrypted install's recovery key is held at the console when there is no screen, until a
+    /// line is typed or the wait goes by: it is not released at once, where nobody could copy it
+    /// down (the key is shown once, and the machine powers off after the hold).
+    #[test]
+    fn a_recovery_key_with_no_screen_is_held_until_a_line_is_typed() {
+        let (lines, typed) = std::sync::mpsc::channel::<String>();
+        let mut none: Option<fb::Device> = None;
+        let started = std::time::Instant::now();
+        hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_millis(200)).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(200), "the key was released with nobody typing");
+        lines.send(String::new()).unwrap();
+        let started = std::time::Instant::now();
+        hold_recovery_key(&mut none, "0000-0000", &typed, std::time::Duration::from_secs(10)).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "a line did not release the key");
     }
 
     /// A disk whose logical sectors are not 512 bytes, or whose size of them cannot be read, is
