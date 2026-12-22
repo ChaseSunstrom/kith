@@ -1606,16 +1606,6 @@ fn made_of_empty(stored: Option<&str>, cluster: &str) -> bool {
     stored == Some(signing::public(&signing::key("", cluster)).as_str())
 }
 
-/// Whether a write is signed: where the cluster requires the admin's signature, and when it replaces
-/// a key made of an empty passphrase (`replacing_empty`), even where it does not.
-fn signs(required: bool, replacing_empty: bool) -> bool {
-    required || replacing_empty
-}
-
-/// Set by `kith admin key` when the key it replaces was made of an empty passphrase: that write is
-/// signed with the empty passphrase's key, which the guard takes only when it is signed.
-static REPLACING_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The admin's key from it, for the cluster kithd named: one cluster per run.
 static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::OnceLock::new();
 
@@ -1630,8 +1620,7 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
         return Ok(None);
     }
     let status: serde_json::Value = request(kithd, "GET", "/v1/cluster", b"")?;
-    let replacing = REPLACING_EMPTY.load(std::sync::atomic::Ordering::SeqCst);
-    if !signs(status["signing"] == "required", replacing) {
+    if status["signing"] != "required" {
         return Ok(None);
     }
     let Some(cluster) = status["clusterId"].as_str() else {
@@ -1650,14 +1639,8 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
                 let typed = admin_passphrase("The admin's passphrase, which signs this change: ", false)?;
                 // (An empty one signs only a cluster whose key an older kith made of it, so that cluster keeps
                 // its writes until its owner sets a real key. `kith admin key` makes no new empty one.)
-                if typed.is_empty() {
-                    if !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
-                        return fail(NO_PASSPHRASE);
-                    }
-                    eprintln!(
-                        "kith: this cluster's admin key was made from an empty passphrase: anyone who can read \
-                         its cluster id can sign as its admin. Set a real one with `kith admin key`."
-                    );
+                if typed.is_empty() && !made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster) {
+                    return fail(NO_PASSPHRASE);
                 }
                 let _ = PASSPHRASE.set(typed);
             }
@@ -2027,7 +2010,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         .history(&key)?
                         .into_iter()
                         .find(|was| was.resource.metadata.revision == Some(to))
-                        .ok_or_else(|| format!("error: {key} has no revision {to}"))?;
+                        .ok_or_else(|| format!("{key} has no revision {to}"))?;
                     let mut resource = was.resource;
                     resource.metadata.revision = Some(base);
                     backend
@@ -2297,7 +2280,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         serde_json::from_slice(&done).or_else(|e| fail(format!("reading kithd's reply: {e}")))?;
                     for link in done["leftOut"].as_array().into_iter().flatten() {
                         let link = link.as_str().unwrap_or_default();
-                        eprintln!("left out, a link that points out of the volume: {}", shown(link));
+                        eprintln!("left out, a link that points out of the volume: {link}");
                     }
                     println!(
                         "{} files ({} bytes) are in volume {name} on node {}",
@@ -2673,21 +2656,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let Some(cluster_id) = status["clusterId"].as_str() else {
                 return fail("kithd gave no cluster id to derive the key with: update kithd");
             };
-            // (A key made of an empty passphrase is replaced by a write signed with that same key: the
-            // guard lets a change of the admin's key through only when the current admin key signed it.)
-            let replacing_empty = made_of_empty(stored_admin_key(kithd)?.as_deref(), cluster_id);
             let passphrase = admin_passphrase("A passphrase for the admin's key: ", true)?;
             if passphrase.is_empty() {
                 return fail(NO_PASSPHRASE);
             }
             let public = signing::public(&signing::key(&passphrase, cluster_id));
-            if replacing_empty {
-                REPLACING_EMPTY.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = PASSPHRASE.set(String::new());
-            } else {
-                // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
-                let _ = PASSPHRASE.set(passphrase);
-            }
+            // (The write below is signed with this same passphrase: the key it sets, if it is the one there.)
+            let _ = PASSPHRASE.set(passphrase);
             let clusters = backend.list(Some("Cluster"))?;
             let [mut cluster] = <[Resource; 1]>::try_from(clusters)
                 .map_err(|all| format!("error: {} Clusters: exactly one is needed to set its key", all.len()))?;
@@ -3896,15 +3871,6 @@ mod drain_tests {
         let typed = super::signing::public(&super::signing::key("x", "c-1"));
         assert!(!super::made_of_empty(Some(&typed), "c-1"));
         assert!(!super::made_of_empty(None, "c-1"));
-    }
-
-    /// The replacement of an empty-passphrase key is signed by that key even where the cluster is
-    /// open: the guard takes such a change only when it is signed, so an open cluster needs it too.
-    #[test]
-    fn replacing_an_empty_key_is_signed_even_on_an_open_cluster() {
-        assert!(super::signs(true, false));
-        assert!(!super::signs(false, false));
-        assert!(super::signs(false, true));
     }
 
     #[test]

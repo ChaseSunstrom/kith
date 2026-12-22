@@ -173,14 +173,6 @@ The workload controller has no debounce. A change wakes it immediately. A proces
 or a pending deadline can also wake it, and it checks again after at most 10 seconds
 when idle.
 
-## Going back to a revision
-
-`POST /v1/rollback/KEY?to=N` puts revision N of a resource back, where `KEY` is its kind, namespace
-and name (`kith rollback` takes the same). With `base=R` as well, the rollback is an apply of revision N
-over the revision R the caller read, so it is a conflict when the resource has moved on since. A signed
-request (on a cluster with `spec.signing: required`) with a `base` is refused: its signature covers
-`to` alone, so it is sent as an apply of that revision instead.
-
 ## Kinds of your own
 
 A `KindDefinition` makes a new kind, whose resources are applied, listed, watched, kept with
