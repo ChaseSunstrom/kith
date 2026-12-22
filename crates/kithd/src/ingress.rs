@@ -452,22 +452,26 @@ fn lan_issued(der: &[u8]) -> bool {
     issuer_name(der).is_some_and(|issuer| issuer == common_name_der(crate::pki::LAN_CA_CN).as_slice())
 }
 
-/// Whether the certificate `chain` with `key` is one `host` keeps at `at`: good for `host`, not due for
-/// another, and issued by the LAN CA exactly when the host is `issuer: cluster` (a LAN name is the LAN CA's
-/// whatever its issuer says). One helper for what is wanted (`look_at`), what is asked for (`order_batch`) and
-/// what the cluster makes (`issue_cluster`), so that the three cannot disagree about a host moved from one
-/// issuer to the other.
+/// Whether the certificate `chain` with `key` is one `host` keeps at `at` (see [`kept_leaf`]): parsed here
+/// once. The one rule for what is wanted (`look_at`), what is asked for (`order_batch`) and what the cluster
+/// makes (`issue_cluster`).
 fn kept_for(chain: &str, key: &str, host: &str, cluster: bool, at: u64) -> bool {
     let Some(read) = crate::pki::certified(chain, key, host).ok() else {
         return false;
     };
-    let Some(leaf) = read.cert.first() else {
-        return false;
-    };
+    read.cert.first().is_some_and(|leaf| kept_leaf(leaf, host, cluster, at))
+}
+
+/// Whether the leaf `leaf` (DER) is one `host` keeps at `at`: not due for another, and never written over
+/// while it is good unless the LAN CA's own. The rule is one-way: a LAN name and a `cluster` host are the
+/// cluster's to keep as the LAN CA made them; an authority's host keeps any certificate the LAN CA did not
+/// sign, so one the owner applied, or a good one from an authority, is not written over (audit). A host
+/// moved from `cluster` to acme is wanted at once while its certificate is the LAN CA's (`look_at`).
+fn kept_leaf(leaf: &[u8], host: &str, cluster: bool, at: u64) -> bool {
     let Some((from, until)) = validity(leaf) else {
         return false;
     };
-    !due(from, until, at) && (host.ends_with(LAN_SUFFIX) || lan_issued(leaf) == cluster)
+    !due(from, until, at) && (host.ends_with(LAN_SUFFIX) || cluster || !lan_issued(leaf))
 }
 
 /// The issuer Name of the certificate `der`, as DER (its tag and contents).
@@ -1166,11 +1170,10 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
         // (What is kept under the host's issuer, `kept_for`: a LAN CA's certificate is not kept for a host an
         // authority is to certify, however fresh, so the host is wanted. Its old certificate is served until
         // the order succeeds, as `certificates` below keeps it.)
-        let kept = read.is_some()
-            && held
-                .get("tls.crt")
-                .zip(held.get("tls.key"))
-                .is_some_and(|(chain, key)| kept_for(chain, key, host, exposed.cluster, at));
+        let kept = read
+            .as_ref()
+            .and_then(|read| read.cert.first())
+            .is_some_and(|leaf| kept_leaf(leaf, host, exposed.cluster, at));
         if !kept {
             // (A LAN name is no authority's to certify: the node that holds the LAN CA makes it.)
             if !host.ends_with(LAN_SUFFIX) {
@@ -1637,6 +1640,20 @@ fn to_say(store: &Store, me: &str, holds: Option<&str>) -> Option<String> {
 #[cfg(test)]
 thread_local! {
     static BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Whether a test's batches find the account write refused (no store refuses it today).
+    static REFUSE_ACCOUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the account write of a batch is refused (a test's, `REFUSE_ACCOUNT`).
+#[cfg(test)]
+fn refusing_account() -> bool {
+    REFUSE_ACCOUNT.with(|refuse| refuse.get())
+}
+
+/// Whether the account write of a batch is refused: never, outside a test.
+#[cfg(not(test))]
+fn refusing_account() -> bool {
+    false
 }
 
 /// What the order batches of `run` keep between them: the hosts asked and when, the waits on workers,
@@ -1672,6 +1689,9 @@ async fn order_batch(
     BATCHES.with(|n| n.set(n.get() + 1));
     let shared: &Shared = &shared;
     let Some(account) = account else {
+        if refusing_account() {
+            return (batch, Progress::Refused);
+        }
         let made = acme::Account::generate().map(|key| json!({ "key": BASE64.encode(key) }));
         let put = match made {
             Ok(data) => put(shared, ACCOUNT, data).await,
@@ -1782,6 +1802,11 @@ enum Progress {
     Refused,
 }
 
+/// Whether the account write was refused less than a minute ago: then no batch starts, whatever woke the loop.
+fn refused_within_minute(refused_at: Option<Instant>) -> bool {
+    refused_at.is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+}
+
 /// Whether the next batch waits for a change in the store or a minute, after a batch that ended. Not after one
 /// that made something; always after one whose account write was refused; after an idle one, not when a change
 /// came during it (the change may be what it was waiting for).
@@ -1853,6 +1878,8 @@ pub async fn run(
     let mut hold = false;
     // (Whether a change in the store came while the batch in hand ran.)
     let mut changed_in_batch = false;
+    // (When the last account write was refused: no batch starts within a minute of it, whatever wakes the loop.)
+    let mut refused_at: Option<Instant> = None;
     loop {
         let (leading, term) = {
             let metrics = shared.raft.metrics().borrow().clone();
@@ -1931,7 +1958,7 @@ pub async fn run(
                     halt.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            Some(directory) if !wanting.is_empty() && !hold => {
+            Some(directory) if !wanting.is_empty() && !hold && !refused_within_minute(refused_at) => {
                 if let Some(state) = batch.take() {
                     halt.store(false, std::sync::atomic::Ordering::Relaxed);
                     ordering = Some(tokio::spawn(order_batch(
@@ -1967,6 +1994,9 @@ pub async fn run(
             Woke::Ended(Ok((back, progress))) => {
                 ordering = None;
                 batch = Some(back);
+                if progress == Progress::Refused {
+                    refused_at = Some(Instant::now());
+                }
                 hold = ended_hold(progress, changed_in_batch);
                 changed_in_batch = false;
             }
@@ -4919,5 +4949,156 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         .unwrap();
         store.apply_all(vec![cluster]).unwrap();
         assert_eq!(lan_domains(&store), ["corp.example"]);
+    }
+
+    /// A fresh certificate on an `issuer: cluster` host that the LAN CA did not sign (the owner applied it) is
+    /// kept: it is not wanted, and the cluster CA does not write over it, key and all (audit).
+    #[tokio::test]
+    async fn a_cluster_host_keeps_a_fresh_certificate_the_lan_ca_did_not_sign() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("cluster-keeps", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        shared
+            .raft
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leads")
+            .await
+            .unwrap();
+        let source = "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: nas, namespace: shop }\n\
+             spec: { selector: { app: nas }, ports: [{ port: 80 }], expose: { host: nas.home.lan, via: edge, issuer: cluster } }\n";
+        let resources = Resource::from_source(source).unwrap().into_iter().map(Result::unwrap);
+        shared
+            .submit(kith_store::Command::Apply {
+                resources: resources.collect(),
+                at: now(),
+            })
+            .await
+            .unwrap();
+        let (chain, key) = other_issuers_certificate("nas.home.lan");
+        let applied = serde_json::from_value::<Resource>(json!({
+            "apiVersion": "kith.dev/v1", "kind": "Secret",
+            "metadata": { "name": "tls-nas.home.lan", "namespace": "shop" },
+            "spec": { "data": { "tls.crt": chain, "tls.key": key } },
+        }))
+        .unwrap()
+        .validated()
+        .unwrap();
+        shared
+            .submit(kith_store::Command::Apply {
+                resources: vec![applied],
+                at: now(),
+            })
+            .await
+            .unwrap();
+        let prefix = crate::mesh::prefix(&shared.cluster.as_ref().unwrap().me.ca);
+        let t0 = now();
+        let of = exposed_of(&shared, "nas.home.lan");
+        let (wanting, _, _) = {
+            let state = shared.store.lock().unwrap();
+            look_at(&state.store, prefix, &Web::default(), false, t0)
+        };
+        assert!(
+            !wanting.iter().any(|(host, _)| host == "nas.home.lan"),
+            "a fresh certificate the LAN CA did not sign is kept on a cluster host, not wanted"
+        );
+        let before = secret(&shared.store.lock().unwrap().store, "Secret/shop/tls-nas.home.lan");
+        let held = shared.cluster.as_ref().unwrap().ca.as_ref().unwrap();
+        issue_cluster(
+            &shared,
+            held,
+            "nas.home.lan",
+            &of,
+            Duration::from_secs(600),
+            t0,
+            &mut BTreeMap::new(),
+        )
+        .await;
+        let after = secret(&shared.store.lock().unwrap().store, "Secret/shop/tls-nas.home.lan");
+        assert_eq!(
+            after, before,
+            "the cluster CA does not write over the certificate it did not sign"
+        );
+    }
+
+    /// A refused account write, through `run`: the store's changes that come after it (each wakes the loop)
+    /// start no batch within the minute after the refusal (audit: a change cleared the hold).
+    #[tokio::test]
+    async fn a_refused_account_write_starts_no_batch_for_a_minute_through_run() {
+        let host = "refused-account.example.org";
+        let shared = leader_with_services("refused-account", &exposed_service("nas", host)).await;
+        REFUSE_ACCOUNT.with(|refuse| refuse.set(true));
+        let before = BATCHES.with(|n| n.get());
+        let (stop, stopping) = watch::channel(false);
+        // (Nothing is asked: the account write is refused before any order.)
+        let looping = tokio::spawn(run(
+            shared.clone(),
+            Some("http://127.0.0.1:9/directory".to_string()),
+            None,
+            stopping,
+        ));
+        settles("the first batch is refused", || BATCHES.with(|n| n.get()) > before).await;
+        for n in 0..4 {
+            let said = kith_store::Command::Patch {
+                statuses: vec![(
+                    "Service/shop/nas".to_string(),
+                    serde_json::Map::from_iter([(
+                        "tls".to_string(),
+                        json!({ "state": "error", "message": format!("change {n}"), "by": "elsewhere", "at": now() }),
+                    )]),
+                )],
+            };
+            shared.submit(said).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let started = BATCHES.with(|n| n.get()) - before;
+        stop.send(true).unwrap();
+        looping.await.unwrap();
+        REFUSE_ACCOUNT.with(|refuse| refuse.set(false));
+        assert_eq!(
+            started, 1,
+            "no batch starts within the minute after a refused account write"
+        );
+    }
+
+    /// Through `run`: a node that stops ordering while its first host's order is slow does not go on to the
+    /// second host, and asks for it only once it orders again (audit: the halt is set and cleared by the loop).
+    #[tokio::test]
+    async fn run_halts_at_the_next_host_when_the_node_stops_ordering_and_asks_again_once_it_orders() {
+        let source =
+            exposed_service("first", "a-first.example.org") + &exposed_service("second", "b-second.example.org");
+        let shared = leader_with_services("halt-through-run", &source).await;
+        let refuser = refuser(true).await;
+        let (stop, stopping) = watch::channel(false);
+        let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the first host's order is under way", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
+        let serves = |ingress: bool| kith_store::Command::Patch {
+            statuses: vec![(
+                "Node/edge".to_string(),
+                serde_json::Map::from_iter([("serves".to_string(), json!({ "ingress": ingress }))]),
+            )],
+        };
+        // The node stops ordering, and the slow order ends: the batch stops before the second host.
+        shared.submit(serves(false)).await.unwrap();
+        refuser.held.lock().unwrap().clear();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the second host is not asked while this node does not order"
+        );
+        // It orders again: the second host is asked.
+        shared.submit(serves(true)).await.unwrap();
+        settles("the second host is asked once this node orders again", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) >= 2
+        })
+        .await;
+        stop.send(true).unwrap();
+        looping.await.unwrap();
     }
 }

@@ -243,7 +243,12 @@ impl Ca {
                 // (A key written over with nothing kept of its root is kept beside it first, whole.)
                 None => {
                     if let Some(key) = read_optional(Some(dir), "lan.key")? {
-                        write_whole(&dir.join("lan.key.stray"), key.as_bytes())
+                        // (A name with the time, and a number when that is taken: a heal cut short twice keeps both.)
+                        let stray = (0_u32..)
+                            .map(|n| dir.join(format!("lan.key.stray-{}-{n}", kith_api::store::now())))
+                            .find(|path| !path.exists())
+                            .expect("a name not taken");
+                        write_whole(&stray, key.as_bytes())
                             .map_err(|e| format!("keeping lan.key beside its replacement: {e}"))?;
                     }
                 }
@@ -689,12 +694,46 @@ mod tests {
             if state == 4 {
                 // (The key a cut left in use is kept beside the new one before it is written over.)
                 assert_eq!(
-                    std::fs::read_to_string(dir.join("lan.key.stray")).unwrap(),
-                    fresh_key,
+                    strays(&dir),
+                    vec![fresh_key.to_string()],
                     "state {state}: the key written over is kept"
                 );
             }
         }
+    }
+
+    /// The keys kept as strays in `dir` (`lan.key.stray-<time>-<n>`), by name.
+    fn strays(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("lan.key.stray-"))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|name| std::fs::read_to_string(dir.join(name)).unwrap())
+            .collect()
+    }
+
+    /// A heal cut short again keeps the stray key of the first heal: the second writes a name of its own
+    /// (audit: a fixed name was written over).
+    #[test]
+    fn a_second_heal_keeps_the_first_stray_key() {
+        let soon = Lan::made(root_params_ending(SystemTime::now() + Duration::from_secs(20 * 86_400))).unwrap();
+        let (first, second) = (Lan::create().unwrap().key_pem(), Lan::create().unwrap().key_pem());
+        let dir = crate::scratch::Scratch::new("kithd-lan-stray-twice");
+        drop(Ca::create().unwrap().keep_in(&dir));
+        cut_at(&dir, &soon, &first, 4);
+        Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
+        cut_at(&dir, &soon, &second, 4);
+        Ca::create().unwrap().keep_in(&dir).lan_root_when(true).unwrap();
+        let mut kept = strays(&dir);
+        kept.sort();
+        let mut both = vec![first, second];
+        both.sort();
+        assert_eq!(kept, both, "both keys heal kept");
     }
 
     /// After a completed replacement `lan.crt.old` stays: it proves nothing about a cut. With one file of
