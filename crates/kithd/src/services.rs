@@ -49,7 +49,7 @@ use kith_api::store::Store;
 use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -241,6 +241,30 @@ fn open_keys(
     relay: Option<(IpAddr, u16)>,
 ) -> Vec<(IpAddr, u16)> {
     listening.keys().copied().filter(|key| Some(*key) != relay).collect()
+}
+
+/// The keys of `keys` on ports 80 and 443 that the ingress has while `elsewhere`: it binds them
+/// dual-stack, so a listener of kithd's on one of them, IPv4 included, would clash with it (T-1759).
+fn ingress_keys(keys: &BTreeSet<(IpAddr, u16)>, elsewhere: bool) -> BTreeSet<(IpAddr, u16)> {
+    keys.iter()
+        .copied()
+        .filter(|(_, port)| elsewhere && [443, 80].contains(port))
+        .collect()
+}
+
+/// The Service key a connection the ingress handed over is for: an IPv4 Service address arrives
+/// as an IPv4-mapped one, and is that key.
+fn stray_key(at: SocketAddrV6) -> (IpAddr, u16) {
+    match at.ip().to_ipv4_mapped() {
+        Some(v4) => (IpAddr::V4(v4), at.port()),
+        None => (IpAddr::V6(*at.ip()), at.port()),
+    }
+}
+
+/// Whether a connection the ingress handed over from `from` is served: from the mesh, or from
+/// this node's own IPv4 client (on the loopback, which a Service's IPv4 address is held on).
+fn stray_from(prefix: Ipv6Addr, from: Ipv6Addr) -> bool {
+    kith_mesh::in_mesh(prefix, from) || from.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
 }
 
 /// The port of `workload` a connection to the Service port `port` goes to.
@@ -1580,9 +1604,9 @@ pub async fn run(
                 else {
                     continue;
                 };
-                if kith_mesh::in_mesh(prefix, *from.ip()) {
+                if stray_from(prefix, *from.ip()) {
                     let proxy = proxy.clone();
-                    tokio::spawn(async move { proxy.serve((IpAddr::V6(*at.ip()), at.port()), stream).await });
+                    tokio::spawn(async move { proxy.serve(stray_key(at), stream).await });
                 }
             }
             elsewhere.store(false, Ordering::Relaxed);
@@ -1758,8 +1782,9 @@ pub async fn run(
             })
             .collect();
         let elsewhere = elsewhere.load(Ordering::Relaxed);
-        // (The ingress has these ports of the IPv6 addresses only.)
-        keys.retain(|(at, port)| !(elsewhere && at.is_ipv6() && [443, 80].contains(port)));
+        // (The ingress has these ports, of the IPv4 and the IPv6 addresses alike: they are not listened on here.)
+        let held_by_ingress = ingress_keys(&keys, elsewhere);
+        keys.retain(|key| !held_by_ingress.contains(key));
         // (No thread, and no listener, before there is a Service: a node that has none
         // has nothing to pass on, and nothing on it waits.)
         if threads.is_empty() && !wanted.is_empty() {
@@ -1829,7 +1854,10 @@ pub async fn run(
             listening.insert(key, tasks.collect());
         }
         // (Only what is listened on is open to the pods, the tables made again when that changes.)
-        crate::pods::open_to(&shared, open_keys(&listening, relay));
+        // (The ingress's IPv4 ones are open to the pods as well: it hands them on to the Services.)
+        let mut open = open_keys(&listening, relay);
+        open.extend(held_by_ingress.iter().filter(|(at, _)| at.is_ipv4()).copied());
+        crate::pods::open_to(&shared, open);
         install(&mut kernel, entries, &listening);
         let again = Duration::from_millis(if waiting { 500 } else { 5000 });
         tokio::select! {
@@ -2278,6 +2306,62 @@ fn thread_by(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While the ingress has ports 80 and 443, kithd's listeners leave them to it on both families:
+    /// an IPv4 Service address's listener would clash with the ingress's dual-stack one (T-1759).
+    #[test]
+    fn a_service_address_on_80_or_443_is_the_ingress_s_while_it_is_elsewhere() {
+        let at = |text: &str| text.parse::<IpAddr>().unwrap();
+        let keys: BTreeSet<(IpAddr, u16)> = [
+            (at("100.87.0.5"), 443),
+            (at("100.87.0.5"), 80),
+            (at("100.87.0.5"), 8080),
+            (at("fd00::5"), 443),
+            (at("fd00::5"), 8080),
+        ]
+        .into_iter()
+        .collect();
+        let held = ingress_keys(&keys, true);
+        assert!(
+            held.contains(&(at("100.87.0.5"), 443)),
+            "the IPv4 443 is the ingress's: {held:?}"
+        );
+        assert!(
+            held.contains(&(at("100.87.0.5"), 80)),
+            "the IPv4 80 is the ingress's: {held:?}"
+        );
+        assert!(held.contains(&(at("fd00::5"), 443)));
+        assert_eq!(held.len(), 3, "only ports 80 and 443 are the ingress's: {held:?}");
+        assert!(
+            ingress_keys(&keys, false).is_empty(),
+            "nothing is the ingress's without it"
+        );
+    }
+
+    /// A connection the ingress hands over for an IPv4 Service address comes under its IPv4 key, and
+    /// is served for a mesh peer and for this node's own IPv4 client (the loopback), never for others.
+    #[test]
+    fn a_handed_over_connection_is_for_the_v4_key_and_served_from_the_mesh_or_loopback() {
+        let prefix = kith_mesh::prefix(b"ca");
+        let mapped = |text: &str| SocketAddrV6::new(text.parse::<Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0);
+        assert_eq!(
+            stray_key(mapped("100.87.0.5")),
+            (IpAddr::V4("100.87.0.5".parse().unwrap()), 443)
+        );
+        let mesh = kith_mesh::node_address(prefix, "node-a");
+        assert_eq!(stray_key(SocketAddrV6::new(mesh, 443, 0, 0)), (IpAddr::V6(mesh), 443));
+
+        let peer = kith_mesh::node_address(prefix, "node-b");
+        assert!(stray_from(prefix, peer), "a mesh peer is served");
+        let loopback = "127.0.0.1".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert!(stray_from(prefix, loopback), "this node's own IPv4 client is served");
+        let outside = "203.0.113.7".parse::<Ipv4Addr>().unwrap().to_ipv6_mapped();
+        assert!(!stray_from(prefix, outside), "an outside IPv4 client is not");
+        assert!(
+            !stray_from(prefix, "2001:db8::7".parse().unwrap()),
+            "an outside IPv6 client is not"
+        );
+    }
 
     /// A spawn that fails (EAGAIN at a thread limit) on the async thread: an error back, and no
     /// runtime to drop there (tokio panics on that).

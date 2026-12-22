@@ -733,12 +733,29 @@ impl Door {
                 continue;
             };
             match stream.local_addr() {
-                Ok(SocketAddr::V6(at)) if kith_mesh::in_mesh(self.prefix, *at.ip()) && *at.ip() != self.me => {
+                Ok(SocketAddr::V6(at))
+                    if for_services(at, self.prefix, self.me, crate::pods::service_range().as_ref()) =>
+                {
                     let _ = self.strays.send(stream);
                 }
                 _ => return (stream, from),
             }
         }
+    }
+}
+
+/// Whether a connection to `at` is for the Services and not for the ingress: to a mesh address
+/// (not this node's own), or to an IPv4 address of the Services' range (`range`), which the
+/// dual-stack listener gets as an IPv4-mapped one (T-1759).
+fn for_services(
+    at: std::net::SocketAddrV6,
+    prefix: Ipv6Addr,
+    me: Ipv6Addr,
+    range: Option<&kith_mesh::pod::Range>,
+) -> bool {
+    match at.ip().to_ipv4_mapped() {
+        Some(v4) => range.is_some_and(|range| range.contains(v4)),
+        None => kith_mesh::in_mesh(prefix, *at.ip()) && *at.ip() != me,
     }
 }
 
@@ -2127,6 +2144,40 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         assert_eq!(reader.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
+    /// A connection to an IPv4 Service address (the dual-stack listener's, IPv4-mapped) goes to the
+    /// Services, and one to any other IPv4 address (a public client's) stays with the ingress (T-1759).
+    #[test]
+    fn a_connection_to_a_v4_service_address_is_for_the_services() {
+        let prefix = kith_mesh::prefix(b"ca");
+        let me = kith_mesh::node_address(prefix, "node-a");
+        let range: kith_mesh::pod::Range = "100.87.0.0/16".parse().unwrap();
+        let mapped = |text: &str| {
+            std::net::SocketAddrV6::new(text.parse::<std::net::Ipv4Addr>().unwrap().to_ipv6_mapped(), 443, 0, 0)
+        };
+        assert!(for_services(mapped("100.87.0.5"), prefix, me, Some(&range)));
+        assert!(
+            !for_services(mapped("203.0.113.7"), prefix, me, Some(&range)),
+            "a public client is the ingress's"
+        );
+        assert!(
+            !for_services(mapped("100.87.0.5"), prefix, me, None),
+            "with no Service range, none is"
+        );
+        let peer = kith_mesh::node_address(prefix, "node-b");
+        assert!(for_services(
+            std::net::SocketAddrV6::new(peer, 443, 0, 0),
+            prefix,
+            me,
+            Some(&range)
+        ));
+        assert!(!for_services(
+            std::net::SocketAddrV6::new(me, 443, 0, 0),
+            prefix,
+            me,
+            Some(&range)
+        ));
+    }
+
     #[test]
     fn only_a_node_that_serves_or_leads_looks() {
         // (serves, worker, leading)
@@ -2226,9 +2277,14 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
             .apply(tls_resource("Secret/default/tls-web.kith.local", held).unwrap())
             .unwrap();
         let error = json!({ "state": "error", "message": "order failed", "at": 1 });
-        failing.set_status("Service/default/web", Some(json!({ "tls": error }))).unwrap();
+        failing
+            .set_status("Service/default/web", Some(json!({ "tls": error })))
+            .unwrap();
         let (_, _, naming) = look(&failing, prefix, &web, false);
-        assert!(naming.is_empty(), "the LAN name says nothing over the public host's error: {naming:?}");
+        assert!(
+            naming.is_empty(),
+            "the LAN name says nothing over the public host's error: {naming:?}"
+        );
     }
 
     #[test]
