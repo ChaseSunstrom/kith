@@ -767,7 +767,8 @@ impl ImageStore {
     /// Pull `reference` (e.g. `docker.io/library/busybox:1.36`) for this machine's
     /// platform. Under the default policy a reference pulled before is answered
     /// from the store with no network; otherwise the registry says which manifest
-    /// it points at, and layers and unpacked images already stored are reused.
+    /// it points at, and layers and unpacked images already stored are reused. It unpacks in this
+    /// process: kithd pulls with [`pull_with`](Self::pull_with), which unpacks through its root part.
     // ponytail: anonymous pulls only; registry credentials arrive with Secrets in the controller.
     pub async fn pull(&self, reference: &str, policy: PullPolicy) -> Result<Image> {
         self.pull_signed(reference, policy, &[]).await
@@ -778,7 +779,8 @@ impl ImageStore {
     /// digest, found before a layer is fetched, and every layer is fetched by the digest
     /// that manifest gives it: what is unpacked is what was signed, whatever the tag is
     /// made to name meanwhile. An image that is here counts as signed only by the keys a
-    /// signature of it was found by, here, before.
+    /// signature of it was found by, here, before. It unpacks in this process, not through a
+    /// root part: kithd's own pulls go through [`pull_with`](Self::pull_with).
     pub async fn pull_signed(&self, reference: &str, policy: PullPolicy, signed_by: &[String]) -> Result<Image> {
         let unpack = |digest: String, manifest: String, files: Vec<File>| -> Unpacking {
             let store = self.clone();
