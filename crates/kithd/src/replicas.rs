@@ -386,6 +386,25 @@ fn beside_copy(dir: &Path, aside: Option<u64>) -> std::io::Result<PathBuf> {
     Ok(dir.with_file_name(name))
 }
 
+/// The copy a swap that died between its renames left beside `target`, removed once `target` is
+/// there with data in it. With no `target`, or an empty one that may have just been made, the
+/// copy beside it may be the only one, and stays.
+fn clear_leftover(target: &Path) -> std::io::Result<()> {
+    let filled = match std::fs::read_dir(target) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if !filled {
+        return Ok(());
+    }
+    let old = beside_copy(target, None)?;
+    match crate::controller::storage::remove_tree(&old, &|| false) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Puts the directory at `new` in the place of `target`: renames only. What was in `target` is
 /// set beside it, and returned when it is to go (it is not kept: no `aside`, or it was empty);
 /// the caller removes it once the store is let go.
@@ -564,6 +583,20 @@ async fn sync(
     dir: &Dir,
     now: u64,
 ) -> Result<String, String> {
+    // (A swap that died between its renames left the copy it replaced beside the Volume: that goes
+    // now, once the Volume is there with data in it, not only at the next changed copy.)
+    let (state_path, volume) = (state.to_path_buf(), dir.clone());
+    let leftover = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let into = crate::root_part::open(&state_path, &volume)?;
+        let into = Destination::for_volume(&into)?;
+        clear_leftover(&into.path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|done| done);
+    if let Err(e) = leftover {
+        eprintln!("kithd: a copy left by a swap of {} was not removed: {e}", dir.name);
+    }
     let marker = marker(state, dir);
     let have = std::fs::read_to_string(&marker).ok();
     let have = have.as_deref().map(str::trim).filter(|have| crate::blobs::named(have));
@@ -1115,6 +1148,32 @@ mod tests {
         assert!(free, "the store is held while the copy it replaces is removed");
         assert_eq!(std::fs::read_to_string(into.join("file")).unwrap(), "new");
         assert!(!root.join(".d.old").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_a_swap_left_beside_a_volume_goes_once_the_volume_is_there() {
+        let root = std::env::temp_dir().join(format!("kith-replica-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, old, own) = (root.join("d"), root.join(".d.old"), root.join(".d.was-9"));
+        let fill = |at: &Path, text: &str| {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("file"), text).unwrap();
+        };
+        fill(&old, "replaced");
+        fill(&own, "own");
+        // No Volume, or one just made empty: the copy beside it may be the only one, and stays.
+        clear_leftover(&dir).unwrap();
+        assert!(old.exists(), "the only copy was removed");
+        std::fs::create_dir_all(&dir).unwrap();
+        clear_leftover(&dir).unwrap();
+        assert!(old.exists(), "the only copy was removed beside an empty Volume");
+        // The Volume is there: what the swap replaced goes; what was this node's own stays.
+        fill(&dir, "volume");
+        clear_leftover(&dir).unwrap();
+        assert!(!old.exists(), "the replaced copy is left behind");
+        assert!(own.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
         let _ = std::fs::remove_dir_all(&root);
     }
 
