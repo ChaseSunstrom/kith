@@ -35,6 +35,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+/// Where a copy is made to be sent, while it is: a transit directory of the sync state.
+fn sending(state: &Path) -> PathBuf {
+    state.join(COPIES).join(".sending")
+}
+
+/// Where a copy is received into, while it is: a transit directory of the sync state.
+fn receiving(state: &Path) -> PathBuf {
+    state.join(COPIES).join(".receiving")
+}
+
 /// The status field that names the Volume's primary epoch: new each time the primary changes.
 pub const EPOCH: &str = "primary-epoch";
 /// What a Volume's status says of its copies (kept when the rest of it is worked out again).
@@ -533,7 +543,7 @@ pub async fn copy(
     let _one = SENDING.lock().await;
     let archived = tokio::task::spawn_blocking(move || {
         let from = crate::root_part::volume(&state, &dir)?;
-        let temp = state.join(COPIES).join(".sending");
+        let temp = sending(&state);
         let (hash, _) = crate::backups::archive(from.held(), &temp)?;
         // (Read through the open file, which has no name any more: nothing is left behind.)
         let file = std::fs::File::open(temp.join(&hash)).map_err(|e| e.to_string())?;
@@ -642,7 +652,7 @@ async fn sync(
     if let (StatusCode::NOT_MODIFIED, Some(have)) = (answer.status(), have) {
         return Ok(have.to_string());
     }
-    let temp = state.join(COPIES).join(".receiving");
+    let temp = receiving(state);
     // (No more than the Volume may hold, where it says: what is sent is another node's say.)
     let cap = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -688,7 +698,7 @@ fn clear_unfinished(state: &Path) {
     let copies = state.join(COPIES);
     // (What an older kithd left in `replicas/`: `files::sweep` clears that as it always did.)
     let older = state.join(crate::files::REPLICAS);
-    for path in [copies.join(".sending"), copies.join(".receiving"), older.join(".sending"), older.join(".receiving")] {
+    for path in [sending(state), receiving(state), older.join(".sending"), older.join(".receiving")] {
         remove(&path);
     }
     // (A removal that fails leaves its levels beside it: `scratch.*` in the copies directory.)
@@ -863,7 +873,7 @@ mod tests {
         let marker = marker(&state, &dir);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, "hash").unwrap();
-        let receiving = state.join(COPIES).join(".receiving");
+        let receiving = receiving(&state);
         std::fs::create_dir_all(&receiving).unwrap();
         std::fs::write(receiving.join("archive"), "part").unwrap();
         crate::files::sweep(&[state.as_path()], &BTreeSet::new());
@@ -877,6 +887,34 @@ mod tests {
         let marker = marker(state, dir);
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, format!("{epoch}\n{hash}")).unwrap();
+    }
+
+    /// What a stopped sync left in the sync state is freed at start: the transit directories, deep
+    /// chains in them, and the `scratch.*` levels a failed removal left beside them.
+    #[test]
+    fn a_stopped_sync_leaves_nothing_in_the_sync_state() {
+        crate::controller::storage::tests::few_files(
+            concat!(module_path!(), "::a_stopped_sync_leaves_nothing_in_the_sync_state"),
+            || {
+                let state = std::env::temp_dir().join(format!("kith-replica-transit-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&state);
+                for transit in [sending(&state), receiving(&state)] {
+                    std::fs::create_dir_all(&transit).unwrap();
+                    crate::controller::storage::tests::chain(&transit, 2000);
+                }
+                let level = state.join(COPIES).join("scratch.1");
+                std::fs::create_dir_all(level.join("a")).unwrap();
+                std::fs::write(level.join("a/file"), "left").unwrap();
+                clear_unfinished(&state);
+                let left: Vec<_> = std::fs::read_dir(state.join(COPIES))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name())
+                    .collect();
+                let _ = std::fs::remove_dir_all(&state);
+                assert!(left.is_empty(), "{left:?}");
+            },
+        );
     }
 
     /// A marker is replaced as a whole: its text is the new one, and no temp file is left beside it.
