@@ -33,8 +33,11 @@ As process 1, kithd:
   came later names the node to the cluster (its address) only when no card of the boot is still
   asking for its first lease (a card is waited for 15 seconds, and after that for as long as
   its link has a carrier: one with no cable never leases, and a late lease refused meanwhile is
-  reconsidered when none is waited for). A veth,
-  bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
+  reconsidered when none is waited for). At startup, a scan that finds a card gone
+  drops its address. The next boot card with a lease can then name the node. If the
+  card with `kith.ip` returns before that choice, its address takes precedence.
+  Unplugging a card after registration does not move the node to a new address.
+  A veth, bridge or tunnel that kithd makes is never asked. (The kernel has PCIe hot-plug, so a card
   put in a slot of a running machine appears; on Intel the IOMMU is off by default, so a PCIe or
   ExpressCard device plugged into a running machine can read all its memory there.) IPv6 on a link is the
   kernel's (router advertisements); there is no DHCPv6;

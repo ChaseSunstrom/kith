@@ -1335,13 +1335,16 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             // A machine that asked its network for an address says the one it was given.
             let mut advertise = args.advertise.map(|at| at.to_string());
             if first_process && advertise.is_none() && address.ip().is_unspecified() && cluster.ca.is_some() {
-                for _ in 0..600 {
-                    if init::ADDRESS.get().is_some() || *stopping.borrow() {
+                for attempt in 0..=600 {
+                    if let Some(ip) = init::address() {
+                        advertise = Some(format!("{ip}:{}", address.port()));
+                        break;
+                    }
+                    if *stopping.borrow() || attempt == 600 {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                advertise = init::ADDRESS.get().map(|ip| format!("{ip}:{}", address.port()));
             }
             if let Some(why) = unreachable_listen(address, advertise.is_some(), cluster.ca.is_some()) {
                 // (As the first process it stops now: the rest would run for a node nobody can reach.)

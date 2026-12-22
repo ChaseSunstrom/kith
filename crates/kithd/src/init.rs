@@ -129,10 +129,10 @@ pub struct Options {
     pub keep: bool,
 }
 
-/// The address this machine was given: by its command line, or else the first its network
-/// handed out. (kithd tells other nodes where it is, and a node that asks its network
-/// does not know before.)
-pub static ADDRESS: std::sync::OnceLock<Ipv4Addr> = std::sync::OnceLock::new();
+/// The address the first process can advertise at startup. A removed card has no say.
+pub fn address() -> Option<Ipv4Addr> {
+    held().address()
+}
 
 /// What a node's `config` partition says (the installer wrote it): more of the kernel
 /// command line, as its `kith.` words and kithd's own arguments. Of the first only a
@@ -1004,17 +1004,66 @@ struct Has {
     ntp: bool,
 }
 
-/// What each card (by link index) gave the node: including its DNS servers. Only cards still
-/// present contribute. The second list records the cards that came after
-/// boot. A boot card can take over the default route from one of these.
+/// What the cards still present gave the node, by link index.
 #[derive(Default)]
-struct Held(Vec<(u32, Has, Vec<IpAddr>)>, Vec<u32>);
+struct Held {
+    cards: Vec<(u32, Has, Vec<IpAddr>)>,
+    late: Vec<u32>,
+    /// Eligible addresses in lease order. A fixed address takes precedence.
+    addresses: Vec<(u32, Ipv4Addr)>,
+    /// Only the latest late lease refused while a boot card is asking.
+    pending: Option<(u32, Ipv4Addr)>,
+    /// Each DHCP callback belongs to one appearance of its card, even if an index is reused.
+    watchers: Vec<(u32, std::sync::Arc<()>)>,
+}
 
 impl Held {
+    fn watch(&mut self, index: u32) -> std::sync::Weak<()> {
+        let token = std::sync::Arc::new(());
+        let callback = std::sync::Arc::downgrade(&token);
+        self.watchers.push((index, token));
+        callback
+    }
+
+    fn address(&self) -> Option<Ipv4Addr> {
+        self.addresses.first().map(|&(_, address)| address)
+    }
+
+    fn fixed_address(&mut self, index: u32, address: Ipv4Addr) {
+        self.addresses.retain(|(card, _)| *card != index);
+        self.addresses.insert(0, (index, address));
+    }
+
+    /// Remember every boot lease so the next card can take over on unplug. Renew in place.
+    fn lease_address(&mut self, index: u32, address: Ipv4Addr, late: bool, asking: bool) {
+        if let Some((_, old)) = self.addresses.iter_mut().find(|(card, _)| *card == index) {
+            *old = address;
+        } else if sets_address(late, self.address().is_some(), asking) {
+            self.addresses.push((index, address));
+            if late {
+                eprintln!(
+                    "kithd: init: no card of the boot is waited for: the node's address is {address}, from a card that came after boot"
+                );
+            }
+        } else if asking && self.address().is_none() {
+            self.pending = Some((index, address));
+        }
+    }
+
+    fn name_pending(&mut self, waited: bool) {
+        let Some((index, address)) = self.pending else { return };
+        match pending_step(self.address().is_some(), self.has(index), waited) {
+            Pending::Keep => return,
+            Pending::Forget => {}
+            Pending::Name => self.lease_address(index, address, true, false),
+        }
+        self.pending = None;
+    }
+
     /// What the node has (the tests read it whole; a lease reads what the others hold).
     #[cfg(test)]
     fn all(&self) -> Has {
-        self.0.iter().fold(Has::default(), |all, (_, has, _)| Has {
+        self.cards.iter().fold(Has::default(), |all, (_, has, _)| Has {
             way: all.way || has.way,
             dns: all.dns || has.dns,
             ntp: all.ntp || has.ntp,
@@ -1024,7 +1073,7 @@ impl Held {
     /// What the node has from the cards other than `index`: a card's own lease is not a reason
     /// for its next one to be refused.
     fn others(&self, index: u32) -> Has {
-        self.0
+        self.cards
             .iter()
             .filter(|(card, ..)| *card != index)
             .fold(Has::default(), |all, (_, has, _)| Has {
@@ -1040,7 +1089,7 @@ impl Held {
     fn servers(&self) -> Vec<IpAddr> {
         let union = |standing: bool| {
             let mut cards: Vec<&(u32, Has, Vec<IpAddr>)> =
-                self.0.iter().filter(|(_, has, _)| has.dns == standing).collect();
+                self.cards.iter().filter(|(_, has, _)| has.dns == standing).collect();
             cards.sort_by_key(|(card, ..)| *card);
             let mut servers: Vec<IpAddr> = Vec::new();
             for server in cards.into_iter().flat_map(|(_, _, offered)| offered) {
@@ -1057,21 +1106,26 @@ impl Held {
     /// The card `index` gave `what`, and `servers` now: its latest lease replaces what it gave
     /// before (a lease that dropped a router or a name server no longer has it).
     fn add(&mut self, index: u32, what: Has, servers: Vec<IpAddr>) {
-        match self.0.iter_mut().find(|(card, ..)| *card == index) {
+        match self.cards.iter_mut().find(|(card, ..)| *card == index) {
             Some(entry) => *entry = (index, what, servers),
-            None => self.0.push((index, what, servers)),
+            None => self.cards.push((index, what, servers)),
         }
     }
 
     /// Whether the card `index` has a lease the node holds.
     fn has(&self, index: u32) -> bool {
-        self.0.iter().any(|(card, ..)| *card == index)
+        self.cards.iter().any(|(card, ..)| *card == index)
     }
 
     /// The card `index` is gone, and what it gave.
     fn forget(&mut self, index: u32) {
-        self.0.retain(|(card, ..)| *card != index);
-        self.1.retain(|card| *card != index);
+        self.cards.retain(|(card, ..)| *card != index);
+        self.late.retain(|card| *card != index);
+        self.addresses.retain(|(card, _)| *card != index);
+        self.watchers.retain(|(card, _)| *card != index);
+        if self.pending.is_some_and(|(card, _)| card == index) {
+            self.pending = None;
+        }
     }
 
     /// A card may renew its own gateway. A late card yields to any other holder,
@@ -1081,19 +1135,19 @@ impl Held {
             return !self.others(index).way;
         }
         !self
-            .0
+            .cards
             .iter()
-            .any(|(card, has, _)| *card != index && has.way && !self.1.contains(card))
+            .any(|(card, has, _)| *card != index && has.way && !self.late.contains(card))
     }
 
     /// Whether the card `index` holds the way out.
     fn holds_way(&self, index: u32) -> bool {
-        self.0.iter().any(|(card, has, _)| *card == index && has.way)
+        self.cards.iter().any(|(card, has, _)| *card == index && has.way)
     }
 
     /// The card `index` lost its lease or its cable: it no longer holds the way out. Whether it did.
     fn release_way(&mut self, index: u32) -> bool {
-        match self.0.iter_mut().find(|(card, has, _)| *card == index && has.way) {
+        match self.cards.iter_mut().find(|(card, has, _)| *card == index && has.way) {
             Some((_, has, _)) => {
                 has.way = false;
                 true
@@ -1104,8 +1158,8 @@ impl Held {
 
     /// A boot card set the way out: the late cards that held it no longer do.
     fn take_from_late(&mut self, index: u32) {
-        let late = &self.1;
-        for (card, has, _) in self.0.iter_mut() {
+        let late = &self.late;
+        for (card, has, _) in self.cards.iter_mut() {
             if *card != index && late.contains(card) {
                 has.way = false;
             }
@@ -1114,13 +1168,14 @@ impl Held {
 
     /// The card `index` came after the boot.
     fn note_late(&mut self, index: u32) {
-        if !self.1.contains(&index) {
-            self.1.push(index);
+        if !self.late.contains(&index) {
+            self.late.push(index);
         }
     }
 }
 
-static HAS: std::sync::Mutex<Held> = std::sync::Mutex::new(Held(Vec::new(), Vec::new()));
+static HAS: std::sync::LazyLock<std::sync::Mutex<Held>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Held::default()));
 
 fn held() -> std::sync::MutexGuard<'static, Held> {
     HAS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1151,23 +1206,22 @@ fn took(has: Has, may: Has, gave: Has) -> Has {
 /// network's own may not replace.) A card that came `late` changes only what [`may`] allows.
 /// `index` is the card's: what it gave is kept under it, for when it is unplugged.
 fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Lease) + Send + 'static {
+    let callback = held().watch(index);
     move |lease| {
+        let mut held = held();
+        // An in-flight callback may finish after its task was aborted on unplug.
+        if callback.upgrade().is_none() {
+            return;
+        }
         if !late {
             waiting().retain(|(card, ..)| *card != index);
         }
-        let asking = boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
-        let refused = late && asking && ADDRESS.get().is_none();
-        if sets_address(late, ADDRESS.get().is_some(), asking) && ADDRESS.set(lease.address).is_ok() && late {
-            eprintln!(
-                "kithd: init: no card of the boot is waited for: the node's address is {}, from a card that came after boot",
-                lease.address
-            );
-        }
+        let asking = late && boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
+        held.lease_address(index, lease.address, late, asking);
         let servers: Vec<IpAddr> = match told {
             Some(server) => vec![server],
             None => lease.dns.iter().copied().map(IpAddr::from).collect(),
         };
-        let mut held = held();
         // (A boot card's router is the node's way out only where no other card holds it, and a
         // late card's way out gives way to it: the one the kernel was given is the one kept, and
         // what this card did not set is not held.)
@@ -1184,9 +1238,6 @@ fn got(told: Option<IpAddr>, late: bool, index: u32) -> impl Fn(&crate::dhcp::Le
         if let Some(dns) = settled.dns {
             eprintln!("kithd: init: name servers of the node: {dns:?}");
             resolvers(&dns);
-        }
-        if refused {
-            keep_pending(&PENDING, index, lease.address);
         }
     }
 }
@@ -1212,12 +1263,6 @@ fn settle(held: &mut Held, index: u32, late: bool, gave: Has, servers: &[IpAddr]
         may,
         dns: may.dns.then(|| held.servers()),
     }
-}
-
-/// Keeps a refused late lease as the pending one (`slot`): one at a time, so a newer refusal
-/// replaces it, and `rescan` looks at it each scan.
-fn keep_pending(slot: &std::sync::Mutex<Option<(u32, Ipv4Addr)>>, index: u32, address: Ipv4Addr) {
-    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((index, address));
 }
 
 /// A card of the boot that asks by DHCP and has no lease yet (or is gone): its link index,
@@ -1274,14 +1319,6 @@ fn boot_asking(waiting: &[Waited], now: std::time::Instant, carrier: impl Fn(&st
     wait_left(waiting, now, carrier).is_some()
 }
 
-/// A lease of a late card that was refused the node's address only because a card of the boot
-/// was waited for: when none is any more and no address has been set (a card of the boot that
-/// had a lease would have set it), the late card's lease is the node's, if the card still
-/// holds it.
-/// At most one is kept (a newer refused lease replaces it) and `rescan` looks at it every
-/// scan: no task or thread per lease, so a server that offers over and over adds nothing.
-static PENDING: std::sync::Mutex<Option<(u32, Ipv4Addr)>> = std::sync::Mutex::new(None);
-
 /// What to do with the pending late lease: forget it (an address is set, or its card no
 /// longer holds the lease), keep it (a card of the boot is still waited for) or name the
 /// node by it.
@@ -1302,27 +1339,7 @@ fn pending_step(address_set: bool, holds: bool, waited: bool) -> Pending {
     }
 }
 
-/// Called every scan: a pending late lease becomes the node's address once no card of the
-/// boot is waited for and the card still holds it.
-fn name_pending() {
-    let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((index, address)) = *pending else { return };
-    let waited = boot_asking(&waiting(), std::time::Instant::now(), has_carrier);
-    match pending_step(ADDRESS.get().is_some(), held().has(index), waited) {
-        Pending::Keep => {}
-        Pending::Forget => *pending = None,
-        Pending::Name => {
-            *pending = None;
-            if ADDRESS.set(address).is_ok() {
-                eprintln!(
-                    "kithd: init: no card of the boot is waited for: the node's address is {address}, from a card that came after boot"
-                );
-            }
-        }
-    }
-}
-
-/// Whether a lease sets the address the node tells the cluster it has ([`ADDRESS`], once):
+/// Whether a lease may offer an address for startup. Among the cards still here,
 /// any card of the boot does, a card that came after it only when none has yet and no card
 /// of the boot is still asking (its lease, a moment later, is the node's address, not a
 /// rogue card's).
@@ -1405,7 +1422,14 @@ fn let_go_of_way(index: u32) {
 
 /// The fixed card `index` (the command line's address, with `gateway` and `dns`) plugged in again:
 /// what it gives the node is recorded, and the name servers to write are returned, the node's.
-fn fixed_back(held: &mut Held, index: u32, gateway: Option<Ipv4Addr>, dns: Option<IpAddr>) -> Vec<IpAddr> {
+fn fixed_back(
+    held: &mut Held,
+    index: u32,
+    address: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
+    dns: Option<IpAddr>,
+) -> Vec<IpAddr> {
+    held.fixed_address(index, address);
     held.add(
         index,
         fixed_gave(gateway, dns.is_some(), true),
@@ -1551,7 +1575,6 @@ async fn rescan(
     let mut missed = std::collections::BTreeMap::<u32, u32>::new();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        name_pending();
         let found = match tokio::task::spawn_blocking(kith_mesh::cards).await {
             Ok(Ok((found, _))) => found,
             other => {
@@ -1566,7 +1589,16 @@ async fn rescan(
             }
         };
         listing = false;
-        if forget_gone(&mut seen, &found, &mut asking, &mut held(), &mut waiting()) {
+        let changed = {
+            let mut held = held();
+            let mut waiting = waiting();
+            let changed = forget_gone(&mut seen, &found, &mut asking, &mut held, &mut waiting);
+            if held.pending.is_some() {
+                held.name_pending(boot_asking(&waiting, std::time::Instant::now(), has_carrier));
+            }
+            changed
+        };
+        if changed {
             // (What the cards still there give is the node's now: the name servers of the one gone are not.)
             let servers = held().servers();
             eprintln!("kithd: init: name servers of the node: {servers:?}");
@@ -1594,7 +1626,7 @@ async fn rescan(
                 match kith_mesh::address4(card.index, address, bits, gateway) {
                     Ok(()) => {
                         // (What it supplies is the node's again: held() was cleared when it went.)
-                        let servers = fixed_back(&mut held(), card.index, gateway, dns);
+                        let servers = fixed_back(&mut held(), card.index, address, gateway, dns);
                         resolvers(&servers);
                         eprintln!(
                             "kithd: init: {} came after boot: it has {address}/{bits} from the command line",
@@ -1678,7 +1710,7 @@ fn links(options: &Options) -> (Vec<kith_mesh::Card>, Vec<u32>, Option<Fixed>) {
     if let (Some((address, bits, gateway)), Some(card)) = (options.ip, cards.first()) {
         let set = match kith_mesh::address4(card.index, address, bits, gateway) {
             Ok(()) => {
-                let _ = ADDRESS.set(address);
+                held().fixed_address(card.index, address);
                 crate::clock::learn(&[], gateway);
                 eprintln!("kithd: init: {} has {address}/{bits}", card.name);
                 true
@@ -2526,7 +2558,7 @@ mod tests {
         assert!(differs(&written, &held.servers()), "unplugged: the servers are cleared");
         written = Some(held.servers());
         // (The replug of rescan: what it writes is what fixed_back returns.)
-        let replugged = fixed_back(&mut held, 5, None, Some(a));
+        let replugged = fixed_back(&mut held, 5, Ipv4Addr::LOCALHOST, None, Some(a));
         assert!(differs(&written, &replugged), "replugged: the servers are written back");
         written = Some(replugged);
         assert!(
@@ -2941,10 +2973,57 @@ mod tests {
         assert_eq!(pending_step(true, true, false), Pending::Forget);
         assert_eq!(pending_step(false, false, false), Pending::Forget);
         // A second refused lease replaces the first: one slot, no thread or task per lease.
-        let slot = std::sync::Mutex::new(None);
-        keep_pending(&slot, 3, Ipv4Addr::new(10, 0, 3, 15));
-        keep_pending(&slot, 4, Ipv4Addr::new(10, 0, 4, 15));
-        assert_eq!(*slot.lock().unwrap(), Some((4, Ipv4Addr::new(10, 0, 4, 15))));
+        let mut held = Held::default();
+        let ip = Ipv4Addr::new(10, 0, 4, 15);
+        held.lease_address(3, Ipv4Addr::new(10, 0, 3, 15), true, true);
+        held.lease_address(4, ip, true, true);
+        assert_eq!(held.pending, Some((4, ip)));
+        held.add(4, Has::default(), vec![]);
+        held.name_pending(true);
+        assert_eq!(held.address(), None);
+        held.name_pending(false);
+        assert_eq!(held.address(), Some(ip));
+    }
+
+    #[test]
+    fn init_an_unplugged_card_no_longer_names_the_node() {
+        let mut held = Held::default();
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        let mut seen = vec![7];
+        held.add(7, Has::default(), vec![]);
+        let old = held.watch(7);
+        held.lease_address(7, ip, false, false);
+        assert_eq!(held.address(), Some(ip));
+        forget_gone(&mut seen, &[], &mut Default::default(), &mut held, &mut vec![]);
+        assert!(!held.has(7));
+        assert_eq!(held.address(), None, "a gone card cannot name the node");
+        let current = held.watch(7);
+        assert!(old.upgrade().is_none());
+        assert!(current.upgrade().is_some());
+        held.lease_address(7, ip, true, true);
+        held.forget(7);
+        held.add(7, Has::default(), vec![]);
+        held.name_pending(false);
+        assert_eq!(held.address(), None, "no old pending lease on a reused index");
+    }
+
+    #[test]
+    fn init_on_unplug_the_next_boot_card_names_the_node_until_the_fixed_card_returns() {
+        let mut held = Held::default();
+        let fixed = Ipv4Addr::new(192, 0, 2, 10);
+        let other = Ipv4Addr::new(192, 0, 2, 11);
+        let renewed = Ipv4Addr::new(192, 0, 2, 12);
+        held.fixed_address(3, fixed);
+        held.lease_address(4, other, false, false);
+        held.lease_address(4, renewed, false, false);
+        assert_eq!(held.address(), Some(fixed));
+        held.forget(3);
+        assert_eq!(held.address(), Some(renewed));
+        fixed_back(&mut held, 8, fixed, None, None);
+        assert_eq!(held.address(), Some(fixed));
+        held.forget(8);
+        held.forget(4);
+        assert_eq!(held.address(), None);
     }
 
     #[test]
