@@ -513,7 +513,15 @@ async fn ask_together(
             Pick::Done => break,
         }
     }
-    // The deadline: the answers so far are taken, the pending ones out of their time.
+    // The deadline: the upstreams that never answered are said so (through the same throttle), and the
+    // answers so far are taken, the pending ones out of their time.
+    for (i, s) in said.iter().enumerate() {
+        if let (Said::Pending, Some(at)) = (s, asked_at[i])
+            && SILENT.ready(Instant::now())
+        {
+            eprintln!("{}", unanswered(upstreams[i], deadline.saturating_duration_since(at), None));
+        }
+    }
     if let Pick::Take(i) = pick(&said, true) {
         return taken(query, said.swap_remove(i), upstreams[i]);
     }
