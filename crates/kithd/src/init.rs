@@ -905,6 +905,7 @@ struct Held(Vec<(u32, Has)>, Vec<u32>);
 
 impl Held {
     /// What the node has.
+    #[cfg(test)]
     fn all(&self) -> Has {
         self.0.iter().fold(Has::default(), |all, (_, has)| Has {
             way: all.way || has.way,
