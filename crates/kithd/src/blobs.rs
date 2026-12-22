@@ -427,6 +427,12 @@ type Answer = watch::Receiver<Option<Result<(), String>>>;
 /// copied waits for that copy; its entry goes when the copy ends, however it ends.
 static COPYING: Mutex<BTreeMap<PathBuf, Answer>> = Mutex::new(BTreeMap::new());
 
+/// How many copies are being made into `dir` now, whoever asked for them.
+fn being_made(dir: &Path) -> usize {
+    let copying = COPYING.lock().unwrap_or_else(PoisonError::into_inner);
+    copying.keys().filter(|path| path.parent() == Some(dir)).count()
+}
+
 /// Takes a copy off COPYING when the copy ends (a panic too).
 struct Copying(PathBuf);
 
@@ -549,14 +555,19 @@ async fn fetch(client: &reqwest::Client, contact: &Contact, name: &str, dir: &Pa
     let mut incoming = Incoming::new(dir).map_err(|e| e.to_string())?;
     let mut pace = Pace::new(tokio::time::Instant::now());
     let mut got = 0u64;
+    // (Whether it is too slow is asked of a copy that has more to come: one whose bytes are all here
+    // is not thrown away for how long they took.)
+    let mut fast: Result<(), String> = Ok(());
     loop {
         let chunk = tokio::time::timeout(QUIET, answer.chunk()).await.map_err(slow)?;
         let Some(chunk) = chunk.map_err(|e| e.to_string())? else {
             break;
         };
+        fast?;
         incoming.write(&chunk).map_err(|e| e.to_string())?;
         got += chunk.len() as u64;
-        pace.check(tokio::time::Instant::now(), got)?;
+        pace.sharing(being_made(dir));
+        fast = pace.check(tokio::time::Instant::now(), got);
     }
     incoming.keep(Some(name)).map(drop)
 }
@@ -710,40 +721,55 @@ fn without_silent(fetches: Vec<(String, Vec<String>)>, silent: &[&str]) -> Vec<(
         .collect()
 }
 
-/// The least a copy may move: `RATE_FLOOR` bytes a second, measured over each `RATE_WINDOW`. A copy
-/// that moves less than that in a window is given up. So a copy over a slow line takes as long as it
-/// takes and finishes (a 60 GB blob over 20 Mbit/s moves about 750 MB a window), and a source that
-/// trickles bytes gives up its slot.
+/// The least the copies of a node may move together: `RATE_FLOOR` bytes a second, measured over each
+/// `RATE_WINDOW`. They share the node's line, so each is held to its part of it, by how many were being
+/// made at once in the window; one that moves less is given up. So a copy over a slow line takes as
+/// long as it takes and finishes (a 60 GB blob over 20 Mbit/s moves about 750 MB a window), three over
+/// a line hardly faster than the floor do too, and a source that trickles bytes gives up its slot.
 const RATE_FLOOR: u64 = 64 << 10;
 const RATE_WINDOW: Duration = Duration::from_secs(300);
 
-/// Measures a copy's bytes window by window, against `RATE_FLOOR`.
+/// Measures a copy's bytes window by window, against its part of `RATE_FLOOR`.
 struct Pace {
     since: tokio::time::Instant,
     at: u64,
+    /// The most copies that shared the line at once in this window, this one among them.
+    among: u64,
 }
 
 impl Pace {
     fn new(now: tokio::time::Instant) -> Pace {
-        Pace { since: now, at: 0 }
+        Pace {
+            since: now,
+            at: 0,
+            among: 1,
+        }
+    }
+
+    /// `copies` are being made now, this one among them.
+    fn sharing(&mut self, copies: usize) {
+        self.among = self.among.max(copies as u64);
     }
 
     /// With `got` bytes of the copy by `now`: an error if the window that has ended moved less than the
-    /// floor, and otherwise the next window starts here.
+    /// copy's part of the floor, and otherwise the next window starts here.
     fn check(&mut self, now: tokio::time::Instant, got: u64) -> Result<(), String> {
         if now.duration_since(self.since) < RATE_WINDOW {
             return Ok(());
         }
         let moved = got - self.at;
-        let floor = RATE_FLOOR * RATE_WINDOW.as_secs();
-        if moved < floor {
+        let floor = RATE_FLOOR / self.among;
+        if moved < floor * RATE_WINDOW.as_secs() {
             return Err(format!(
-                "moved {moved} bytes in {} s, under {RATE_FLOOR} bytes a second",
-                RATE_WINDOW.as_secs()
+                "moved {moved} bytes in {} s, under {floor} bytes a second (copies at once: {})",
+                RATE_WINDOW.as_secs(),
+                self.among
             ));
         }
-        self.since = now;
-        self.at = got;
+        *self = Pace {
+            at: got,
+            ..Pace::new(now)
+        };
         Ok(())
     }
 }
@@ -2138,6 +2164,109 @@ mod tests {
             ["d1", "g1", "g2", "g3", "g4"],
             "each name is started once in the round"
         );
+    }
+
+    /// A node `a` in a directory of its own, and a holder `b` of `blobs`, each of which it sends `piece`
+    /// bytes at a time, one piece `every` so long: what a slow line or a trickling holder is.
+    async fn trickling(
+        tag: &str,
+        blobs: Vec<Vec<u8>>,
+        piece: usize,
+        every: Duration,
+    ) -> (Arc<Shared>, BTreeMap<String, Contact>, Vec<String>) {
+        use crate::cluster::{listen, pinned_peer::at, pinned_peer::node, pinned_peer::shared_with};
+        let ca = crate::pki::Ca::create().unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, crate::pki::server_config(&node(&ca, "b")).unwrap()).unwrap();
+        let named: BTreeMap<String, Vec<u8>> = blobs
+            .into_iter()
+            .map(|bytes| (blake3::hash(&bytes).to_hex()[..62].to_string(), bytes))
+            .collect();
+        let names = named.keys().cloned().collect();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let bytes = named[uri.path().rsplit('/').next().unwrap()].clone();
+            async move {
+                let pieces = futures_util::stream::unfold((bytes, false), move |(mut left, next)| async move {
+                    if left.is_empty() {
+                        return None;
+                    }
+                    // (The first at once, so that the answer is not later than its head.)
+                    if next {
+                        tokio::time::sleep(every).await;
+                    }
+                    let rest = left.split_off(piece.min(left.len()));
+                    Some((Ok::<_, std::io::Error>(left), (rest, true)))
+                });
+                axum::body::Body::from_stream(pieces)
+            }
+        });
+        tokio::spawn(async move { drop(axum::serve(listener, app.into_make_service()).await) });
+        let shared = shared_with(tag, node(&ca, "a"), &[at("b", &address, None)]).await;
+        let addresses = BTreeMap::from([("b".to_string(), Contact { address, lan: None })]);
+        (shared, addresses, names)
+    }
+
+    /// `work` to its end on the paused clock, a second at a time with a moment of real time in each: what
+    /// goes over a socket then gets there before the clock passes what waits for it. (A paused clock left
+    /// alone jumps to the next timer as soon as nothing is ready. It does not while a blocking task runs.)
+    async fn in_steps<T>(work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            let moment = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(2)));
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                _ = moment => tokio::time::advance(Duration::from_secs(1)).await,
+            }
+        }
+    }
+
+    /// Three copies that share a line which gives each less than the floor, and all together more, are
+    /// finished: none is given up for what the other two took.
+    #[tokio::test(start_paused = true)]
+    async fn three_copies_over_a_slow_line_are_each_held_to_their_part_of_the_floor() {
+        // 400,000 bytes in 16 s is 25 kB a second each, 75 together; 21 pieces are 320 s, past a window.
+        let (piece, every) = (400_000, Duration::from_secs(16));
+        let blobs = (0..3).map(|n| vec![n; 21 * piece]).collect();
+        let (shared, addresses, names) = trickling("copy-three", blobs, piece, every).await;
+        let client = &shared.cluster.as_ref().unwrap().client;
+        let begun = tokio::time::Instant::now();
+        let fetches = names.iter().map(|name| (name.clone(), vec!["b".to_string()])).collect();
+        let said = in_steps(fetch_many(client, &dir(&shared), &addresses, fetches)).await;
+        assert_eq!(said, "");
+        assert!(begun.elapsed() > RATE_WINDOW, "the copies did not pass a window");
+        for name in &names {
+            assert!(dir(&shared).join(name).exists(), "{name} is not here");
+        }
+        let _ = std::fs::remove_dir_all(dir(&shared));
+    }
+
+    /// A holder that sends a few bytes now and then, each piece well under QUIET, has its copy given up
+    /// at the end of a window, and nothing of it is left; one whose last bytes came is kept, however
+    /// slow it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_holder_is_given_up_and_a_whole_blob_is_not() {
+        let (piece, every) = (1000, Duration::from_secs(21));
+        // (The last of 16 pieces comes at 315 s, the first past the window; 60 would take 20 minutes.)
+        let blobs = vec![vec![1; 16 * piece], vec![2; 60 * piece]];
+        let (shared, addresses, names) = trickling("copy-trickle", blobs, piece, every).await;
+        let client = &shared.cluster.as_ref().unwrap().client;
+        let whole = blake3::hash(&vec![1; 16 * piece]).to_hex()[..62].to_string();
+        let endless = names.iter().find(|name| **name != whole).unwrap();
+        let begun = tokio::time::Instant::now();
+        let blobs = dir(&shared);
+        let said = in_steps(fetch(client, &addresses["b"], endless, &blobs))
+            .await
+            .unwrap_err();
+        assert!(said.contains("bytes a second"), "{said}");
+        assert!(begun.elapsed() <= RATE_WINDOW + every * 3, "{:?}", begun.elapsed());
+        let blobs = dir(&shared);
+        in_steps(fetch(client, &addresses["b"], &whole, &blobs)).await.unwrap();
+        let (have, others) = held(&dir(&shared));
+        assert_eq!(have, BTreeSet::from([whole]));
+        assert!(others.is_empty(), "the copy given up left {others:?}");
+        let _ = std::fs::remove_dir_all(dir(&shared));
     }
 
     /// A copy moving the floor in each window goes on, however long it takes (a slow line finishes);
