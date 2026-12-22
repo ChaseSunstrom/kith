@@ -201,6 +201,10 @@ pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) -> bool {
         let path = entry.path();
         let id = kith_dm_sys::project(&path).map_or(0, |(id, _)| id);
         match crate::controller::storage::remove_tree(&path, halted) {
+            // (Gone already: a level of the removal itself, say, listed and then removed.)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                said().remove(&path);
+            }
             Err(e) => {
                 failed = true;
                 // (Said once: a tree that stays is tried again each time, and each try would say it.)
@@ -294,6 +298,9 @@ mod tests {
     #[test]
     fn a_gone_entry_that_cannot_be_removed_is_reported_as_a_failure() {
         use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root removes in a read-only directory
+        }
         let base = std::env::temp_dir().join(format!("kith-files-stuck-{}", std::process::id()));
         let _ = crate::controller::storage::remove_tree(&base, &|| false);
         let stuck = base.join(GONE).join("w_default_web_0.1");

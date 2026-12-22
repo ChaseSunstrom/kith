@@ -2352,7 +2352,7 @@ impl Controller {
         for (id, slot) in &mut self.slots {
             // (A database whose write failed is written again first, whatever the devices are now: the
             // check below skips a slot whose devices did not change, so it would never be tried again.)
-            if slot.input_stale && slot.handle.is_some() && !slot.leaving && !replace.contains(id) {
+            if needs_input_retry(slot, replace.contains(id)) {
                 retry_input(Path::new("/sys"), id, slot);
             }
             let (Some(new), Some(handle), false) = (wanted.get(id), &slot.handle, slot.leaving) else {
@@ -2459,9 +2459,11 @@ impl Controller {
                 self.stop.clone(),
             );
             self.gone = Job::start("storage", &shared.changed, move || {
-                bases.iter().fold(false, |failed, base| {
-                    crate::files::remove_gone(base, &|| stop.load(Ordering::Relaxed)) || failed
-                })
+                let mut failed = false;
+                for base in &bases {
+                    failed |= crate::files::remove_gone(base, &|| stop.load(Ordering::Relaxed));
+                }
+                failed
             });
         }
         self.tend_logs(owners);
@@ -3836,6 +3838,13 @@ fn refresh_input(sys: &Path, slot: &Slot) -> Result<(), String> {
     crate::files::write(host, &files, 0o444).map_err(|e| format!("input database: {e}"))
 }
 
+/// Whether a slot's input database is written again at this pass: its last write failed, its unit runs
+/// (it has a handle), it is not stopping, and no update replaces it. Asked before the plug step, which
+/// skips a slot whose devices did not change: so the retry does not wait for the devices to change.
+fn needs_input_retry(slot: &Slot, replaced: bool) -> bool {
+    slot.input_stale && slot.handle.is_some() && !slot.leaving && !replaced
+}
+
 /// Writes again the input database of a slot whose last write failed (`input_stale`), for the devices
 /// it has now; a failure is said and kept for the next pass.
 fn retry_input(sys: &Path, id: &str, slot: &mut Slot) {
@@ -4562,6 +4571,9 @@ mod tests {
     #[test]
     fn a_failed_input_database_write_is_tried_again_with_the_devices_unchanged() {
         use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return; // root writes in a read-only directory
+        }
         let root = crate::scratch::Scratch::new("udev-retry");
         let sys = root.join("sys");
         for (event, minor, key) in [("event3", "67", "fffffffe"), ("event4", "68", "10000 0 0 0 0")] {
@@ -4593,6 +4605,27 @@ mod tests {
         assert!(data.join("c13:68").exists());
     }
 
+    /// The retry's condition, asked by the loop before the plug step: a stale database of a running unit
+    /// that is not stopping or replaced is written again, whether or not its devices changed.
+    #[test]
+    fn a_stale_input_database_is_retried_unless_its_unit_is_stopping_or_replaced() {
+        let pid = std::process::id() as i32;
+        let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid)).expect("this process runs");
+        let mut slot = slot_of("Workload/default/desk", &["/dev/input/event3"], "gui");
+        assert!(!needs_input_retry(&slot, false), "not stale");
+        slot.input_stale = true;
+        assert!(!needs_input_retry(&slot, false), "no unit runs");
+        slot.handle = Some(kith_runtime::adopted_for_test(pid, start));
+        assert!(
+            needs_input_retry(&slot, false),
+            "the devices did not change: the retry is still due"
+        );
+        slot.leaving = true;
+        assert!(!needs_input_retry(&slot, false), "a unit stopping is not written");
+        slot.leaving = false;
+        assert!(!needs_input_retry(&slot, true), "a replaced unit is not written");
+    }
+
     /// The held loop's decision, read from the unit's handle: a live unit whose pod can be taken back is
     /// kept; one whose process has ended is not kept (its pod is not taken back) and is stopped once its
     /// retry is due; a unit no update holds is stopped.
@@ -4600,7 +4633,7 @@ mod tests {
     fn held_decision_reads_from_the_handle_whether_the_held_unit_ended() {
         let pid = std::process::id() as i32;
         let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid)).expect("this process runs");
-        let mut live = kith_runtime::adopted_at(pid, start);
+        let mut live = kith_runtime::adopted_for_test(pid, start);
         assert_eq!(held_decision(&mut live, Some("web"), |_| true, false), HeldStep::Keep);
         assert_eq!(
             held_decision(&mut live, None, |_| panic!("not held: no pod taken back"), true),
@@ -4610,7 +4643,7 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().expect("a child process");
         let ended_pid = child.id() as i32;
         child.wait().unwrap();
-        let mut ended = kith_runtime::adopted_at(ended_pid, 1);
+        let mut ended = kith_runtime::adopted_for_test(ended_pid, 1);
         assert_eq!(
             held_decision(
                 &mut ended,
