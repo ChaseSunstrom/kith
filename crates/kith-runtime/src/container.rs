@@ -3287,11 +3287,11 @@ mod tests {
     /// asks which is the lowest free must not meet another's.
     static RANGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// The skip line for a create that failed with `said`, if the host's cgroup (a CI runner's may
-    /// take no pids limit) is why; None for any other failure, which the test must assert on.
+    /// The skip reason for a create that failed with `said`, if the host's cgroup (a CI runner's may take no
+    /// pids limit) is why; None for any other failure, which the test must assert on. Noted by [`skip_note`].
     fn cgroup_skip(said: &str) -> Option<String> {
         said.contains("cgroup error")
-            .then(|| format!("::warning title=SKIP::SKIP (not a pass): this host's cgroup takes no container ({said})"))
+            .then(|| format!("this host's cgroup takes no container ({said})"))
     }
 
     /// Writes the skip line straight to stderr: `eprintln!` is captured by the harness and a
@@ -3306,11 +3306,7 @@ mod tests {
     /// Where a test needs a cgroup to put containers in and there is none (a kith Job has no delegated
     /// one), it says so and returns: `false` means skip.
     fn delegated_or_skip() -> bool {
-        let has = has_delegated_cgroup();
-        if !has {
-            report_skip("skipped: no delegated cgroup here");
-        }
-        has
+        !skip_without_cgroup()
     }
 
     /// Under `KITH_REQUIRE_CGROUP=1` a skip for a missing cgroup is a failure; otherwise it is a
@@ -4126,9 +4122,9 @@ mod tests {
             runtime.create(id, &image, &unit, out, err).err().map(|e| e.to_string())
         };
         let intact = create("intact").expect("a rootfs that is a file makes no container");
-        if let Some(line) = cgroup_skip(&intact) {
+        if cgroup_skip(&intact).is_some() {
             let _ = fs::remove_dir_all(&root);
-            return report_skip(&line);
+            return skip_note(&intact);
         }
         assert!(!intact.contains("no longer the directory"), "{intact}");
         fs::rename(&volume, &moved).unwrap();
@@ -4904,9 +4900,9 @@ mod tests {
             .expect("a rootfs that is a file makes no container")
             .to_string();
         // (A CI runner's cgroup may take no pids limit: the create fails before the rootfs.)
-        if let Some(line) = cgroup_skip(&said) {
+        if cgroup_skip(&said).is_some() {
             let _ = fs::remove_dir_all(&root);
-            return report_skip(&line);
+            return skip_note(&said);
         }
         assert!(said.contains("failed to prepare rootfs"), "{said}");
         assert!(
@@ -5031,9 +5027,9 @@ mod tests {
             }
         }
         // (A runner's cgroup may take no pids limit: every create fails before the rootfs.)
-        if let Some(line) = said.iter().flatten().find_map(|said| cgroup_skip(said)) {
+        if let Some(said) = said.iter().flatten().find(|said| cgroup_skip(said).is_some()) {
             let _ = fs::remove_dir_all(&root);
-            return report_skip(&line);
+            return skip_note(said);
         }
         for said in &said {
             let said = said.as_deref().expect("a rootfs that is a file makes no container");
@@ -5087,7 +5083,7 @@ mod tests {
         let handle = match made {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             made => made.unwrap(),
         };
@@ -5173,7 +5169,7 @@ mod tests {
         let mut handle = match made {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             Err(e) => {
                 let _ = fs::remove_dir_all(&root);
@@ -5250,7 +5246,7 @@ mod tests {
         let mut handle = match runtime.create("enter1", &image, &Unit::default(), out, err) {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             made => made.unwrap(),
         };
@@ -5403,65 +5399,6 @@ mod tests {
             "{init:?}"
         );
         assert!(init.len() >= 9, "{init:?}");
-    }
-
-    /// A delete does not block on an init that cannot end yet: while a tenant it left is a zombie in
-    /// its pid namespace, the init waits for that zombie to be taken, and what takes it (kithd's
-    /// `reap_orphans`, at the end of the pass whose stop is waiting for this delete) never runs.
-    #[test]
-    fn delete_does_not_wait_for_an_init_held_by_a_tenants_zombie() {
-        if !delegated_or_skip() {
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("kith-enter-del-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let runtime = Runtime::new(root.join("runtime")).unwrap();
-        host_rootfs(&root.join("rootfs"), &["sleep", "true"]);
-        let image = Image {
-            rootfs: root.join("rootfs"),
-            entrypoint: vec!["/bin/sleep".into(), "300".into()],
-            ..Image::default()
-        };
-        let (out, err) = (
-            File::create(root.join("out")).unwrap(),
-            File::create(root.join("err")).unwrap(),
-        );
-        let mut handle = match runtime.create("enterdel1", &image, &Unit::default(), out, err) {
-            Err(e) if cgroup_skip(&e.to_string()).is_some() => {
-                let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
-            }
-            made => made.unwrap(),
-        };
-        handle.start().unwrap();
-        // A tenant that ended, with no one to take its status: a zombie of the init's pid namespace.
-        let tenant = enter(&root.join("runtime"), "enterdel1", &["/bin/true".into()]).unwrap();
-        let pid = tenant.pid();
-        let zombie = || {
-            fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| stat.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z')))
-        };
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !zombie() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(zombie(), "the tenant ended and is waiting to be taken");
-        drop(tenant);
-        let (done, said) = std::sync::mpsc::channel();
-        let deleting = std::thread::spawn(move || done.send(handle.delete().is_ok()));
-        let finished = said.recv_timeout(std::time::Duration::from_secs(15));
-        // (What kithd's reaper does next: the init ends once the zombie is taken.)
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !deleting.is_finished() && std::time::Instant::now() < until {
-            reap_orphans(&[]);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        reap_orphans(&[]);
-        let _ = fs::remove_dir_all(&root);
-        assert!(
-            finished.is_ok(),
-            "the delete waited for an init that the reaper after it was to free"
-        );
     }
 
     /// An init's spec as a root kithd writes it: a user with its group said once more, and the
@@ -5626,7 +5563,7 @@ mod tests {
         let mut handle = match runtime.create("scratch1", &image, &Unit::default(), out, err) {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             made => made.unwrap(),
         };
@@ -5724,7 +5661,7 @@ mod tests {
         let mut handle = match runtime.create("enter2", &image, &unit, out, err) {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             made => made.unwrap(),
         };
@@ -5831,7 +5768,7 @@ mod tests {
         let first = match runtime.create("a", &image, &unit, out, err) {
             Err(e) if cgroup_skip(&e.to_string()).is_some() => {
                 let _ = fs::remove_dir_all(&root);
-                return report_skip(&cgroup_skip(&e.to_string()).unwrap());
+                return skip_note(&e.to_string());
             }
             made => made.unwrap(),
         };

@@ -320,7 +320,7 @@ mod container {
                 .parent()
                 .filter(|p| *p != std::path::Path::new("/"))
             else {
-                eprintln!("no delegated cgroup here: not run");
+                kith_runtime::skip_note("no delegated cgroup here: not run");
                 return;
             };
             let id = format!("handover-{}", std::process::id());
