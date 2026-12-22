@@ -285,8 +285,6 @@ impl Ca {
         Ok((cert, key.serialize_pem(), key.public_key_pem()))
     }
 
-    /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
-    /// CA signs the key and never has the private half.
     /// Is `public` (PEM) a P-256 public key a person may certify (the same check `issue_user_key`
     /// makes): refused before anything else is done with a request that sends it.
     pub fn check_user_key(public: &str) -> Fallible<()> {
@@ -296,6 +294,8 @@ impl Ca {
         p256_point(spki.as_ref()).map(drop)
     }
 
+    /// The certificate of user `name` for `public` (PEM, a P-256 public key the person made): the
+    /// CA signs the key and never has the private half.
     pub fn issue_user_key(&self, name: &str, public: &str) -> Fallible<String> {
         use rustls::pki_types::pem::PemObject;
         valid_name(name)?;
