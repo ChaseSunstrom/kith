@@ -395,7 +395,7 @@ fn derived(store: &Store, signer: &Caller, method: &str, path: &str, body: &[u8]
             applied(read?)
         }
         "DELETE" if let Some(key) = route.strip_prefix("/v1/resources/") => {
-            Ok(Command::Delete { key: unescaped(key)? })
+            Ok(crate::api::delete_command(store, unescaped(key)?))
         }
         "POST" if let Some(key) = route.strip_prefix("/v1/rollback/") => {
             let (key, to) = (unescaped(key)?, options.to.ok_or("a rollback names no revision (to)")?);
@@ -445,7 +445,14 @@ fn same(store: &Store, derived: Command, carried: &Command) -> Result<(), String
             }
             (ours == *theirs).then_some(()).ok_or_else(differs)
         }
-        (Command::Delete { key }, Command::Delete { key: theirs }) if key == *theirs => Ok(()),
+        // (A delete is the DELETE route's: a Volume's is a DeleteVolume from format 6, decided by the
+        // same store that decided the derived command, so a signed request meets the one it makes.)
+        (Command::Delete { key }, Command::Delete { key: theirs })
+        | (Command::DeleteVolume { key }, Command::DeleteVolume { key: theirs })
+            if key == *theirs =>
+        {
+            Ok(())
+        }
         (
             Command::Rollback { key, to, .. },
             Command::Rollback {
@@ -585,7 +592,9 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         ids(live.status.as_ref()) != ids(new.as_ref())
     };
     let what = match command {
-        Command::Apply { .. } | Command::Delete { .. } | Command::Rollback { .. } => "writes a spec",
+        Command::Apply { .. } | Command::Delete { .. } | Command::DeleteVolume { .. } | Command::Rollback { .. } => {
+            "writes a spec"
+        }
         Command::Import { .. } => "imports a store",
         Command::Patch { statuses } if statuses.iter().any(node) => "sets a Node's certificate or raft id",
         Command::Status { statuses } if statuses.iter().any(|(key, said)| moves(key, said.clone())) => {
@@ -599,7 +608,16 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
         {
             "sets a Node's certificate or raft id"
         }
-        _ => return Ok(()),
+        // (Every other variant is listed: a new command must say whether it may be bare, here.)
+        Command::Patch { .. }
+        | Command::Status { .. }
+        | Command::Report { .. }
+        | Command::Signed { .. }
+        | Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded => return Ok(()),
     };
     // (The command first: the scan of the store for `required` only runs for such a write.)
     match store.checking() && required(store) {
@@ -614,9 +632,18 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
 fn targets(command: &Command) -> Vec<String> {
     match command {
         Command::Apply { resources, .. } => resources.iter().map(|resource| resource.key()).collect(),
-        Command::Delete { key } | Command::Rollback { key, .. } => vec![key.clone()],
+        Command::Delete { key } | Command::DeleteVolume { key } | Command::Rollback { key, .. } => vec![key.clone()],
         Command::Import { .. } => vec!["(the whole store)".into()],
-        _ => Vec::new(),
+        // (Every variant is listed, so the next one is asked here by the compiler.)
+        Command::Status { .. }
+        | Command::Patch { .. }
+        | Command::Report { .. }
+        | Command::Signed { .. }
+        | Command::Mark
+        | Command::MarkSigned
+        | Command::MarkChecked
+        | Command::MarkTimed
+        | Command::MarkGuarded => Vec::new(),
     }
 }
 
@@ -762,7 +789,9 @@ impl Relay {
             Command::Apply { .. } => {
                 self.method == "POST" && (route == "/v1/apply" || route.starts_with("/v1/rollback/"))
             }
-            Command::Delete { .. } => self.method == "DELETE" && route.starts_with("/v1/resources/"),
+            Command::Delete { .. } | Command::DeleteVolume { .. } => {
+                self.method == "DELETE" && route.starts_with("/v1/resources/")
+            }
             Command::Rollback { .. } => self.method == "POST" && route.starts_with("/v1/rollback/"),
             _ => false,
         }
@@ -1349,10 +1378,10 @@ mod tests {
 
     /// (Format gate) A certificate entry that carries the key the admin sent is refused where the
     /// store is format 4, as the build before it refuses every such body, and taken where the store
-    /// is at [`KEY_SENT_FORMAT`]. (No store is at that format until its marks exist: the decision is
-    /// tested as the format it is made on.)
+    /// is at [`KEY_SENT_FORMAT`] (format 6, raised by `MarkGuarded`). The decision is tested as the
+    /// format it is made on.
     #[test]
-    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_7() {
+    fn a_certificate_entry_with_a_key_is_refused_at_format_4_and_taken_at_format_6() {
         let theirs = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let theirs = theirs.public_key_pem();
         let body = serde_json::json!({ "publicKey": theirs }).to_string();
@@ -2018,6 +2047,9 @@ mod tests {
             .map(|of| applies(vec![map("a"), kind(of)]))
             .collect();
         writes.push(Command::Delete { key: "Role/x".into() });
+        writes.push(Command::DeleteVolume {
+            key: "Volume/default/x".into(),
+        });
         writes.push(Command::Rollback {
             key: "Identity/x".into(),
             to: 1,
@@ -2459,6 +2491,46 @@ mod tests {
         assert!(!relay("GET", "/v1/identities/alice/certificate").signs(&identity));
         let apply = relay("POST", "/v1/apply");
         assert!(apply.signs(&applies(vec![map("a")])) && apply.carries(&applies(vec![map("a")])));
+    }
+
+    /// A signed volume delete is the DELETE route's: the request signs and carries either command,
+    /// and the command it makes is what the store's format decides (`derived`), so a signed request
+    /// meets the command it makes at the format it is decided at. Before format 6 it is a Delete, from
+    /// it a DeleteVolume; the other one is not what the request makes.
+    #[test]
+    fn a_signed_volume_delete_is_decided_by_the_store_format() {
+        let key = "Volume/default/fast".to_string();
+        let path = "/v1/resources/Volume/default/fast";
+        let relay = Relay {
+            method: "DELETE".into(),
+            path: path.into(),
+            body: axum::body::Bytes::new(),
+            who: Caller::Admin,
+            room: Arc::new(test_room()),
+        };
+        let (plain, deleting) = (
+            Command::Delete { key: key.clone() },
+            Command::DeleteVolume { key: key.clone() },
+        );
+        assert!(relay.signs(&plain) && relay.signs(&deleting));
+        assert!(relay.carries(&plain) && relay.carries(&deleting));
+        let mut before = Store::default();
+        kith_store::run(&mut before, Command::MarkTimed).unwrap();
+        let mut guarded = before.clone();
+        kith_store::run(&mut guarded, Command::MarkGuarded).unwrap();
+        let decided = |store: &Store| derived(store, &Caller::Admin, "DELETE", path, b"").unwrap();
+        assert!(matches!(decided(&before), Command::Delete { .. }));
+        assert!(matches!(decided(&guarded), Command::DeleteVolume { .. }));
+        assert!(same(&before, decided(&before), &plain).is_ok());
+        assert!(
+            same(&before, decided(&before), &deleting).is_err(),
+            "a DeleteVolume before format 6"
+        );
+        assert!(same(&guarded, decided(&guarded), &deleting).is_ok());
+        assert!(
+            same(&guarded, decided(&guarded), &plain).is_err(),
+            "a plain Delete would skip the mounts"
+        );
     }
 
     /// A signed request is written as signed, and the hook takes it, at a node of its own:

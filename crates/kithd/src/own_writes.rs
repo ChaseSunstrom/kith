@@ -11,10 +11,9 @@ use kith_api::Resource;
 use kith_api::store::Store;
 use kith_store::Command;
 use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 
-/// Every kind kith knows, and whether a control node may write one of its own as itself. A kind
-/// marked no is refused whatever it names; one marked yes is still checked field by field.
 /// Whether a rule that a batch adds to what apply accepts runs on `store`: the store's own format
 /// is at least `format` (`kith_store::format_of`). This is the one place that says what such a
 /// rule is decided by. Only the log's marks raise the format, and each node reads it from its own
@@ -25,6 +24,8 @@ pub fn decided_at(store: &Store, format: u32) -> bool {
     kith_store::format_of(store) >= format
 }
 
+/// Every kind kith knows, and whether a control node may write one of its own as itself. A kind
+/// marked no is refused whatever it names; one marked yes is still checked field by field.
 pub const CLASSES: &[(&str, bool)] = &[
     ("Cluster", false),
     ("Node", true),
@@ -451,28 +452,47 @@ fn signed(store: &Store, prefix: Ipv6Addr, by: (&str, bool), command: &Command) 
     rules(store, Some(prefix), &|_| false, by.0, command.clone()).map(drop)
 }
 
-/// What a node's Apply may take of one owner at format 6: no more resources than a render may make
-/// (`sources::RESOURCES_LIMIT`), counting those the store keeps for that owner which this Apply does
-/// not replace. Called only where [`decided_at`] says format 6.
+/// The most resources one owner may take in one node's Apply at format 6: a render's limit as it stood
+/// when format 6 was raised. Its own constant, not `sources::RESOURCES_LIMIT`: the decision of an
+/// entry in the log must not move when that tuning limit does. It changes only behind a new format.
+const GUARDED_LIMIT: usize = 2000;
+
+/// What a node's Apply may give one owner at format 6 (called only where [`decided_at`] says so):
+/// at most `GUARDED_LIMIT` resources sent, and at most twice that with the ones the store keeps for
+/// the owner that this Apply does not replace. The prune of what a render no longer makes runs after
+/// the Apply (`releases::carry_out`), so a render that renames everything must fit both at once.
 fn within_limit(store: &Store, resources: &[Resource]) -> Result<(), String> {
-    let mut sent: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut sent: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for resource in resources {
         if let Some(of) = crate::releases::owner(resource) {
-            *sent.entry(of).or_default() += 1;
+            sent.entry(of).or_default().insert(resource.key());
         }
     }
-    for (of, count) in sent {
-        let replaced = |held: &Resource| resources.iter().any(|resource| resource.key() == held.key());
-        let kept = store
-            .list(None)
-            .filter(|held| crate::releases::owner(held) == Some(of) && !replaced(held))
-            .count();
-        let total = count + kept;
-        if total > crate::sources::RESOURCES_LIMIT {
-            let limit = crate::sources::RESOURCES_LIMIT;
+    let mut kept: BTreeMap<&str, usize> = BTreeMap::new();
+    for held in store.list(None) {
+        let Some(of) = crate::releases::owner(held) else {
+            continue;
+        };
+        if sent.get(of).is_some_and(|names| !names.contains(&held.key())) {
+            *kept.entry(of).or_default() += 1;
+        }
+    }
+    for (of, names) in &sent {
+        let (count, others) = (names.len(), kept.get(of).copied().unwrap_or(0));
+        if count > GUARDED_LIMIT {
             return Err(not_made(
                 of,
-                format!("it would make {total} resources, and a render may make {limit} at most"),
+                format!("it sends {count} resources, and a render may make {GUARDED_LIMIT} at most"),
+            ));
+        }
+        if count + others > 2 * GUARDED_LIMIT {
+            return Err(not_made(
+                of,
+                format!(
+                    "it sends {count} and the store keeps {others} more for it, {} in all: delete the old ones first, or send the new ones in parts (at most {} together)",
+                    count + others,
+                    2 * GUARDED_LIMIT
+                ),
             ));
         }
     }
@@ -2669,7 +2689,7 @@ mod guarded_rules {
     /// is not counted at format 5, where it is decided as before.
     #[test]
     fn a_node_apply_past_the_render_limit_is_refused_at_format_6_only() {
-        let limit = crate::sources::RESOURCES_LIMIT;
+        let limit = GUARDED_LIMIT;
         let apply = Command::Apply {
             resources: made_by_sys(limit + 1),
             at: 1,
@@ -2677,10 +2697,10 @@ mod guarded_rules {
         let prefix = Ipv6Addr::LOCALHOST;
         let guarded = store_with_source(true, "local socket");
         let why = signed(&guarded, prefix, ("a", true), &apply).unwrap_err();
-        assert!(why.contains("render may make"), "{why}");
+        assert!(why.contains("a render may make"), "{why}");
         let plain = store_with_source(false, "local socket");
         let why = signed(&plain, prefix, ("a", true), &apply).err().unwrap_or_default();
-        assert!(!why.contains("render may make"), "format 5 counted the owner: {why}");
+        assert!(!why.contains("a render may make"), "format 5 counted the owner: {why}");
         let at_limit = Command::Apply {
             resources: made_by_sys(limit),
             at: 1,
@@ -2688,6 +2708,41 @@ mod guarded_rules {
         let why = signed(&guarded, prefix, ("a", true), &at_limit)
             .err()
             .unwrap_or_default();
-        assert!(!why.contains("render may make"), "at the limit: {why}");
+        assert!(!why.contains("a render may make"), "at the limit: {why}");
+    }
+
+    /// A render that renames everything (its old names are pruned after the Apply) fits while the
+    /// new and the kept together stay within twice the limit; past it, the Apply says what to do (the
+    /// finding that the count of kept resources stuck such an upgrade for ever).
+    #[test]
+    fn a_render_that_renames_everything_fits_within_twice_the_limit() {
+        let prefix = Ipv6Addr::LOCALHOST;
+        let holding = |n: usize| {
+            let mut store = store_with_source(true, "local socket");
+            for old in made_by_sys(n) {
+                let renamed = serde_json::to_value(&old).unwrap();
+                let mut renamed = renamed;
+                renamed["metadata"]["name"] = serde_json::json!(format!("old{}", old.metadata.name));
+                store.apply(serde_json::from_value(renamed).unwrap()).unwrap();
+            }
+            store
+        };
+        let apply = |n: usize| Command::Apply {
+            resources: made_by_sys(n),
+            at: 1,
+        };
+        let full = holding(GUARDED_LIMIT);
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            !why.contains("a render may make") && !why.contains("delete the old ones"),
+            "{why}"
+        );
+        let why = signed(&full, prefix, ("a", true), &apply(GUARDED_LIMIT + 1)).unwrap_err();
+        assert!(why.contains("a render may make"), "{why}");
+        let crowded = holding(2 * GUARDED_LIMIT - 500);
+        let why = signed(&crowded, prefix, ("a", true), &apply(1500)).unwrap_err();
+        assert!(why.contains("delete the old ones first"), "{why}");
     }
 }

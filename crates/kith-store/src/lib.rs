@@ -217,9 +217,11 @@ pub enum Command {
     /// keeps for a node's own signed writes. Once, after [`Command::MarkTimed`] (it brings that
     /// in too, if the store lacks it), proposed by the leader when every member reads format 6.
     MarkGuarded,
-    /// Delete a Volume, unless a Workload, a Job or a CronJob in its namespace mounts it: decided
-    /// here, in the log's order, so a mount and a removal racing from two clients end in one of
-    /// the two, never a mount without its Volume. Format 6 only; [`Command::Delete`] is unchanged.
+    /// Delete a Volume, unless a Workload, Job, CronJob or NodeWorkload in its namespace uses it, by
+    /// any name kithd resolves (see `mounted_by`): decided here, in the log's order, so a mount and a
+    /// removal racing from two clients end in one of the two, never a mount without its Volume.
+    /// Format 6 only. [`Command::Delete`] is unchanged, and kithd's own deletes (a prune, a claim that
+    /// is gone, a controller's cleanup) stay plain Deletes, as before format 6.
     DeleteVolume { key: String },
 }
 
@@ -377,9 +379,13 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
     }
 }
 
-/// The first Workload, Job or CronJob in the namespace of the Volume `key` that mounts it (a
-/// `volumeMounts` at any depth of its spec, as kith-docker reads them), if one does. `key` that
-/// is no Volume is refused; one that is not there is for [`Store::delete`] to say.
+/// The first object in the namespace of the Volume `key` that uses it, if one does: a Workload, Job,
+/// CronJob or NodeWorkload whose spec names it, the way kithd resolves a name a container uses
+/// (`kithd::volumes`). A name is the Volume of that name, or a VolumeClaim of that name that is bound
+/// to it. A claim with no recorded binding may bind this Volume, so it counts (refusing is the safe
+/// answer, and the claim's binding is written by the scheduler). A per-replica mount (`data`) uses
+/// `data-0`, `data-1`, ..., so a name with a replica's number after it counts too. `key` that is no
+/// Volume is refused; one that is not there is for [`Store::delete`] to say.
 fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
     let Some(volume) = store.get(key) else {
         return Ok(None);
@@ -388,22 +394,54 @@ fn mounted_by(store: &Store, key: &str) -> Result<Option<String>, Error> {
         return Err(Error::Invalid(format!("{key} is not a Volume")));
     }
     let name = volume.metadata.name.as_str();
-    let users = ["Workload", "Job", "CronJob"].into_iter().flat_map(|kind| store.list(Some(kind)));
-    let mut users = users.filter(|user| user.metadata.namespace == volume.metadata.namespace);
-    Ok(users.find(|user| mounts(&user.spec, name)).map(|user| user.key()))
+    let namespace = &volume.metadata.namespace;
+    let users = ["Workload", "Job", "CronJob", "NodeWorkload"]
+        .into_iter()
+        .flat_map(|kind| store.list(Some(kind)))
+        .filter(|user| &user.metadata.namespace == namespace);
+    for user in users {
+        for used in uses(&user.spec) {
+            if is_or_replica(name, &used) {
+                return Ok(Some(user.key()));
+            }
+            for claim in store.list(Some("VolumeClaim")).filter(|c| &c.metadata.namespace == namespace) {
+                let bound = claim.status.as_ref().and_then(|status| status["volume"].as_str());
+                if is_or_replica(&claim.metadata.name, &used) && bound.is_none_or(|bound| bound == name) {
+                    return Ok(Some(user.key()));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
-/// Whether a `volumeMounts` at any depth of `spec` names `volume`.
-fn mounts(spec: &serde_json::Value, volume: &str) -> bool {
+/// The volume names a spec uses: each `volumeMounts` entry's, and each VM disk's, at any depth of it.
+fn uses(spec: &serde_json::Value) -> Vec<String> {
     use serde_json::Value;
-    match spec {
-        Value::Object(fields) => fields.iter().any(|(field, value)| {
-            let named = |all: &Vec<Value>| all.iter().any(|mount| mount["volume"].as_str() == Some(volume));
-            (field == "volumeMounts" && value.as_array().is_some_and(named)) || mounts(value, volume)
-        }),
-        Value::Array(items) => items.iter().any(|item| mounts(item, volume)),
-        _ => false,
+    fn walk(value: &Value, names: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => {
+                for (field, value) in fields {
+                    if matches!(field.as_str(), "volumeMounts" | "disks") {
+                        let items = value.as_array().into_iter().flatten();
+                        names.extend(items.filter_map(|item| item["volume"].as_str()).map(str::to_string));
+                    }
+                    walk(value, names);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, names)),
+            _ => {}
+        }
     }
+    let mut names = Vec::new();
+    walk(spec, &mut names);
+    names
+}
+
+/// Whether `name` is `base`, or `base` with a replica's number after it (`data-0` for `data`).
+fn is_or_replica(name: &str, base: &str) -> bool {
+    let number = name.strip_prefix(base).and_then(|rest| rest.strip_prefix('-'));
+    name == base || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `command` asks, under the signature it may be wrapped in.

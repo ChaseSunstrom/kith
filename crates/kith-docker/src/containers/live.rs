@@ -273,7 +273,8 @@ impl Containers {
             }
             Err(why) if why.status != 499 => {
                 let said = String::from_utf8_lossy(&why.body).to_string();
-                let body = json!({"StatusCode": 0, "Error": {"Message": format!("kith: the wait ended before the container did: {said}")}});
+                // (125: Docker's code for an error of its own, not a container's exit code.)
+                let body = json!({"StatusCode": 125, "Error": {"Message": format!("kith: the wait ended before the container did: {said}")}});
                 let _ = stream.write_all(body.to_string().as_bytes());
             }
             Err(_) => {}

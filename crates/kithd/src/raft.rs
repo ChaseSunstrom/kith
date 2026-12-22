@@ -750,21 +750,28 @@ async fn write(
             return Json(None::<(Reply, u64)>).into_response();
         }
         // The store's format is the leader's own to change (`tend_format`, where it leads): a
-        // Mark, MarkSigned, MarkChecked or MarkTimed sent here is taken only as a no-op, the barrier an
-        // older follower's relayed write waits for (T-0779). A signed entry is the leader's own
+        // Mark, MarkSigned, MarkChecked, MarkTimed or MarkGuarded sent here is taken only as a no-op,
+        // the barrier an older follower's relayed write waits for (T-0779): one whose format is below
+        // the one its command came in at (`came_in`) is refused, whatever the mark. A signed entry is the leader's own
         // to write, from a signed request it checked (`Shared::write_as`): never taken from
         // another node, whoever the headers say it is for (T-0783).
         let why = {
             let state = shared.store.lock().expect("a handler panicked holding the store");
             let format = kith_store::format_of(&state.store);
             match command {
-                Command::Mark if format < 2 => Some("the store's format: only the leader changes it"),
-                Command::MarkSigned if format < 3 => Some("the store's format: only the leader changes it"),
-                Command::MarkChecked if format < 4 => Some("the store's format: only the leader changes it"),
-                Command::MarkTimed if format < 5 => Some("the store's format: only the leader changes it"),
-                Command::MarkGuarded if format < 5 => Some("the store's format: only the leader changes it"),
+                // (Each mark and each format 6 command is held to the number it came in at: `came_in`
+                // is the one place those numbers are, so a relayed mark cannot drift from them.)
+                Command::Mark
+                | Command::MarkSigned
+                | Command::MarkChecked
+                | Command::MarkTimed
+                | Command::MarkGuarded
+                    if format < kith_store::came_in(&command) =>
+                {
+                    Some("the store's format: only the leader changes it")
+                }
                 // (A volume delete is a format 6 entry: no member below 6 can read it.)
-                Command::DeleteVolume { .. } if format < kith_store::GUARDED => {
+                Command::DeleteVolume { .. } if format < kith_store::came_in(&command) => {
                     Some("a volume delete needs every member on format 6")
                 }
                 // (A node's own write, signed by its key: every node checks it at apply.)
@@ -1220,7 +1227,7 @@ impl Shared {
         {
             let url = format!("https://{at}{}", relay.path);
             let call = match command {
-                Command::Delete { .. } => client.delete(url),
+                Command::Delete { .. } | Command::DeleteVolume { .. } => client.delete(url),
                 _ => client.post(url),
             }
             .header(access::FOR, relay.who.to_string())
@@ -2808,7 +2815,7 @@ mod tests {
     /// member to say it reads 3: one that reads 2 holds back 3, not 2.
     #[test]
     fn store_format_3_waits_for_every_member_to_say_it_reads_it() {
-        assert_eq!(kith_store::FORMAT, 5);
+        assert_eq!(kith_store::FORMAT, 6);
         let now = Instant::now() + Duration::from_secs(3600);
         let ago = |seconds: u64| now - Duration::from_secs(seconds);
         let set = |ids: &[u64]| ids.iter().copied().collect::<BTreeSet<_>>();
@@ -2829,6 +2836,8 @@ mod tests {
         kith_store::run(&mut store, Command::MarkChecked).unwrap();
         assert_eq!(kith_store::format_of(&store) + 1, 5);
         kith_store::run(&mut store, Command::MarkTimed).unwrap();
+        assert_eq!(kith_store::format_of(&store) + 1, 6);
+        kith_store::run(&mut store, Command::MarkGuarded).unwrap();
         assert_eq!(kith_store::format_of(&store), kith_store::FORMAT);
     }
 
@@ -2867,10 +2876,17 @@ mod tests {
         assert_eq!(format(&shared), 4);
         mark(&shared, &mut said, false).await.unwrap();
         assert_eq!(format(&shared), 5);
+        // Format 6, the newest, waits for the same member to say it reads 6.
+        HEARD.lock().unwrap().insert(id, (5, Instant::now()));
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 5);
+        HEARD.lock().unwrap().insert(id, (6, Instant::now()));
+        mark(&shared, &mut said, false).await.unwrap();
+        assert_eq!(format(&shared), 6);
         // A second look after the last mark must not wait for a nonexistent format.
         mark(&shared, &mut said, false).await.unwrap();
         assert!(said.is_empty(), "{said:?}");
-        assert_eq!(format(&shared), 5);
+        assert_eq!(format(&shared), 6);
     }
 
     /// A leader whose own slot is still on trial does not move the store's format: if the slot
@@ -3461,6 +3477,7 @@ mod tests {
             (3, Some(Command::MarkSigned)),
             (4, Some(Command::MarkChecked)),
             (5, Some(Command::MarkTimed)),
+            (6, Some(Command::MarkGuarded)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -3486,6 +3503,7 @@ mod tests {
                     (3, Command::MarkSigned),
                     (4, Command::MarkChecked),
                     (5, Command::MarkTimed),
+                    (6, Command::MarkGuarded),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

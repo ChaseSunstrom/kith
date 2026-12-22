@@ -809,7 +809,8 @@ fn job_from(parked: &Value) -> Value {
 /// 501, naming it: the container keeps running, and the caller is not told it stopped.
 fn signal_exit(query: &str) -> Result<i64, Reply> {
     let named = param(query, "signal").filter(|signal| !signal.is_empty()).unwrap_or("KILL");
-    let bare = named.strip_prefix("SIG").unwrap_or(named);
+    let upper = named.to_ascii_uppercase();
+    let bare = upper.strip_prefix("SIG").unwrap_or(&upper);
     match bare {
         "KILL" | "9" => Ok(137),
         "TERM" | "15" => Ok(143),
@@ -3021,6 +3022,42 @@ mod tests {
             .expect("answered");
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!((reply.status, body), (200, json!({"StatusCode": 143, "Error": null})));
+    }
+
+    /// A wait whose reads keep failing gives up with the store's error, not a container's code (the
+    /// streamed wait says it in a body with exit code 125: `live.rs`, not reachable from this test).
+    #[test]
+    fn a_wait_that_cannot_read_gives_up_with_the_store_error() {
+        let mem = MemStore::default();
+        let fail = Arc::new(Mutex::new(0));
+        let c = Containers::new(Box::new(Flaky {
+            mem: mem.clone(),
+            fail: fail.clone(),
+        }));
+        call(&c, "POST", "/containers/create?name=web", WEB);
+        call(&c, "POST", "/containers/web/start", "");
+        let mut polls = 0;
+        let reply = c
+            .route("POST", "/containers/web/wait", "", b"", &mut || {
+                polls += 1;
+                if polls == 1 {
+                    *fail.lock().unwrap() = 1_000;
+                }
+                false
+            })
+            .expect("answered");
+        assert_eq!(reply.status, 500);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert!(body.to_string().contains("kithd restarted"), "{body}");
+    }
+
+    #[test]
+    fn signals_are_read_whatever_their_case() {
+        assert_eq!(signal_exit("signal=term").ok(), Some(143));
+        assert_eq!(signal_exit("signal=sigint").ok(), Some(130));
+        assert_eq!(signal_exit("signal=Quit").ok(), Some(131));
+        assert_eq!(signal_exit("").ok(), Some(137));
+        assert!(signal_exit("signal=hup").is_err());
     }
 
     /// `--entrypoint ""` is an empty entrypoint: the command is the Cmd, with no args (the finding

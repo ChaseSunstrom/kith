@@ -1052,6 +1052,18 @@ async fn delete(
     deleted(&shared, &caller, key).await.map(Json)
 }
 
+/// The command that deletes `key`, decided by the store alone (the entry is decided at apply with
+/// the store at its index, so a signed request derives the same command: `access_sign::derived`).
+/// A Volume at format 6 is a `DeleteVolume`, refused while a user mounts it; below format 6, or any
+/// other kind, a plain `Delete`. kithd's own deletes (prune, a claim that is gone, a controller's
+/// cleanup) stay plain `Delete`s, as before format 6: see the notes of K-22.
+pub(crate) fn delete_command(store: &Store, key: String) -> Command {
+    match key.starts_with("Volume/") && crate::own_writes::decided_at(store, kith_store::GUARDED) {
+        true => Command::DeleteVolume { key },
+        false => Command::Delete { key },
+    }
+}
+
 /// Delete the resource at `key` as `caller`, if it may: what `DELETE /v1/resources` does.
 pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) -> Result<Resource, ApiError> {
     permit_key(shared, caller, Verb::Delete, &key)?;
@@ -1060,15 +1072,7 @@ pub(crate) async fn deleted(shared: &Arc<Shared>, caller: &Caller, key: String) 
             access::control_stays(store, &[(node, None)]).map_err(Error::Invalid)
         })?;
     }
-    // A Volume at format 6 is deleted only where nothing mounts it: decided in the log's order
-    // (`DeleteVolume`). Below format 6 the old Delete stands, as every member decides it.
-    let Json(guarded) = read(shared, |store| {
-        Ok::<_, Error>(crate::own_writes::decided_at(store, kith_store::GUARDED))
-    })?;
-    let command = match key.starts_with("Volume/") && guarded {
-        true => Command::DeleteVolume { key: key.clone() },
-        false => Command::Delete { key: key.clone() },
-    };
+    let Json(command) = read(shared, |store| Ok::<_, Error>(delete_command(store, key.clone())))?;
     match change(shared, caller, "delete", vec![key.clone()], command).await? {
         Done::Deleted(resource) => Ok(*resource),
         _ => Err(odd()),

@@ -733,6 +733,101 @@ fn guard_survives_import_and_snapshot() {
     assert_eq!(crate::format_of(&plain), 5);
 }
 
+/// A resource as the store holds it (no validation: this checks what a name resolves to, not the kinds).
+fn raw(kind: &str, namespace: &str, name: &str, spec: serde_json::Value, status: Option<serde_json::Value>) -> kith_api::Resource {
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "kith.dev/v1", "kind": kind,
+        "metadata": { "name": name, "namespace": namespace },
+        "spec": spec, "status": status,
+    }))
+    .unwrap()
+}
+
+/// DeleteVolume refuses a Volume that a user reaches by any name kithd resolves (its own name, a
+/// per-replica mount's `name-N`, a VolumeClaim bound to it or not yet bound, a VM disk, a
+/// NodeWorkload), and deletes one none of them reaches: a claim bound elsewhere, another namespace,
+/// a name that only looks like a replica's.
+#[test]
+fn delete_volume_refuses_every_way_a_name_resolves_to_it() {
+    use serde_json::json;
+    let mount = |volume: &str| {
+        json!({"template": {"containers": [{"name": "run", "image": "img",
+            "volumeMounts": [{"volume": volume, "path": "/d"}]}]}})
+    };
+    let vms = |volume: &str| {
+        json!({"template": {"vms": [{"name": "vm", "disks": [{"volume": volume, "size": "1Gi"}]}]}})
+    };
+    // (what it is, the Volume deleted, the resources beside it, whether that is refused)
+    let cases: Vec<(&str, &str, Vec<kith_api::Resource>, bool)> = vec![
+        ("its own name", "fast", vec![raw("Workload", "default", "web", mount("fast"), None)], true),
+        ("a per-replica mount", "data-1", vec![raw("Workload", "default", "web", mount("data"), None)], true),
+        (
+            "a claim bound to it",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "fast"}))),
+            ],
+            true,
+        ),
+        (
+            "a claim not yet bound",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw("VolumeClaim", "default", "db", json!({}), None),
+            ],
+            true,
+        ),
+        (
+            "a VM disk",
+            "fast",
+            vec![raw("Workload", "default", "vm", vms("fast"), None)],
+            true,
+        ),
+        (
+            "a NodeWorkload",
+            "fast",
+            vec![raw("NodeWorkload", "default", "n", mount("fast"), None)],
+            true,
+        ),
+        (
+            "a claim bound elsewhere",
+            "fast",
+            vec![
+                raw("Workload", "default", "web", mount("db"), None),
+                raw("VolumeClaim", "default", "db", json!({}), Some(json!({"volume": "other"}))),
+            ],
+            false,
+        ),
+        (
+            "a user in another namespace",
+            "fast",
+            vec![raw("Workload", "elsewhere", "web", mount("fast"), None)],
+            false,
+        ),
+        (
+            "a name that only looks like a replica's",
+            "fastish",
+            vec![raw("Workload", "default", "web", mount("fast"), None)],
+            false,
+        ),
+    ];
+    for (what, target, beside, refused) in cases {
+        let mut store = Store::default();
+        run(&mut store, Command::MarkTimed).unwrap();
+        run(&mut store, Command::MarkGuarded).unwrap();
+        store.put(raw("Volume", "default", target, json!({"node": "n1", "path": "/v"}), None));
+        for resource in beside {
+            store.put(resource);
+        }
+        let key = format!("Volume/default/{target}");
+        let answer = run(&mut store, Command::DeleteVolume { key: key.clone() });
+        assert_eq!(answer.is_err(), refused, "{what}: {answer:?}");
+        assert_eq!(store.get(&key).is_some(), refused, "{what}: the Volume is still there, or not");
+    }
+}
+
 /// A build that knows only format 5 refuses a file or snapshot stamped 6: the same call every older
 /// build makes with its own number, which is what keeps the leader from moving a store to 6 while a
 /// member reads 5 (its READS header says 5, and `tend_format` waits for it).
@@ -2132,12 +2227,13 @@ fn every_command_has_a_format() {
 fn every_command_keeps_its_meaning_in_each_format() {
     use serde_json::{Value, json};
     // (format, the marks that bring the store to it)
-    let states: [(u32, Vec<Command>); 5] = [
+    let states: [(u32, Vec<Command>); 6] = [
         (1, vec![]),
         (2, vec![Command::Mark]),
         (3, vec![Command::MarkSigned]),
         (4, vec![Command::MarkChecked]),
         (5, vec![Command::MarkTimed]),
+        (6, vec![Command::MarkTimed, Command::MarkGuarded]),
     ];
     // Each row: a name, the command, and what it leaves for the store's format `n` (the signed
     // row is refused below 3 and at 5, where its proposal time is missing).
@@ -2200,6 +2296,11 @@ fn every_command_keeps_its_meaning_in_each_format() {
             "delete: a key there is",
             Command::Delete { key: b.clone() },
             |_| json!({"reply": "ok", "a": {"x": 1, "y": 2}, "b": null}),
+        ),
+        (
+            "delete volume: a key that is no Volume is refused at every format",
+            Command::DeleteVolume { key: a.clone() },
+            |_| json!({"reply": "refused", "a": {"x": 1, "y": 2}, "b": null}),
         ),
         (
             "signed: refused below format 3 and at 5 (no proposal time)",
