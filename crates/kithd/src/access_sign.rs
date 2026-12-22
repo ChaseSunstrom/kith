@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex};
 /// The header a signer puts on its request, and every node passes on unchanged.
 pub const SIGNED: &str = "x-kith-signed";
 
+/// The header with a second signature, for the node a read is passed on to ([`pass_on_there`]).
+pub const THERE: &str = kith_api::SIGNED_THERE;
+
 /// How far past this node's clock a signature may say it lasts: a signer's clock that runs
 /// fast. Past it the header is refused, so the nonce cache holds at most this long.
 const AHEAD: u64 = 600;
@@ -979,6 +982,28 @@ pub fn pass_on(call: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         Some(signed) => call.header(SIGNED, signed.header),
         None => call,
     }
+}
+
+/// `call`, a GET of `path` passed on to `node`, as asked by whoever signed `header` for that node and that
+/// path: under `required` no other word for who asked stands there. One that does not hold is refused
+/// here, by the same check that node makes.
+pub fn pass_on_there(
+    shared: &Shared,
+    call: reqwest::RequestBuilder,
+    node: &str,
+    path: &str,
+    header: &str,
+) -> Result<reqwest::RequestBuilder, String> {
+    let asked = Asked {
+        method: "GET",
+        path,
+        body: &[],
+    };
+    let signed = check(shared, header, &[node], &asked)
+        .map_err(|why| format!("refused: the signature for node {node} does not hold: {why}"))?;
+    Ok(call
+        .header(SIGNED, signed.header)
+        .header(crate::access::FOR, signed.who.to_string()))
 }
 
 /// The request back, its body read whole, and what it holds: its room in `rooms`, held until

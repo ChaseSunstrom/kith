@@ -2131,6 +2131,43 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
         let show = |bare| change_text(method, path, body, bare, was);
         agree(server, &show(false)?, || show(true))?;
     }
+    let Some(key) = admins_key(kithd, cluster, unsure)? else {
+        return Ok(None);
+    };
+    // (An open cluster takes a signature that does not hold as none, and would say only that there was none.)
+    if !signers.is_empty() && !signers.contains(&signing::public(key)) {
+        return fail("the passphrase given is not the one this cluster's admin key was made of: nothing was sent");
+    }
+    let asked = signing::Request { method, path, body };
+    // "*": this node is the one it is sent to, and a node passes it on only to where it belongs.
+    signature(key, cluster, "*", &asked).map(Some)
+}
+
+/// `asked`, signed as the admin's for the node `target`.
+fn signature(
+    key: &ring::signature::Ed25519KeyPair,
+    cluster: &str,
+    target: &str,
+    asked: &signing::Request,
+) -> Result<String, String> {
+    let expires = kith_api::store::now() + 300;
+    Ok(signing::header(
+        key,
+        cluster,
+        target,
+        asked,
+        expires,
+        &signing::nonce()?,
+    ))
+}
+
+/// The admin's key for `cluster`, of the passphrase given for this run. None: it is `unsure` that one is
+/// needed, and there is none at hand.
+fn admins_key(
+    kithd: &Kithd,
+    cluster: &str,
+    unsure: bool,
+) -> Result<Option<&'static ring::signature::Ed25519KeyPair>, String> {
     // (The key is derived once per run: PBKDF2 at 600000 rounds is the slow part, and a follow polls.)
     let key = match KEY.get() {
         Some(key) => key,
@@ -2162,21 +2199,80 @@ fn signed(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Option
             KEY.get_or_init(|| signing::key(PASSPHRASE.get().map_or("", String::as_str), cluster))
         }
     };
-    // (An open cluster takes a signature that does not hold as none, and would say only that there was none.)
-    if !signers.is_empty() && !signers.contains(&signing::public(key)) {
-        return fail("the passphrase given is not the one this cluster's admin key was made of: nothing was sent");
+    Ok(Some(key))
+}
+
+/// A unit's output (`path`, of the resource `key`), from whichever node it runs on. Under `signing:
+/// required` that node takes nobody's word for who asks but the admin's signature, made for it: it is
+/// asked for once the node called was refused there. That node is told by the node called, which may lie:
+/// the signature is for one read, of what the user named, and good at one node.
+fn output(kithd: &Kithd, path: &str, key: &str) -> Result<(u16, Vec<u8>), (u16, String)> {
+    /// The node the last output came from: a follow asks again and again.
+    static LAST: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+    let last = || LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ask = |there: Option<String>| {
+        let own = signed(kithd, "GET", path, b"").map_err(|e| (0, e))?;
+        exchange(kithd, "GET", path, b"", own, there)
+    };
+    let there = |node: &str| -> Result<Option<String>, String> {
+        let status = signing_status(kithd)?;
+        let Some(cluster) = status["clusterId"].as_str().filter(|_| status["signing"] == "required") else {
+            return Ok(None);
+        };
+        let Some(admin) = admins_key(kithd, cluster, false)? else {
+            return Ok(None);
+        };
+        let path = kith_api::logs_there(path);
+        let (method, body) = ("GET", &b""[..]);
+        signature(
+            admin,
+            cluster,
+            node,
+            &signing::Request {
+                method,
+                path: &path,
+                body,
+            },
+        )
+        .map(Some)
+    };
+    let known = last().clone().filter(|(of, _)| of == key);
+    if let Some((_, node)) = known
+        && let Ok(Some(header)) = there(&node)
+        && let Ok(done) = ask(Some(header))
+    {
+        return Ok(done);
     }
-    let asked = signing::Request { method, path, body };
-    // "*": this node is the one it is sent to, and a node passes it on only to where it belongs.
-    let header = signing::header(
-        key,
-        cluster,
-        "*",
-        &asked,
-        kith_api::store::now() + 300,
-        &signing::nonce()?,
-    );
-    Ok(Some(header))
+    let (code, why) = match ask(None) {
+        Err((code, why)) if !matches!(code, 0 | 404) => (code, why),
+        done => return done,
+    };
+    let replica = match path.split_once("?replica=") {
+        Some((_, rest)) if !key.starts_with("Job/") => rest.split('&').next().unwrap_or("0"),
+        _ => "0",
+    };
+    let resource = request::<serde_json::Value>(kithd, "GET", &format!("/v1/resources/{key}"), b"");
+    let resource = resource.unwrap_or_default();
+    let node = resource["status"]["nodes"][replica].as_str();
+    // (A name alone: a signature for `*` would be one for every node.)
+    let Some(node) = node.filter(|node| kith_api::check_name(node).is_ok()) else {
+        return Err((code, why));
+    };
+    match there(node) {
+        Ok(None) => Err((code, why)),
+        Ok(header) => {
+            let done = ask(header)?;
+            *last() = Some((key.into(), node.into()));
+            Ok(done)
+        }
+        Err(e) => {
+            let e = e.trim_start_matches("error: ");
+            Err((
+                code,
+                format!("{why}\nIt runs on {node}, which gives it for the admin's signature alone, but {e}"),
+            ))
+        }
+    }
 }
 
 /// The same, the reply's body as it came.
@@ -2189,19 +2285,22 @@ fn raw(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, 
 /// The same, with kithd's status: the reply's status and body, or a refusal's status (0 when
 /// kithd was not reached) and why.
 fn raw_status(kithd: &Kithd, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), (u16, String)> {
+    if let Some(key) = path.strip_prefix("/v1/logs/").filter(|_| method == "GET") {
+        return output(kithd, path, key.split('?').next().unwrap_or(key));
+    }
     let sign = || signed(kithd, method, path, body);
     if matches!(kithd.route, Route::Socket(_)) || !(method == "POST" && is_restore(path)) {
         // (Before the connection: a signed write first asks kithd for its cluster's id.)
-        return exchange(kithd, method, path, body, sign().map_err(|e| (0, e))?);
+        return exchange(kithd, method, path, body, sign().map_err(|e| (0, e))?, None);
     }
     // A restore writes no spec, so kithd takes it from an Identity whose Roles allow it, at the node
     // that has the volume. The passphrase is asked for only once kithd has said that is not enough.
-    let (status, why) = match exchange(kithd, method, path, body, None) {
+    let (status, why) = match exchange(kithd, method, path, body, None, None) {
         Err((status, why)) if status == 403 || why.contains("an unsigned caller passed on by node") => (status, why),
         done => return done,
     };
     match sign() {
-        Ok(Some(signature)) => exchange(kithd, method, path, body, Some(signature)),
+        Ok(Some(signature)) => exchange(kithd, method, path, body, Some(signature), None),
         Ok(None) => Err((status, why)),
         Err(e) => Err((
             status,
@@ -2220,11 +2319,14 @@ fn exchange(
     path: &str,
     body: &[u8],
     signature: Option<String>,
+    there: Option<String>,
 ) -> Result<(u16, Vec<u8>), (u16, String)> {
     use std::io::Write;
     let plain = |e: String| (0u16, e);
     let is_signed = signature.is_some();
-    let signed = signature.map_or(String::new(), |header| format!("{}: {header}\r\n", signing::SIGNED));
+    let line =
+        |name: &str, header: Option<String>| header.map_or(String::new(), |header| format!("{name}: {header}\r\n"));
+    let signed = line(signing::SIGNED, signature) + &line(kith_api::SIGNED_THERE, there);
     let mut stream = connect(kithd).map_err(plain)?;
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: kithd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{signed}\r\n",

@@ -188,8 +188,11 @@ The admin's passphrase, which signs this change:
 
 In a script, give the passphrase as one line on stdin, and each manifest as a file: with `apply -f -`
 stdin holds the manifest, and the change is refused. A cluster with no admin's key yet gets one with
-`kith admin key`, once. `kith logs` of a unit on another node than the one you call is refused under
-`required`: call the node it runs on. On an open cluster `kith --server` asks for the passphrase only for
+`kith admin key`, once. Under `required`, `kith logs` of a unit on
+another node than the one you call asks for the passphrase as well, at a node's socket and over
+`--server`: that node gives the output only for the admin's signature, made for it alone. `kubectl logs`,
+`volume get`, `volume put` and `image scan` of another node's things are still refused there: call that
+node. On an open cluster `kith --server` asks for the passphrase only for
 a change of [who signs](#signed-writes-specsigning-required-and-open).
 
 The node needs this version too: an older one never asks for the signature, and the change is refused as

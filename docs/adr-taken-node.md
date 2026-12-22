@@ -477,10 +477,16 @@ text above, the safe way was taken, and each is said here:
   of (a drain, for one) is refused at the follower, not sent on as the node's own write:
   the leader would take it as none. A Mark is the node's own and is not refused. Unsigned,
   a restore still names the backup it chose with `at=`, and a write reaches the leader as
-  a store command. Where a hop rewrites a signed request (the logs hop's `here=true`, a
-  `kith run` spec, a lock's body, a volume file put), the leader refuses the mismatch
-  under `required`, so it fails closed. Sign at the node that has the thing, and the
+  a store command. Where a hop rewrites a signed request (a `kith run` spec, a lock's
+  body, a volume file put), the leader refuses the mismatch under `required`, so it fails closed. Sign at the node that has the thing, and the
   admin's Cluster changes at the node that leads, until those hops carry as well.
+- **`kith logs` carries a second signature, for the node the unit runs on** (T-1360,
+  `x-kith-signed-there`): over the path that node is asked, `here=true` included, and with it as
+  the target. The node called checks it, asks as its signer and passes it on as `x-kith-signed`, and
+  the node with the unit takes it by the rule it had: no rule of who is taken changed. The CLI makes it
+  only once the read was refused without it. It learns the node from the one it calls, which may lie:
+  a taken one gets one read, of the unit the user named, at one node, and never a signature for `*`.
+  Who may read the unit at the node called is still asked of the caller's own Roles.
 - **The admin signs over TLS too** (T-1360): `kith --server` signs an apply, a delete and a
   rollback with the passphrase's key, as at the socket (`who=local socket`, target `*`), and
   the TLS port takes that signature under the certificate of any Identity

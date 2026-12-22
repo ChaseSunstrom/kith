@@ -137,6 +137,8 @@ struct Got {
     method: String,
     path: String,
     signature: Option<String>,
+    /// The second signature, for the node a unit runs on.
+    there: Option<String>,
     body: String,
 }
 
@@ -159,8 +161,25 @@ impl Got {
         }
     }
 
+    /// What the node a unit runs on is asked, with the signature for it: none came.
+    fn at_the_unit(&self) -> Option<Got> {
+        let signature = Some(self.there.clone()?);
+        let path = format!("{}&here=true", self.path);
+        Some(Got {
+            signature,
+            path,
+            there: None,
+            ..self.clone()
+        })
+    }
+
     /// Does the signature it came with hold, by the key [`PASSPHRASE`] makes for the cluster `id`?
     fn is_signed(&self, id: &str) -> bool {
+        self.is_signed_for("*", id)
+    }
+
+    /// The same, for the node `target`.
+    fn is_signed_for(&self, target: &str, id: &str) -> bool {
         let Some(header) = &self.signature else { return false };
         let field = |name: &str| {
             let mut fields = header.split("; ").filter_map(|field| field.split_once('='));
@@ -169,7 +188,8 @@ impl Got {
         let hash = ring::digest::digest(&ring::digest::SHA256, self.body.as_bytes());
         let (method, path, hash) = (&self.method, &self.path, hex(hash.as_ref()));
         let (expires, nonce) = (field("expires"), field("nonce"));
-        let message = format!("kith-signed-v1\n{id}\n*\n{method}\n{path}\n{hash}\nlocal socket\n{expires}\n{nonce}\n");
+        let message =
+            format!("kith-signed-v1\n{id}\n{target}\n{method}\n{path}\n{hash}\nlocal socket\n{expires}\n{nonce}\n");
         // (Ed25519 is deterministic: the same key over the same bytes gives the same signature.)
         unbase64(&field("sig")) == pair(id).sign(message.as_bytes()).as_ref()
     }
@@ -528,6 +548,7 @@ fn read(stream: &mut impl Read) -> Option<Got> {
         method: line.next()?,
         path: line.next()?,
         signature: value("x-kith-signed"),
+        there: value("x-kith-signed-there"),
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
@@ -566,6 +587,14 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
                 )
             }
             None => (404, json!({ "error": "not found" })),
+        },
+        // (Two units on another node than this one, which gives what they wrote only for a signature.)
+        ("GET", "/v1/resources/Workload/default/far") => (200, json!({ "status": { "nodes": { "0": "n2" } } })),
+        ("GET", "/v1/resources/Workload/default/everywhere") => (200, json!({ "status": { "nodes": { "0": "*" } } })),
+        ("GET", "/v1/logs/Workload/default/far" | "/v1/logs/Workload/default/everywhere") => match &asked.there {
+            Some(_) if asked.path.contains("&offset=0") => (200, json!({ "data": "said on n2\n", "next": 11 })),
+            Some(_) => (200, json!({ "data": "", "next": 11 })),
+            None => (500, json!({ "error": "asking node n2: 403 Forbidden" })),
         },
         ("GET" | "DELETE", route) if route.starts_with("/v1/resources/") => match named("/v1/resources/") {
             Some(found) => (200, found),
@@ -992,5 +1021,54 @@ fn a_new_admin_key_is_signed_for_with_the_one_there() {
             done && all_signed(&kithd, &changes) && changes[0].body.contains(&admin_key("another")),
             "{said} {changes:?}"
         );
+    }
+}
+
+/// The output of a unit on another node than the one asked is read, under `required`, with a second
+/// signature, for that node alone, over the path that node is asked. It is asked for only once kithd was
+/// refused there; and a node that says the unit runs on every node gets none.
+#[test]
+fn logs_of_another_nodes_unit_are_signed_for_that_node() {
+    let logs = |kithd: &Kithd, unit: &str, typed: &str| {
+        let (done, said, _) = kithd.kith(&["logs", unit], typed);
+        let got = kithd.got.lock().unwrap();
+        let got: Vec<Got> = got
+            .iter()
+            .filter(|got| got.route().starts_with("/v1/logs/"))
+            .cloned()
+            .collect();
+        (done, said, got)
+    };
+    let typed = format!("{PASSPHRASE}\n");
+    let kithds = [
+        Kithd::at_socket("logs-socket"),
+        #[cfg(feature = "remote")]
+        Kithd::over_tls("logs-tls", false),
+    ];
+    for kithd in kithds {
+        let (done, said, got) = logs(&kithd, "workload/far", &typed);
+        assert!(done && said.contains("said on n2"), "{said}");
+        // (Asked, refused there, asked again with the signature; what is read next has it at once.)
+        assert!(got.len() > 1 && got[0].there.is_none(), "{got:?}");
+        for asked in &got[1..] {
+            let there = asked.at_the_unit().expect("a second signature");
+            assert!(there.is_signed_for("n2", &kithd.id), "{there:?}");
+        }
+        let (done, said, got) = logs(&kithd, "workload/everywhere", &typed);
+        assert!(!done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
+        let (done, said, got) = logs(&kithd, "workload/m", &typed);
+        assert!(done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
+    }
+    #[cfg(feature = "remote")]
+    {
+        let kithd = Kithd::over_tls("logs-tls-bare", false);
+        let (done, said, _) = logs(&kithd, "workload/m", "");
+        assert!(done, "no passphrase for a unit of the node asked: {said}");
+        let (done, said, got) = logs(&kithd, "workload/far", "");
+        assert!(
+            !done && said.contains("It runs on n2") && said.contains("no passphrase was given"),
+            "{said}"
+        );
+        assert!(got.iter().all(|got| got.there.is_none()), "{got:?}");
     }
 }
