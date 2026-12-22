@@ -151,6 +151,8 @@ struct Got {
     method: String,
     path: String,
     signature: Option<String>,
+    /// The second signature, for the node a unit runs on.
+    there: Option<String>,
     body: String,
 }
 
@@ -174,8 +176,25 @@ impl Got {
         }
     }
 
+    /// What the node a unit runs on is asked, with the signature for it: none came.
+    fn at_the_unit(&self) -> Option<Got> {
+        let signature = Some(self.there.clone()?);
+        let path = format!("{}&here=true", self.path);
+        Some(Got {
+            signature,
+            path,
+            there: None,
+            ..self.clone()
+        })
+    }
+
     /// Does the signature it came with hold, by the key [`PASSPHRASE`] makes for the cluster `id`?
     fn is_signed(&self, id: &str) -> bool {
+        self.is_signed_for("*", id)
+    }
+
+    /// The same, for the node `target`.
+    fn is_signed_for(&self, target: &str, id: &str) -> bool {
         let Some(header) = &self.signature else { return false };
         let field = |name: &str| {
             let mut fields = header.split("; ").filter_map(|field| field.split_once('='));
@@ -184,7 +203,8 @@ impl Got {
         let hash = ring::digest::digest(&ring::digest::SHA256, self.body.as_bytes());
         let (method, path, hash) = (&self.method, &self.path, hex(hash.as_ref()));
         let (expires, nonce) = (field("expires"), field("nonce"));
-        let message = format!("kith-signed-v1\n{id}\n*\n{method}\n{path}\n{hash}\nlocal socket\n{expires}\n{nonce}\n");
+        let message =
+            format!("kith-signed-v1\n{id}\n{target}\n{method}\n{path}\n{hash}\nlocal socket\n{expires}\n{nonce}\n");
         // (Ed25519 is deterministic: the same key over the same bytes gives the same signature.)
         unbase64(&field("sig")) == pair(id).sign(message.as_bytes()).as_ref()
     }
@@ -208,15 +228,26 @@ fn unbase64(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// The admin's key pair that [`PASSPHRASE`] makes for the cluster `id` (kith's signing.rs), made once.
+/// The `spec.adminKey` that `passphrase` makes for [`CLUSTER`].
+fn admin_key(passphrase: &str) -> String {
+    use ring::signature::KeyPair;
+    hex(pair_of(passphrase, CLUSTER).public_key().as_ref())
+}
+
+/// The admin's key pair that [`PASSPHRASE`] makes for the cluster `id` (kith's signing.rs).
 fn pair(id: &str) -> Arc<ring::signature::Ed25519KeyPair> {
+    pair_of(PASSPHRASE, id)
+}
+
+/// The key pair of `passphrase` for the cluster `id`, made once.
+fn pair_of(passphrase: &str, id: &str) -> Arc<ring::signature::Ed25519KeyPair> {
     static MADE: Mutex<BTreeMap<String, Arc<ring::signature::Ed25519KeyPair>>> = Mutex::new(BTreeMap::new());
     let mut made = MADE.lock().unwrap();
-    let pair = made.entry(id.to_string()).or_insert_with(|| {
+    let pair = made.entry(format!("{id} {passphrase}")).or_insert_with(|| {
         let mut seed = [0u8; 32];
         let rounds = std::num::NonZeroU32::new(600_000).unwrap();
         let sha = ring::pbkdf2::PBKDF2_HMAC_SHA256;
-        ring::pbkdf2::derive(sha, rounds, id.as_bytes(), PASSPHRASE.as_bytes(), &mut seed);
+        ring::pbkdf2::derive(sha, rounds, id.as_bytes(), passphrase.as_bytes(), &mut seed);
         Arc::new(ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap())
     });
     pair.clone()
@@ -235,11 +266,11 @@ const PLANTED: &str = "a certificate the node made up";
 
 /// The resources of the cluster: one of each that a verb above asks for. With `lie`, as a taken node
 /// would have them: something of its own in each, and a Workload more.
-fn resources(lie: bool, note: &str) -> BTreeMap<String, Value> {
+fn resources(lie: bool, note: &str, cluster: Value) -> BTreeMap<String, Value> {
     let image = if lie { LIE } else { "example/m" };
     let containers = json!([{ "name": "main", "image": image, "args": [note] }]);
     let mut all = vec![
-        resource("Cluster", "home", json!({ "signing": "required" })),
+        resource("Cluster", "home", cluster),
         resource("Node", "n1", json!({})),
         resource(
             "KindDefinition",
@@ -320,6 +351,7 @@ struct Kithd {
     at: Vec<String>,
     /// The cluster's id.
     id: String,
+    cluster_spec: Value,
     got: Arc<Mutex<Vec<Got>>>,
 }
 
@@ -382,6 +414,11 @@ fn serve(
 impl Kithd {
     /// At a unix socket.
     fn at_socket(test: &str) -> Kithd {
+        Kithd::with_cluster(test, json!({ "signing": "required" }))
+    }
+
+    /// The same, whose Cluster's spec is `cluster`.
+    fn with_cluster(test: &str, cluster: Value) -> Kithd {
         let dir = files(test);
         // (A unix socket's path is cut at about 100 bytes, and a target directory's is longer.)
         let socket = std::env::temp_dir().join(format!("ksv-{}-{test}.sock", std::process::id()));
@@ -389,16 +426,19 @@ impl Kithd {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let got = Arc::<Mutex<Vec<Got>>>::default();
         let kept = got.clone();
+        let cluster_spec = cluster.clone();
         std::thread::spawn(move || {
-            let held = resources(false, "");
+            let signing = cluster["signing"].as_str().unwrap_or("open").to_string();
+            let held = resources(false, "", cluster);
             for mut stream in listener.incoming().flatten() {
-                serve(&mut stream, CLUSTER, "required", &held, &kept);
+                serve(&mut stream, CLUSTER, &signing, &held, &kept);
             }
         });
         Kithd {
             dir,
             at: vec!["--socket".into(), socket.to_str().unwrap().into()],
             id: CLUSTER.into(),
+            cluster_spec,
             got,
         }
     }
@@ -429,7 +469,7 @@ impl Kithd {
         let got = Arc::<Mutex<Vec<Got>>>::default();
         let (kept, its) = (got.clone(), id.clone());
         std::thread::spawn(move || {
-            let held = resources(lie, &note);
+            let held = resources(lie, &note, json!({ "signing": "required" }));
             let mut first = first.into_iter();
             for tcp in listener.incoming().flatten() {
                 let conn = rustls::ServerConnection::new(config.clone()).unwrap();
@@ -445,6 +485,7 @@ impl Kithd {
             dir,
             at: at.map(String::from).to_vec(),
             id,
+            cluster_spec: json!({"signing":"required"}),
             got,
         }
     }
@@ -495,30 +536,33 @@ impl Kithd {
         let said = [out.stdout, out.stderr].map(|text| String::from_utf8_lossy(&text).into_owned());
         let got = self.got.lock().unwrap().clone();
         let mut changes: Vec<_> = got.into_iter().filter(|got| got.method != "GET").collect();
-        // The mock returns each applied resource unchanged. A confirmation
-        // must follow that write, request exactly its keys and values, and
-        // carry the socket signature only at the local socket.
+        // The mock keeps its original signing mode even after a change.
+        // Only a required socket signs the separate readback. A rollback
+        // returns the held resource, an apply returns the one it received.
         if let [write, check] = changes.as_slice()
             && check.path == "/v1/access-readback"
         {
-            assert_eq!((write.method.as_str(), write.path.as_str()), ("POST", "/v1/apply"));
             assert_eq!(check.method, "POST");
-            if self.at[0] == "--socket" {
+            if self.at[0] == "--socket" && self.cluster_spec["signing"] == "required" {
                 assert!(check.is_signed(&self.id));
             } else {
                 assert!(check.signature.is_none());
             }
-            let sent: Vec<Value> = serde_json::from_str(&write.body).unwrap();
-            let [resource] = sent.as_slice() else {
-                panic!("expected a single access change");
+            let expected = match (write.method.as_str(), write.route()) {
+                ("POST", "/v1/apply") => {
+                    let [resource]: [Value; 1] = serde_json::from_str(&write.body).unwrap();
+                    let kind = resource["kind"].as_str().unwrap();
+                    assert!(matches!(kind, "Cluster" | "KindDefinition"));
+                    let key = format!("{kind}/{}", resource["metadata"]["name"].as_str().unwrap());
+                    json!({(key): resource})
+                }
+                ("POST", "/v1/rollback/Cluster/home") => {
+                    json!({"Cluster/home": resource("Cluster", "home", self.cluster_spec.clone())})
+                }
+                ("DELETE", "/v1/resources/Cluster/home") => json!({"Cluster/home": null}),
+                other => panic!("unexpected write before a readback: {other:?}"),
             };
-            let kind = resource["kind"].as_str().unwrap();
-            assert!(matches!(kind, "Cluster" | "KindDefinition"));
-            let key = format!("{kind}/{}", resource["metadata"]["name"].as_str().unwrap());
-            assert_eq!(
-                serde_json::from_str::<Value>(&check.body).unwrap(),
-                json!({(key):resource})
-            );
+            assert_eq!(serde_json::from_str::<Value>(&check.body).unwrap(), expected);
             changes.pop();
         }
         (out.status.success(), said.concat(), changes)
@@ -563,9 +607,13 @@ fn read(stream: &mut impl Read) -> Option<Got> {
         method: line.next()?,
         path: line.next()?,
         signature: value("x-kith-signed"),
+        there: value("x-kith-signed-there"),
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
+
+/// What the node called says where the node a unit runs on refused it.
+const THERE_REFUSED: &str = "asking node n2: HTTP status client error (403 Forbidden) for url (https://n2/v1/logs)";
 
 /// What kithd answers, as far as `kith` reads it.
 fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
@@ -587,6 +635,11 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
             Some(mut was) => {
                 let last = was.clone();
                 was["metadata"]["revision"] = 1.into();
+                // (Revision 1 of the Cluster had signing the other way round.)
+                if was["kind"] == "Cluster" {
+                    let required = was["spec"]["signing"] == "required";
+                    was["spec"]["signing"] = if required { "open" } else { "required" }.into();
+                }
                 if was["kind"] == "Secret" {
                     was["spec"]["data"]["tls.crt"] = PLANTED.into();
                 }
@@ -596,6 +649,34 @@ fn answer(asked: &Got, held: &BTreeMap<String, Value>) -> (u16, Value) {
                 )
             }
             None => (404, json!({ "error": "not found" })),
+        },
+        // (Units on another node than this one, which gives what they wrote only for a signature.)
+        (
+            "GET",
+            "/v1/resources/Workload/default/far"
+            | "/v1/resources/Workload/default/older"
+            | "/v1/resources/Workload/default/wrong"
+            | "/v1/resources/Workload/default/down",
+        ) => (200, json!({ "status": { "nodes": { "0": "n2" } } })),
+        ("GET", "/v1/resources/Workload/default/everywhere") => (200, json!({ "status": { "nodes": { "0": "*" } } })),
+        // (Of a node called that knows no such signature, one that finds it wrong, and a node that is down.)
+        ("GET", "/v1/logs/Workload/default/older") => (500, json!({ "error": THERE_REFUSED })),
+        ("GET", "/v1/logs/Workload/default/wrong") => match &asked.there {
+            Some(_) => (
+                403,
+                json!({ "error": "refused: the signature for node n2 does not hold: the signature is not local socket's \
+                    over this request" }),
+            ),
+            None => (500, json!({ "error": THERE_REFUSED })),
+        },
+        ("GET", "/v1/logs/Workload/default/down") => (
+            500,
+            json!({ "error": "asking node n2 for the output: error sending request: connection refused" }),
+        ),
+        ("GET", "/v1/logs/Workload/default/far" | "/v1/logs/Workload/default/everywhere") => match &asked.there {
+            Some(_) if asked.path.contains("&offset=0") => (200, json!({ "data": "said on n2\n", "next": 11 })),
+            Some(_) => (200, json!({ "data": "", "next": 11 })),
+            None => (500, json!({ "error": THERE_REFUSED })),
         },
         ("GET" | "DELETE", route) if route.starts_with("/v1/resources/") => match named("/v1/resources/") {
             Some(found) => (200, found),
@@ -990,6 +1071,7 @@ fn an_answer_for_another_resource_is_not_taken() {
         dir: files("other"),
         at: vec!["--socket".into(), sock.to_str().unwrap().into()],
         id: CLUSTER.into(),
+        cluster_spec: Value::Null,
         got,
     };
     for args in [
@@ -1003,4 +1085,158 @@ fn an_answer_for_another_resource_is_not_taken() {
             "{args:?}: {said} {changes:?}"
         );
     }
+}
+
+/// A manifest of the Cluster in `kithd`'s directory, to apply.
+fn cluster_file(kithd: &Kithd, spec: Value) {
+    let cluster =
+        json!({ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" }, "spec": spec });
+    std::fs::write(kithd.dir.join("cluster.yaml"), cluster.to_string()).unwrap();
+}
+
+/// On an open cluster with an admin's key, what changes who signs is signed with that key, by whichever
+/// verb it is made; any other change, of the Cluster too, asks for no passphrase, as before.
+#[test]
+fn turning_signing_on_is_signed_with_the_admins_key() {
+    let key = admin_key(PASSPHRASE);
+    let kithd = Kithd::with_cluster("turn-on", json!({ "adminKey": key }));
+    let typed = format!("{PASSPHRASE}\n");
+    cluster_file(&kithd, json!({ "adminKey": key, "signing": "required" }));
+    for args in [
+        &["apply", "-f", "cluster.yaml"][..],
+        &["rollback", "cluster/home", "--to", "1"],
+        &["delete", "cluster/home"],
+    ] {
+        let (done, said, changes) = kithd.kith(args, &typed);
+        assert!(done && all_signed(&kithd, &changes), "{args:?}: {said} {changes:?}");
+        let told = format!("as kithd tells it: spec.adminKey stays {key}; spec.signing becomes required (now open)");
+        assert_eq!(said.contains(&told), args[0] == "rollback", "{args:?}: {said}");
+    }
+    let dry = kithd.kith(&["apply", "--dry-run", "-f", "cluster.yaml"], "");
+    cluster_file(&kithd, json!({ "adminKey": key, "lanDomains": ["lan"] }));
+    let same = kithd.kith(&["apply", "-f", "cluster.yaml"], "");
+    let other = kithd.kith(&["apply", "-f", "config.yaml"], "");
+    for (done, said, changes) in [dry, same, other] {
+        assert!(
+            done && matches!(&changes[..], [change] if change.signature.is_none()),
+            "{said} {changes:?}"
+        );
+    }
+}
+
+/// What is missing is said, and nothing is sent: the admin's key, the passphrase, or the right one.
+#[test]
+fn turning_signing_on_says_what_is_missing() {
+    let on = json!({ "adminKey": admin_key(PASSPHRASE), "signing": "required" });
+    let keyed = json!({ "adminKey": admin_key(PASSPHRASE) });
+    for (test, cluster, typed, why) in [
+        ("no-key", json!({}), "x\n", "set one with `kith admin key`"),
+        ("no-passphrase", keyed.clone(), "", "no passphrase was given"),
+        (
+            "wrong",
+            keyed,
+            "another\n",
+            "not the one this cluster's admin key was made of",
+        ),
+    ] {
+        let kithd = Kithd::with_cluster(test, cluster);
+        cluster_file(&kithd, on.clone());
+        let (done, said, changes) = kithd.kith(&["apply", "-f", "cluster.yaml"], typed);
+        assert!(!done && said.contains(why) && changes.is_empty(), "{said} {changes:?}");
+    }
+}
+
+/// The admin's key is replaced by a write the key there signs, so its passphrase is asked for too.
+#[test]
+fn a_new_admin_key_is_signed_for_with_the_one_there() {
+    for signing in ["open", "required"] {
+        let cluster = json!({ "adminKey": admin_key(PASSPHRASE), "signing": signing });
+        let kithd = Kithd::with_cluster(&format!("new-key-{signing}"), cluster);
+        let (done, said, changes) = kithd.kith(&["admin", "key"], &format!("another\n{PASSPHRASE}\n"));
+        assert!(
+            done && all_signed(&kithd, &changes) && changes[0].body.contains(&admin_key("another")),
+            "{said} {changes:?}"
+        );
+    }
+}
+
+/// The output of a unit on another node than the one asked is read, under `required`, with a second
+/// signature, for that node alone, over the path that node is asked. It is asked for only once kithd was
+/// refused there; and a node that says the unit runs on every node gets none.
+#[test]
+fn logs_of_another_nodes_unit_are_signed_for_that_node() {
+    let logs = |kithd: &Kithd, unit: &str, typed: &str| {
+        let (done, said, _) = kithd.kith(&["logs", unit], typed);
+        let got = kithd.got.lock().unwrap();
+        let got: Vec<Got> = got
+            .iter()
+            .filter(|got| got.route().starts_with("/v1/logs/"))
+            .cloned()
+            .collect();
+        (done, said, got)
+    };
+    let typed = format!("{PASSPHRASE}\n");
+    let kithds = [
+        Kithd::at_socket("logs-socket"),
+        #[cfg(feature = "remote")]
+        Kithd::over_tls("logs-tls", false),
+    ];
+    for kithd in kithds {
+        let (done, said, got) = logs(&kithd, "workload/far", &typed);
+        assert!(done && said.contains("said on n2"), "{said}");
+        // (Asked, refused there, asked again with the signature; what is read next has it at once.)
+        assert!(got.len() > 1 && got[0].there.is_none(), "{got:?}");
+        for asked in &got[1..] {
+            let there = asked.at_the_unit().expect("a second signature");
+            assert!(there.is_signed_for("n2", &kithd.id), "{there:?}");
+        }
+        let (done, said, got) = logs(&kithd, "workload/everywhere", &typed);
+        assert!(!done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
+        let (done, said, got) = logs(&kithd, "workload/m", &typed);
+        assert!(done && got.iter().all(|got| got.there.is_none()), "{said} {got:?}");
+        // What is left to look at is said of each: an older node called, and the passphrase.
+        for (unit, hint) in [
+            ("workload/older", "its kithd may be older than that signature"),
+            ("workload/wrong", "Is the passphrase right?"),
+        ] {
+            let (done, said, got) = logs(&kithd, unit, &typed);
+            assert!(
+                !done && said.contains(hint) && got.last().unwrap().there.is_some(),
+                "{said}"
+            );
+        }
+        // No signature helps where that node is down: none is made, and it is not said to.
+        let (done, said, got) = logs(&kithd, "workload/down", &typed);
+        assert!(!done && got.len() == 1 && !said.contains("signature"), "{said} {got:?}");
+    }
+    #[cfg(feature = "remote")]
+    {
+        let kithd = Kithd::over_tls("logs-tls-bare", false);
+        let (done, said, _) = logs(&kithd, "workload/m", "");
+        assert!(done, "no passphrase for a unit of the node asked: {said}");
+        let (done, said, got) = logs(&kithd, "workload/far", "");
+        assert!(
+            !done && said.contains("It runs on n2") && said.contains("no passphrase was given"),
+            "{said}"
+        );
+        assert!(got.iter().all(|got| got.there.is_none()), "{got:?}");
+    }
+}
+
+/// A rollback of the Cluster names a number: what that does to who signs is said before it is signed, as the
+/// word of the node asked.
+#[cfg(feature = "remote")]
+#[test]
+fn over_tls_a_rollback_of_the_cluster_says_what_it_does_to_who_signs() {
+    let kithd = Kithd::over_tls("cluster-back", false);
+    let typed = format!("{PASSPHRASE}\n");
+    let (done, said, changes) = kithd.kith(&["rollback", "cluster/home", "--to", "1"], &typed);
+    assert!(done && all_signed(&kithd, &changes), "{said} {changes:?}");
+    let told = format!(
+        "as {} tells it: spec.adminKey stays unset; spec.signing becomes open (now required)",
+        kithd.at[1]
+    );
+    assert!(said.contains(&told), "{said}");
+    let (_, said, _) = kithd.kith(&["rollback", "cluster/home", "--to", "9"], &typed);
+    assert!(said.contains("does not show what this rollback"), "{said}");
 }

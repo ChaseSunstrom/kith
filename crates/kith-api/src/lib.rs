@@ -121,6 +121,16 @@ pub fn passed_on(method: &str, path: &str) -> bool {
     }
 }
 
+/// The header with the signature `kith logs` makes for the node a unit runs on, where that is not the node
+/// it asks: `x-kith-signed` there, over [`logs_there`].
+pub const SIGNED_THERE: &str = "x-kith-signed-there";
+
+/// The path a node asks another for the output that `path` asks it for.
+pub fn logs_there(path: &str) -> String {
+    let and = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{and}here=true")
+}
+
 /// Does the admin's signature go with `method` `path` over an Identity's connection (`kith --server`)?
 /// Only with a change that a log entry carries as it was signed, whose nonce every node then keeps, and
 /// with a restore. A signature is for every node, so on any other route a taken node that was sent one
