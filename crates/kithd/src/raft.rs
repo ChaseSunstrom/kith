@@ -978,10 +978,11 @@ async fn write(
             if who.is_none() {
                 shared.check_endpoint_report(&proposed).await?;
             }
+            let (proposed, spilled) = crate::blobs::spill(&shared, proposed).await.map_err(Error::Invalid)?;
             let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(proposed)).await;
             drop(turn);
             Ok(match written {
-                Ok(Ok(written)) => Some((written.data, written.log_id.index)),
+                Ok(Ok(written)) => Some((written.data.map(|done| spilled.told(done)), written.log_id.index)),
                 _ => None,
             })
         }));
@@ -1184,6 +1185,7 @@ impl Shared {
     }
 
     /// Stamp only the copy going to local Raft, after waiting our turn. A forwarded
+            .and_then(|()| crate::blobs::references_kept(store, resources))
     /// node write never gets to choose this time, even if the sender supplied one.
     /// What a command is proposed as: refused if it would store an object deeper than the log reads back
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
@@ -1444,7 +1446,7 @@ impl Shared {
             let leader = match written {
                 Ok(Ok(written)) => {
                     *logged = true;
-                    return written.data.map(|done| (done, written.log_id.index));
+                    return written.data.map(|done| (spilled.told(done), written.log_id.index));
                 }
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => {
                     // (Planned from this node's view as the leader: not sent on, nor waited for.)
@@ -1467,6 +1469,8 @@ impl Shared {
                 {
                     Forward::Done(reply, index) => {
                         *logged = true;
+            // (A Package's big files are blobs in the entry the leader makes; `command` is what is sent on.)
+            let (proposed, spilled) = crate::blobs::spill(self, proposed).await.map_err(Error::Invalid)?;
                         return reply.map(|done| (done, index));
                     }
                     Forward::Failed(e) => return Err(e),

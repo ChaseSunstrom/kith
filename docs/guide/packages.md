@@ -63,6 +63,16 @@ spec:
 ```
 
 | | |
+A pushed package's file of 64 KiB or more is kept as a blob, beside the image layers and not in the
+store: the Package then has `blob:NAME` where the text was, and `kith get package/web-0.1.0 -o yaml`
+shows that. A render reads the text back, from another node if need be; if no node that is there has
+it, the Release is `state: error` and says so (push the package again), and what it installed stays.
+The blob is removed once no kept revision of a Package names it. A Package takes no `blob:` text but
+its own: push the file. Three kinds of Package keep the text in the store, as all of them did
+before: one applied with a signature (every node checks what was signed), one a Source applied, and
+one whose very file somebody put in `kith-system` with `kith blob put`. A backup of the store alone
+has the names and not the blobs.
+
 |---|---|
 | Rendering | The node that leads the store renders and applies again on a change to the Release, the package or shared values, and deletes what is no longer rendered (all of it, with the Release). `kith rollback release/shop --to N` (with `--base R`, only while the Release is still at revision R) goes back to an earlier Release, with the package version it had then (see `status.pinned`). An edit of an `autoUpgrade: true` Release back to an earlier spec (a rollback by hand, or `autoUpgrade` off and on again, or `replicas` 2, 3, 2) pins it the same way; to follow the newest again, change any field. |
 | Values | Later over earlier: the package's defaults, the key `values` (YAML) of the ConfigMap `kith-system/kith-values`, the same in the Release's namespace, the Release's `spec.values`. |
