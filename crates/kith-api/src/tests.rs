@@ -1473,6 +1473,14 @@ fn a_volumes_replicas_are_at_least_itself_and_synced_no_more_often_than_every_te
         read.map(drop).map_err(|e| e.msg)
     };
     volume("{ node: a, path: d, replicas: 2, sync: 10s }").unwrap();
+    volume("{ node: a, path: d, replicas: 2, keepPrevious: 30d }").unwrap();
+    for bad in ["0s", "never", "1.5h"] {
+        assert!(
+            volume(&format!("{{ node: a, path: d, replicas: 2, keepPrevious: {bad} }}"))
+                .unwrap_err()
+                .contains("keepPrevious")
+        );
+    }
     assert!(
         volume("{ node: a, path: d, replicas: 0 }")
             .unwrap_err()

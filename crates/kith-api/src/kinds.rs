@@ -1080,6 +1080,10 @@ spec! {
         /// How often the other copies are brought up to date [default: 5m].
         #[serde(skip_serializing_if = "Option::is_none")]
         pub sync: Option<String>,
+        /// Remove previous primaries' saved directories after this age and a successful replica sync.
+        /// Leave unset to keep them until removed by hand.
+        #[serde(skip_serializing_if="Option::is_none")]
+        pub keep_previous: Option<String>,
         /// Keep it encrypted on its node's disk (dm-crypt), the key held by the cluster's
         /// other nodes: needs a `size`, which it has from the start. Set when it is made.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2027,6 +2031,11 @@ impl Spec for VolumeSpec {
             if self.shared == Some(true) || self.replicas.is_some_and(|replicas| replicas > 1) {
                 return Err("encrypted: a volume that is shared or has replicas cannot be encrypted yet".into());
             }
+        }
+        if let Some(age) = &self.keep_previous
+            && every(age).is_none_or(|s| s == 0)
+        {
+            return Err("keepPrevious: use a positive duration, for example 30d".into());
         }
         match &self.sync {
             Some(sync) if every(sync).is_none() => {

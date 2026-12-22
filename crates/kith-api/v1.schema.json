@@ -4729,6 +4729,13 @@
           ],
           "description": "How often the other copies are brought up to date [default: 5m]."
         },
+        "keepPrevious": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Remove previous primaries' saved directories after this age and a successful replica sync.\nLeave unset to keep them until removed by hand."
+        },
         "encrypted": {
           "type": [
             "boolean",

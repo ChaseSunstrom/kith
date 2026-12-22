@@ -568,8 +568,8 @@ pub fn runs_as(store: &Store, resources: &[kith_api::Resource]) -> Result<(), St
 mod tests {
     #[test]
     fn for_identities_covers_every_identity_route() {
-        // A route added to the public API must be classified here. Local
-        // scan and restart, and the test-only forge route, stay separate.
+        // A route added to the public API must be classified here. Local scan,
+        // restart and volume moves, and the test-only forge route, stay separate.
         let mut seen = std::collections::BTreeSet::new();
         for source in [include_str!("api.rs"), include_str!("ui.rs"), include_str!("kube.rs")] {
             let router = source
@@ -590,11 +590,16 @@ mod tests {
                 if path == "/v1/forge" {
                     continue;
                 }
-                let local = matches!(path, "/v1/scan/{node}" | "/v1/restart/{*key}");
+                let local = matches!(
+                    path,
+                    "/v1/scan/{node}" | "/v1/restart/{*key}" | "/v1/volume-move/{namespace}/{name}"
+                );
                 assert_eq!(for_identities(path), !local, "{path}");
                 seen.insert(path);
             }
         }
+        assert!(seen.contains("/v1/volume-move/{namespace}/{name}"));
+        assert!(!for_identities("/v1/volume-move/default/data"));
         assert!(seen.contains("/v1/seats/{name}/activity"));
         assert!(seen.contains("/v1/diff") && seen.contains("/api/v1"));
         assert!(!for_identities("/v1/seats-extra/not-a-seat"));

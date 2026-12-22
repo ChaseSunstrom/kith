@@ -156,8 +156,17 @@ spec:
   kithd wrote, still read).
 - When the primary is not heard from for `--lost-after`, the replica that synced last becomes
   primary and workloads that mount the volume are placed there. A node that comes back is not
-  given the volume back; what it had is kept beside it as `.PATH.was-TIME`, a hidden name (yours to
-  delete).
+  given the volume back automatically. Its old directory is kept beside the replica under the
+  hidden name `.PATH.was-TIME`. This may be the only copy of writes made after the last sync.
+- To move the volume back, check `status.replicas` with `kith get volume data -o json`.
+  Stop writes first. As an administrator on a control node, run
+  `kith volume move data --to alpha` if `alpha` holds a replica. The cluster checks that the
+  workloads can move, then asks `alpha` for a final sync. The command reports success only once
+  `alpha` is primary. A failed sync leaves the old primary in place. If the command times out,
+  check `status.primary`, `status.move` and `status.move-error` before retrying.
+- Previous primaries' directories are kept until you delete them by default. To remove them
+  automatically, set `spec.keepPrevious` on the Volume, for example `keepPrevious: 30d`.
+  After each successful sync, the replica removes saved directories older than this age.
 - A [drain](cluster.md#restarting-a-node-on-purpose) of the primary's node hands the volume over
   and the workloads that mount it move with it: the cluster asks the copy that synced last (a
   control node's before a worker's) to sync now (`status.handover`), and makes it primary only
