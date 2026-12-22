@@ -3167,8 +3167,6 @@ pub struct Given {
     passphrase: Option<String>,
 }
 
-/// Have NAME, another node, change its own lock record (`what`: its passphrase, its
-/// recovery key) for whoever asked this node, and what it answered.
 /// Sends a request to `first`, and when that did not connect, once to `lan`. A request that was
 /// received may have done what it asked, so it is never sent twice: only a connection that was not made
 /// is tried again.
@@ -3186,6 +3184,8 @@ where
     }
 }
 
+/// Have NAME, another node, change its own lock record (`what`: its passphrase, its
+/// recovery key) for whoever asked this node, and what it answered.
 async fn at_node(shared: &Shared, caller: &Caller, name: &str, what: &str, body: Value) -> Result<Value, String> {
     // The store key and the peer URL both use this name as a single path segment.
     kith_api::check_name(name)?;
