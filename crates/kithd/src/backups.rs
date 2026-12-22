@@ -66,17 +66,25 @@ fn scheduled(text: &str, since: u64, now: u64) -> bool {
 fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).ok()?;
+        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let status = backup.status.as_ref().unwrap_or(&Value::Null);
         let backups = status["backups"].as_array();
         let last = backups
             .and_then(|entries| entries.last())
             .and_then(|last| last["at"].as_u64());
+        // (A newest copy whose Blob is gone is made again, as images are: at once, unless a try
+        // failed in the last AGAIN.)
+        let gone = backups
+            .and_then(|entries| entries.last())
+            .and_then(|last| last["blob"].as_str())
+            .is_some_and(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_none());
         let tried = status["tried"].as_u64();
         let since = tried.max(last);
         let requested = status["asked"]
             .as_u64()
             .is_some_and(|asked| Some(asked) > since && asked <= now);
         let ready = requested
+            || (gone && tried.is_none_or(|tried| now.saturating_sub(tried) >= AGAIN))
             || since.is_none_or(|since| {
                 let wait = spec.every.as_deref().and_then(every);
                 if tried > last {
@@ -92,7 +100,6 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
         if !ready {
             return None;
         }
-        let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
         Some(Job {
             key: backup.key(),
@@ -863,6 +870,17 @@ fn parallel<F: Future>(work: impl Iterator<Item = F>) -> impl futures_util::Stre
         .buffer_unordered(3)
 }
 
+/// The most one PUT to S3 takes: 5 GiB on AWS. A bigger archive is refused, by name, rather than
+/// sent and refused there (a multipart upload is not made yet).
+const SINGLE_PUT: u64 = 5 << 30;
+
+/// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
+fn too_big_for_one_put(size: u64, limit: u64) -> Option<String> {
+    (size > limit).then(|| {
+        format!("the archive is {size} bytes, and one PUT to S3 takes at most {limit} bytes: a multipart upload is not made yet")
+    })
+}
+
 /// One backup of `job`: what `status.backups` says of it.
 async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, String> {
     // (Before the volume is read: a Secret that is not there fails at once, every time.)
@@ -909,6 +927,9 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
     let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
+    if let Some(why) = too_big_for_one_put(size, SINGLE_PUT) {
+        return Err(why);
+    }
     let file = std::fs::File::open(blobs.join(&blob)).map_err(|e| e.to_string())?;
     let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
     s3(&bucket, reqwest::Method::PUT, &object, Some((body, size))).await?;
@@ -1482,6 +1503,8 @@ mod tests {
                     "spec": { "volume": "data", "every": "1h", "keep": 2 } }),
             json!({ "apiVersion": "kith.dev/v1", "kind": "Backup", "metadata": { "name": "of-nothing" },
                     "spec": { "volume": "none", "every": "1h" } }),
+            json!({ "apiVersion": "kith.dev/v1", "kind": "Blob", "metadata": { "name": "x", "namespace": "default" },
+                    "spec": { "size": 1 } }),
         ];
         let resources = resources
             .into_iter()
@@ -1508,6 +1531,31 @@ mod tests {
         // One that failed is tried again in ten minutes, not in an hour and not at once.
         let failed = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }], "tried": 4600 }));
         assert_eq!((due_on(&failed, "a", 5199), due_on(&failed, "a", 5200)), (0, 1));
+    }
+
+    #[test]
+    fn a_backup_whose_newest_blob_is_gone_is_made_again_at_once_unless_just_tried() {
+        // The newest copy names a Blob the store does not have: due, as images are.
+        let lost = store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }] }));
+        assert_eq!(due(&lost, "a", 1000).len(), 1);
+        assert!(due(&lost, "b", 1000).is_empty());
+        // Its Blob is there: nothing to do until the hour is up.
+        let there = store(json!({ "backups": [{ "at": 1000, "blob": "x", "size": 1 }] }));
+        assert!(due(&there, "a", 1000).is_empty());
+        // An S3 object is never looked for in the blob store.
+        let object = store(json!({ "backups": [{ "at": 1000, "object": "d/n-1.tar", "size": 1 }] }));
+        assert!(due(&object, "a", 1000).is_empty());
+        // A try that failed is not repeated for ten minutes, then is.
+        let tried = store(json!({ "backups": [{ "at": 1000, "blob": "gone", "size": 1 }], "tried": 1000 }));
+        assert!(due(&tried, "a", 1599).is_empty());
+        assert_eq!(due(&tried, "a", 1600).len(), 1);
+    }
+
+    #[test]
+    fn an_archive_over_what_one_s3_put_takes_is_refused_by_name_before_it_is_sent() {
+        assert_eq!(too_big_for_one_put(5, 5), None);
+        let why = too_big_for_one_put(6, 5).expect("refused");
+        assert!(why.contains("6 bytes") && why.contains("5 bytes"), "{why}");
     }
 
     #[test]
