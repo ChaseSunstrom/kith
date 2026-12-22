@@ -537,8 +537,12 @@ impl Follower<'_> {
     async fn take(&mut self, sent: Sent) -> Result<(), String> {
         let shared = self.shared;
         // (The generation moves while the store is locked: who reads under the lock reads both.)
-        let poke = || {
-            shared.generation.send_modify(|generation| *generation += 1);
+        let poke = |keys: Option<Vec<String>>| {
+            shared
+                .moves
+                .lock()
+                .expect("a handler panicked holding the change log")
+                .bump(&shared.generation, keys);
             shared.changed.notify_one();
         };
         match sent {
@@ -560,7 +564,8 @@ impl Follower<'_> {
                     state.store = store;
                     shared.view.send_replace(Some(at));
                     shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
-                    poke();
+                    // (A whole view says nothing of which keys changed: a delta is not given across it.)
+                    poke(None);
                 }
                 (self.stale, self.saved) = (false, Instant::now());
                 // And what it kept (the log, a snapshot: every Secret) is erased; one that
@@ -578,6 +583,7 @@ impl Follower<'_> {
             }
             Sent::Changed { at, put, gone } => {
                 let nothing = put.is_empty() && gone.is_empty();
+                let moved: Vec<String> = put.iter().map(Resource::key).chain(gone.iter().cloned()).collect();
                 let statuses = {
                     let mut state = shared.store.lock().expect("a handler panicked holding the store");
                     let same = |new: &Resource| {
@@ -592,7 +598,7 @@ impl Follower<'_> {
                     shared.view.send_replace(Some(at));
                     shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
                     if !nothing {
-                        poke();
+                        poke(Some(moved));
                     }
                     statuses
                 };
@@ -1744,5 +1750,63 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
         assert_eq!(lines[0].len(), (8 << 20) + 1);
         assert_eq!(lines[1], b"{}\n");
         assert!(buffer.is_empty() && scanned == 0);
+    }
+
+    /// A worker's view, taken whole and then changed. A whole view is no delta (the log cannot say
+    /// what it moved), and across a change the log holds exactly the keys it put and the keys it
+    /// took away: if one of them is dropped, a page on this worker keeps a deleted resource.
+    #[tokio::test]
+    async fn a_follower_logs_a_change_by_its_keys_and_not_across_a_whole_view() {
+        let dir = crate::scratch::Scratch::new("kithd-view-follower-log");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let config = |name: &str| -> Resource {
+            serde_json::from_value(json!({
+                "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
+                "metadata": { "name": name, "namespace": "default" }, "spec": { "data": { "value": "1" } },
+            }))
+            .unwrap()
+        };
+        let mut follower = Follower {
+            shared: &shared,
+            state: &dir,
+            first: &None,
+            stale: false,
+            saved: Instant::now(),
+            kept: false,
+            said: BTreeMap::new(),
+        };
+        let start = *shared.generation.borrow();
+        follower
+            .take(Sent::Whole {
+                at: 1,
+                resources: vec![config("a")],
+            })
+            .await
+            .unwrap();
+        let whole = *shared.generation.borrow();
+        assert_eq!(shared.moves.lock().unwrap().since(start, whole), None);
+
+        follower
+            .take(Sent::Changed {
+                at: 2,
+                put: vec![config("b")],
+                gone: vec!["ConfigMap/default/a".into()],
+            })
+            .await
+            .unwrap();
+        let changed = *shared.generation.borrow();
+        let moved = shared
+            .moves
+            .lock()
+            .unwrap()
+            .since(whole, changed)
+            .map(|keys| keys.into_iter().map(String::from).collect::<Vec<_>>());
+        assert_eq!(
+            moved,
+            Some(vec![
+                "ConfigMap/default/a".to_string(),
+                "ConfigMap/default/b".to_string()
+            ])
+        );
     }
 }

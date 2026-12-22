@@ -147,6 +147,54 @@ export function keyOf(resource) {
   return [resource.kind, namespace, name].filter((part) => part != null && part !== '').join('/');
 }
 
+/** The resources in key order, as kithd's store keeps them (and so as its whole list comes). */
+function inKeyOrder(resources) {
+  const key = (resource) => keyOf(resource);
+  return resources.slice().sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+}
+
+/** The resources a watch's `delta` (`{resources, deleted}`) changes: each changed one replaces
+ *  its key's, or is added; each deleted key is taken out. Other resources stay as they were. */
+export function merged(resources, delta) {
+  const byKey = new Map(resources.map((resource) => [keyOf(resource), resource]));
+  for (const resource of delta.resources) byKey.set(keyOf(resource), resource);
+  for (const key of delta.deleted) byKey.delete(key);
+  return inKeyOrder([...byKey.values()]);
+}
+
+/** The list with an apply's answer (`resource`) in place of its key's. Not when the list holds a
+ *  revision at least as new, nor when the watch reported the key gone after the request was sent
+ *  (`sent`, the generation then, null in poll mode; `gone`: key → the generation it was reported at). */
+export function absorbed(resources, resource, { sent, gone }) {
+  const key = keyOf(resource);
+  if ((gone.get(key) ?? -1) > (sent ?? -1)) return resources;
+  const held = resources.find((other) => keyOf(other) === key);
+  if (held && held.metadata.revision >= resource.metadata.revision) return resources;
+  return inKeyOrder([...resources.filter((other) => keyOf(other) !== key), resource]);
+}
+
+/** The keys of `before` that `after` lacks: what a whole list took away. */
+export function vanished(before, after) {
+  const now = new Set(after.map((resource) => keyOf(resource)));
+  return before.map((resource) => keyOf(resource)).filter((key) => !now.has(key));
+}
+
+/** The watch's question for changes since generation `after`: with the instance kithd gave (so a
+ *  restarted kithd answers whole), and `delta=1` unless the answer must be whole. */
+export function question(after, instance, whole) {
+  const parts = [`after=${after}`];
+  if (instance != null) parts.push(`instance=${instance}`);
+  if (!whole) parts.push('delta=1');
+  return `?${parts.join('&')}`;
+}
+
+/** Records that the watch reported `key` gone at generation `at`. At most 1000 are kept: the oldest go. */
+export function remembered(gone, key, at) {
+  gone.delete(key);
+  gone.set(key, at);
+  while (gone.size > 1000) gone.delete(gone.keys().next().value);
+}
+
 /** What is at a dotted `path` of `value` (`spec.map`), or undefined. */
 export function at(value, path) {
   return path.split('.').reduce((inner, key) => (inner == null ? undefined : inner[key]), value);
