@@ -1207,8 +1207,12 @@ impl Shared {
                 let _ = caught_up.applied_index_at_least(Some(index), "own write").await;
                 Forward::Done(Ok(done), index)
             }
-            // (The leader refused it: what it says is the reply, as for a write.)
-            Ok(reply) => Forward::Failed(Error::Invalid(reply.text().await.unwrap_or_default())),
+            // (The leader refused it: the error its status says, as its own route would answer.)
+            Ok(reply) => {
+                let status = reply.status();
+                let said = reply.text().await.unwrap_or_default();
+                Forward::Failed(refusal_of(status, &said))
+            }
             // Never reached it: nothing happened, and asking again is safe.
             Err(e) if e.is_connect() => Forward::Again(Some(format!(
                 "the leader at {at} was not reached: {}",
@@ -1289,6 +1293,21 @@ fn words_of(said: &str) -> String {
         .ok()
         .and_then(|body| body["error"].as_str().map(str::to_owned))
         .unwrap_or_else(|| said.to_owned())
+}
+
+/// The error a leader's refusal of a passed-on write is, as its own route answers it (`api.rs`):
+/// a 404 a NotFound, a 409 a Conflict, a 422 an Invalid, with the plain words. A 5xx is an Io,
+/// which is not asked again: the leader may have made the change. 401 and 403 have no variant
+/// of their own, so they are an Invalid with the words too.
+fn refusal_of(status: reqwest::StatusCode, said: &str) -> Error {
+    let words = words_of(said);
+    match status.as_u16() {
+        // (NotFound displays as "{what} not found", so the leader's words lose that ending.)
+        404 => Error::NotFound(words.strip_suffix(" not found").unwrap_or(&words).to_owned()),
+        409 => Error::Conflict(words),
+        500..=599 => Error::Io(words),
+        _ => Error::Invalid(words),
+    }
 }
 
 /// The change was not taken in time; `refused` is why the last leader called was not reached.
@@ -1809,6 +1828,75 @@ mod tests {
             answered(S::OK, &said, "a"),
             Forward::Done(Err(Error::NotFound(_)), 7)
         ));
+    }
+
+    /// A loopback server that answers its one request with `status` and `said`, as a leader does.
+    async fn leader_answering(status: u16, said: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let reply = format!(
+            "HTTP/1.1 {status} refused\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}",
+            said.len()
+        );
+        tokio::spawn(async move {
+            let (mut conn, _) = tcp.accept().await.unwrap();
+            let _ = conn.read(&mut [0u8; 4096]).await;
+            conn.write_all(reply.as_bytes()).await.unwrap();
+            let _ = conn.shutdown().await;
+        });
+        address
+    }
+
+    /// A signed write a follower passes on, refused by the leader, is the error its status and
+    /// its words say, as the leader's own answer would be (`api.rs`): 404 a NotFound, 409 a
+    /// Conflict, 422 an Invalid, all with the plain words, not the JSON body. A 5xx is an Io,
+    /// which is not asked again: the leader may have made the change.
+    #[tokio::test]
+    async fn a_relayed_refusal_keeps_its_status_and_plain_words() {
+        use crate::cluster::pinned_peer::{node, shared_with};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        static ROOM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("relayed-refusal", node(&ca, "a"), &[]).await;
+        let path = "/v1/resources/ConfigMap/default/x";
+        let mut kinds = Vec::new();
+        for (status, said) in [
+            (404, r#"{"error":"ConfigMap default/x not found"}"#),
+            (409, r#"{"error":"the resource changed since its revision"}"#),
+            (422, r#"{"error":"no value for spec.data"}"#),
+            (403, r#"{"error":"not yours"}"#),
+            (500, r#"{"error":"no majority, the change may still happen"}"#),
+        ] {
+            let at = leader_answering(status, said).await;
+            let relay = access_sign::Relay {
+                method: "DELETE".into(),
+                path: path.into(),
+                body: axum::body::Bytes::new(),
+                who: Caller::Admin,
+                room: Arc::new(ROOM.try_acquire_many(1).unwrap()),
+            };
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let call = client.delete(format!("http://{at}{path}"));
+            let kind = match shared.relayed(call, &at, &relay).await {
+                Forward::Failed(Error::NotFound(what)) => format!("not found: {what}"),
+                Forward::Failed(Error::Conflict(words)) => format!("conflict: {words}"),
+                Forward::Failed(Error::Invalid(words)) => format!("invalid: {words}"),
+                Forward::Failed(Error::Io(words)) => format!("io: {words}"),
+                _ => panic!("{status} was not a refusal of the leader's: {said}"),
+            };
+            kinds.push(kind);
+        }
+        assert_eq!(
+            kinds,
+            [
+                "not found: ConfigMap default/x",
+                "conflict: the resource changed since its revision",
+                "invalid: no value for spec.data",
+                "invalid: not yours",
+                "io: no majority, the change may still happen",
+            ]
+        );
     }
 
     /// A worker is held to one barrier a second, and the map keeps no name whose second is over
