@@ -377,7 +377,7 @@ pub fn read_own(path: &Path) -> std::io::Result<String> {
     match roots_own(&meta) && meta.nlink() == 1 {
         true => std::io::read_to_string(file),
         false => Err(std::io::Error::other(format!(
-            "{} is not root's alone: kithd's serving part may have put it there (take it away)",
+            "{} is not root's alone (root's own, for nobody else to write, with no other name): kithd's serving part may have put it there. If it is this node's, put a copy that root made in its place; else take it away",
             path.display()
         ))),
     }
@@ -632,8 +632,8 @@ fn directory(
 /// root's own and is moved aside if not: one a serving part made, or one it moved or linked there and may
 /// write ([`roots_own`]). A file nobody but root can have written stays with a second name too: taken away
 /// for it, a second name would be all it takes to have the node forget what the file says. `ran`: a serving
-/// part has run here; before that nothing is its doing, and what more than root may write is made root's
-/// alone to write.
+/// part has run here; before that nothing is its doing, and a file is made what it has to be from then on
+/// ([`made_roots`]).
 fn keep_or_aside(
     top: &Place,
     place: &Place,
@@ -647,10 +647,45 @@ fn keep_or_aside(
     let loose = meta.is_file() && meta.mode() & 0o022 != 0;
     match owner {
         SERVING_ID => aside(top, place, name),
+        _ if !ran && meta.is_file() => {
+            made_roots(place, name, there, owners, place.path != top.path).map_err(place.failed(name))
+        }
         owner if owner != owners.root() && ran && !meta.is_dir() => aside(top, place, name),
-        owner if owner == owners.root() && loose && ran => aside(top, place, name),
-        owner if owner == owners.root() && loose => by_fd::mode(there, meta.mode() & 0o755).map_err(place.failed(name)),
+        _ if loose && ran => aside(top, place, name),
         _ => Ok(()),
+    }
+}
+
+/// The file `there`, of the name `name`, made one [`read_own`] takes: a key that somebody restored as another
+/// user, or whose directory is kept by hard links, is still this node's. `alone`: it has to have no other name.
+fn made_roots(
+    place: &Place,
+    name: &std::ffi::OsStr,
+    there: &File,
+    owners: &dyn Owners,
+    alone: bool,
+) -> std::io::Result<()> {
+    let meta = there.metadata()?;
+    if alone && meta.nlink() != 1 {
+        let old = by_fd::within(&place.dir, name)?;
+        let mut from = File::open(&old)?;
+        // (A name of root's there that nothing reads, `mesh::write_key` begins with it too. It may be `name`.)
+        let copy = by_fd::within(&place.dir, "mesh.new")?;
+        match std::fs::remove_file(&copy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = by_fd::new(&place.dir, "mesh.new", 0o600)?;
+        std::io::copy(&mut from, &mut file)?;
+        file.sync_all()?;
+        return std::fs::rename(copy, old);
+    }
+    if owners.of(there)? != owners.root() {
+        owners.keep(there, owners.root())?;
+    }
+    match meta.mode() & 0o022 {
+        0 => Ok(()),
+        _ => by_fd::mode(there, meta.mode() & 0o755),
     }
 }
 
@@ -1849,6 +1884,34 @@ mod tests {
         for to in [Some(SERVING_ID), None] {
             settle_with(&dir, to, &owners).unwrap();
             assert_eq!(std::fs::read_to_string(&floor).unwrap(), "1.9\n");
+        }
+    }
+
+    /// The key of a node that was never split is its key, however it came to be there: restored as another
+    /// user, open to a group, or with a second name in a snapshot made of hard links.
+    #[test]
+    fn a_key_from_before_any_serving_part_stays_the_nodes() {
+        let dir = state("first");
+        let owners = Kept::default();
+        let (mesh, people) = (dir.join("pki/mesh.key"), dir.join("pki/people.key"));
+        std::fs::write(&people, "people").unwrap();
+        owners.own(&people, 1000);
+        std::fs::set_permissions(&people, PermissionsExt::from_mode(0o664)).unwrap();
+        let snapshot = dir.join("volumes/default/data/mesh.key");
+        std::fs::hard_link(&mesh, &snapshot).unwrap();
+        // (What a write that was cut short left is in the snapshot too.)
+        std::fs::write(dir.join("pki/mesh.new"), "cut").unwrap();
+        std::fs::hard_link(dir.join("pki/mesh.new"), dir.join("volumes/default/data/mesh.new")).unwrap();
+        begins(&dir).unwrap();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert_eq!(owners.whose(&people).unwrap().0, ROOT);
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), "pki/mesh.key");
+        // And at each start after a serving part ran.
+        write_ran(&dir, Some(i32::MAX as u32)).unwrap();
+        for _ in 0..2 {
+            assert_eq!(read_own(&mesh).unwrap(), "pki/mesh.key");
+            assert_eq!(read_own(&people).unwrap(), "people");
+            settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
         }
     }
 

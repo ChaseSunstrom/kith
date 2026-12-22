@@ -1316,6 +1316,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A serving part's `/proc` has processes alone: a card has its node by the number the root part says.
+    #[test]
+    fn an_nvidia_card_has_its_node_where_proc_says_nothing_of_the_driver() {
+        let root = tree("nvidia-split");
+        let (proc, dev) = (root.join("proc"), root.join("dev"));
+        put(&dev, "nvidia0", "");
+        std::fs::create_dir_all(proc.join("1")).unwrap();
+        assert_eq!(minor(&proc, "0000:01:00.0"), None);
+        let said = nvidia(
+            &|address| (address == "0000:01:00.0").then_some(0),
+            &dev,
+            "0000:01:00.0",
+        );
+        assert_eq!(said.0.as_deref(), Some("/dev/nvidia0"));
+    }
+
     /// A PCI device bound to vfio-pci is a Device a vm unit can be given: named for its place
     /// on the bus, which is its path; no part of the seat. One with any other driver is not.
     #[test]

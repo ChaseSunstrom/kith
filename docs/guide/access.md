@@ -374,6 +374,10 @@ one just before this refuses `--split=false`.
 say): kithd says which it is and does not start. Mount the other place there instead:
 `mount --bind /mnt/big/volumes /var/lib/kith/volumes`, and a line in `/etc/fstab`.
 
+**Keep no snapshot of `pki` made of hard links on the same disk** (`cp -al`, `rsync --link-dest`): the
+first start with the flag makes a key that has a second name a file of its own, and a later one does not
+take it, says so, and the node is not in the mesh. A copy that root made in its place is taken again.
+
 A node started with `--split` does not do these yet:
 
 | What | What you see |
