@@ -130,6 +130,20 @@
             ! grep -aqF 'kithd: install:' "$work/beta.log" || fail "the machine was installed a second time"
             [ "$(api DELETE /v1/netboot | field on)" = False ] || fail "netboot did not go off"
             hears alpha 'kithd: netboot: off'
+            # Netboot on one card alone (card=, K-32): the node names the card it answers on. A kithd that does
+            # not know card= ignores it and answers on every card, so this check is skipped, and says so, rather
+            # than passing as if the card were named.
+            if [ "$test" = netboot ]; then
+                [ "$(api PUT "/v1/netboot?macs=$mac&minutes=10&card=eth0" --data-binary "@$out/kith-netboot.efi" | field on)" = True ] || fail "netboot did not go on for the card eth0 alone"
+                # (Not yet: the no-answer probe of the node's second card. The node has no tool that tells a refused
+                # connection from an answered one on its user network's address, so it is not written here.)
+                if api GET /v1/netboot | grep -q '"card": *"eth0"'; then
+                    :
+                else
+                    echo "vm.sh: skipped: the kithd under test does not know card=, so netboot on the one card eth0 is not checked" >&2
+                fi
+                [ "$(api DELETE /v1/netboot | field on)" = False ] || fail "netboot did not go off after the card check"
+            fi
             if [ "$test" = crypt ]; then
                 # What a disk file says from outside: whether its state partition shows a file
                 # system (ext4's mark) and what its lock record holds.
@@ -567,7 +581,7 @@ with open(sys.argv[1], "r+b") as disk:
                     # refuses every PIN, the right one too, and says for how long. (Setting
                     # the PIN tried a wrong one; a TPM cut off after a PIN was used counts
                     # one more: how many are left here is not known beforehand.)
-                    answered() { grep -acF -e "kithd: init: that does not open this node's state" -e 'kithd: init: the TPM refuses every PIN for now' "$work/$1.log" || true; }
+                    answered() { echo $(($(said_count "$work/$1.log" "kithd: init: that does not open this node's state") + $(said_count "$work/$1.log" "kithd: init: the TPM refuses every PIN for now"))); }
                     after() { # LOG N: the console answered more than N lines
                         tries=0
                         until [ "$(answered "$1")" -gt "$2" ]; do
@@ -588,8 +602,8 @@ with open(sys.argv[1], "r+b") as disk:
                     done
                     types pin2 "$pin"
                     after pin2 "$wrong"
-                    [ "$(grep -acF 'the TPM refuses every PIN for now' "$work/pin2.log")" -ge 2 ] || fail "the right PIN, typed while the TPM refused every PIN, was not refused"
-                    grep -aqF 'the next is taken within 1000 seconds' "$work/pin2.log" || fail "the console did not say when the TPM takes a PIN again"
+                    [ "$(said_count "$work/pin2.log" 'the TPM refuses every PIN for now')" -ge 2 ] || fail "the right PIN, typed while the TPM refused every PIN, was not refused"
+                    machine_said "$work/pin2.log" 'the next is taken within 1000 seconds' || fail "the console did not say when the TPM takes a PIN again"
                     ! grep -aqF 'state on' "$work/pin2.log" || fail "a PIN opened the state while the TPM refused every PIN"
                     # The recovery key opens it all the same, and no console showed a PIN.
                     types pin2 "${recovery##* }"
@@ -683,7 +697,7 @@ with open(sys.argv[1], "r+b") as disk:
                     wrong beta3 4
                     sleep 3
                     ! grep -aqF 'state on' "$work/beta3.log" || fail "the machine opened its state after its duress code was typed"
-                    [ "$(grep -acF "kithd: init: that does not open this node's state" "$work/beta3.log")" = 4 ] || fail "the console said something else of one of the four lines typed at it"
+                    [ "$(said_count "$work/beta3.log" "kithd: init: that does not open this node's state")" = 4 ] || fail "the console said something else of one of the four lines typed at it"
                     ! grep -aiE 'kithd: .*(duress|eras|forg)' "$work/beta3.log" || fail "the machine's console says a duress code was typed"
                     lock unlock | grep -qF 'was wiped' || fail "a machine whose duress code was typed could be unlocked"
                     # Nor does an earlier version of its NodeKey, which has the key, come back.

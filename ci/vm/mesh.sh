@@ -117,7 +117,8 @@ def frames(path):
         yield data[at + 16:at + 16 + caught]
         at += 16 + caught
 lan = {ipaddress.ip_address("10.9.0.1"), ipaddress.ip_address("10.9.0.2")}
-carried, leaks = 0, []
+n1 = ipaddress.ip_address("10.9.0.1")
+carried, back, leaks = 0, 0, []
 for frame in frames(sys.argv[1]):
     kind, rest = frame[12:14], frame[14:]
     while kind == b"\x81\x00":
@@ -131,16 +132,21 @@ for frame in frames(sys.argv[1]):
     if rest[9] == 17 and len(rest) >= header + 6:
         sport, dport, length = struct.unpack(">HHH", rest[header:header + 6])
         if 51820 in (sport, dport):
-            carried += length - 8
+            # (Each direction on its own: the pod on n1 sends to the replica on n2, and the echo comes back.)
+            if source == n1:
+                carried += length - 8
+            else:
+                back += length - 8
     elif rest[9] == 6 and len(rest) >= header + 4:
         sport, dport = struct.unpack(">HH", rest[header:header + 4])
         if 7443 not in (sport, dport):
             leaks.append(f"{source}:{sport} > {to}:{dport}")
-print(carried, len(leaks), "; ".join(leaks[:10]))
+print(carried, back, len(leaks), "; ".join(leaks[:10]))
 ' "$work/lan.pcap" >"$work/meshed" || fail "the node's LAN packets could not be read"
-            read -r carried leaked rest <"$work/meshed"
+            read -r carried back leaked rest <"$work/meshed"
             [ "$leaked" = 0 ] || fail "$leaked TCP packet(s) between the nodes' LAN addresses, not to kithd's API port, went over the LAN: $rest"
-            [ "$carried" -ge 62914560 ] || fail "the WireGuard packets between the nodes carried $carried bytes, fewer than the 60 MiB the pod sent"
+            [ "$carried" -ge 62914560 ] || fail "the WireGuard packets from n1 to n2 carried $carried bytes, fewer than the 60 MiB the pod sent"
+            [ "$back" -ge 62914560 ] || fail "the WireGuard packets from n2 to n1 carried $back bytes, fewer than the 60 MiB the pod's echo sent back"
             # And off again: the switch removed, each node takes its mesh status back, nothing restarts.
             printf '[{"apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},"spec":{"mesh":{"enabled":false}}}]' >"$work/switch.json"
             any POST /v1/apply "$work/switch.json" >/dev/null || fail "the Cluster with spec.mesh off was not applied"

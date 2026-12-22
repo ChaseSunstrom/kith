@@ -566,8 +566,10 @@ if [ "$selftest" = said ]; then
     printf 'kithd: init: the state partition now ends where its disk does: 4[    2.009341] EXT4-fs (vda7): mounted filesystem with ordered data mode\r\n07 MB\r\n' >"$st/ext4"
     printf 'still on its disk: no other node holds it[    1.322101] EXT4-fs (dm-1): mounted\r\n yet\r\n-[ready]\r\n' >"$st/beta"
     bad=0
-    # A wait on a console log must go through machine_said: a raw grep in its loop misses a line a kernel
-    # record split (T-1735). (A wait on a raw disk image, as worker.sh's, is not a console log.)
+    # A loop condition (until or while) that greps a console log (a .log file) must use machine_said or
+    # said_count: a raw grep misses a line a kernel record split (T-1735). This catches only such loop
+    # conditions on one line. It does not catch a raw grep after a wait, nor a wait on a raw disk image
+    # (as worker.sh's), which is not a console log; those stay raw.
     raw=$(grep -nE '(until|while) .*grep -a[a-zA-Z]*F.*\.log' "$(dirname "$0")"/vm/*.sh) || true
     [ -z "$raw" ] || { echo "vm.sh: selftest: FAIL: a wait on a console log uses a raw grep, not machine_said:" >&2; echo "$raw" >&2; bad=1; }
     machine_said "$st/beta" 'still on its disk: no other node holds it yet' || { echo "vm.sh: selftest: FAIL: machine missed the state line" >&2; bad=1; }
