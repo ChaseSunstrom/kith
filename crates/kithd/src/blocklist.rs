@@ -752,17 +752,27 @@ mod tests {
     async fn blocklist_a_status_is_written_when_it_changes_or_is_missing() {
         let (cache, mut lists, now) = (Cache::default(), Lists::default(), Instant::now());
         let want = || text_list("hosts", "ads.example\n", |_| {});
+        // (The store gives a list's text only when it is new: a round after the first has none, so the
+        // list is not read again, and its status keeps the time it was read.)
+        let unchanged = || {
+            let (mut w, live) = want();
+            w.source = Source::Text {
+                hash: hash_of("ads.example\n"),
+                text: Ok(None),
+            };
+            (w, live)
+        };
         let round = lists.round(vec![want()], now, &cache, "alpha").await;
         assert_eq!(round.statuses.len(), 1);
         let said = round.statuses[0].1.clone();
         // Another node wrote its own status over it: this one does not write over that.
-        let (w, _) = want();
+        let (w, _) = unchanged();
         let elsewhere = lists
             .round(vec![(w, Some(json!({ "node": "beta" })))], now, &cache, "alpha")
             .await;
         assert!(elsewhere.statuses.is_empty());
         // The resource has no status (made again): written again.
-        let (w, _) = want();
+        let (w, _) = unchanged();
         let again = lists.round(vec![(w, None)], now, &cache, "alpha").await;
         assert_eq!(again.statuses[0].1, said);
         // The cache's numbers are in it.
