@@ -2567,9 +2567,10 @@ fn a_current_context_that_cannot_be_used_does_not_fall_back_to_this_machine() {
             "{why}: {err}"
         );
         assert!(seen.lock().unwrap().is_empty(), "{why}: this machine's kithd was asked");
+        err
     };
     std::fs::remove_dir(sb.path().join("alice")).unwrap();
-    refused("the identity directory is gone");
+    assert!(refused("the identity directory is gone").contains("use or rm repairs it"));
     // What the refusal says to repair it with is not refused itself.
     let two = add.map(|word| if word == "lab" { "two" } else { word });
     std::fs::create_dir(sb.path().join("alice")).unwrap();
@@ -2580,7 +2581,9 @@ fn a_current_context_that_cannot_be_used_does_not_fall_back_to_this_machine() {
         assert_eq!(code, 0, "{repair:?}: {err}");
     }
     std::fs::write(&file, "contexts: [1, 2]\n").unwrap();
-    refused("the file is no list of contexts");
+    // (Those two read it first, and repair no file that does not read.)
+    let err = refused("the file is no list of contexts");
+    assert!(err.contains("correct the file") && !err.contains("use or rm"), "{err}");
 }
 
 /// The private key of `kith identity cert` is in a file of its owner's alone, whatever was at its

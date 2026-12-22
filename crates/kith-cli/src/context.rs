@@ -80,6 +80,15 @@ fn load(file: &Path) -> Result<File, String> {
     shape(&text).map_err(|e| format!("error: {}: {e}", file.display()))
 }
 
+/// What there is to do for a current context that cannot be used. (`use` and `rm` read the file first: one
+/// that does not read is not theirs to repair.)
+pub fn repair(file: &Path) -> &'static str {
+    match load(file) {
+        Ok(_) => "kith context use or rm repairs it",
+        Err(_) => "correct the file, or take it away",
+    }
+}
+
 /// The entry for `named`, or for the file's `current-context` when none is named: none at
 /// all when neither is there. An entry is only returned if its identity directory is.
 pub fn pick(file: &Path, named: Option<&str>) -> Result<Option<Entry>, String> {

@@ -1779,7 +1779,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             // what was meant for its cluster would change the one on this machine.)
             (true, false) => match context::file() {
                 Ok(file) => context::pick(&file, None).map_err(|e| {
-                    format!("{e} (kith context use or rm repairs it; --socket PATH calls the kithd of this machine)")
+                    let repair = context::repair(&file);
+                    format!("{e} ({repair}; --socket PATH calls the kithd of this machine)")
                 })?,
                 Err(_) => None,
             },
