@@ -156,7 +156,10 @@ spec:
   kithd wrote, still read). A sync downloads nothing while the copy is unchanged. A replica with no
   record of its last sync (its first, the first after a crash in the middle of one, or the first
   after an upgrade) takes the whole Volume again and keeps the copy it had as `.PATH.was-TIME`, a
-  hidden name (yours to delete).
+  hidden name (yours to delete). Earlier versions could leave one such copy per sync interval on a
+  replica, and nothing removes them: before upgrading, check the free space for one more full copy,
+  and after it, list the `.PATH.was-TIME` names and delete those you do not need. kithd never
+  deletes them for you, since one may hold writes that were made on the node.
 - When the primary is not heard from for `--lost-after`, the replica that synced last becomes
   primary and workloads that mount the volume are placed there. A node that comes back is not
   given the volume back; what it had is kept beside it as `.PATH.was-TIME`, a hidden name (yours to
