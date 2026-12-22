@@ -2612,6 +2612,24 @@ fn seal_ready(trial: bool, refused: Option<Duration>) -> bool {
     !trial && refused.is_none_or(|age| age >= UNSEALED_RETRY)
 }
 
+/// Before the state is open there may be no working mesh or new view of
+/// the cluster. Remember the leader's LAN contact behind each moved peer.
+fn boot_peers<'a>(nodes: impl Iterator<Item = &'a kith_api::Resource>, me: &str) -> Vec<String> {
+    let mut peers = Vec::new();
+    for node in nodes {
+        if node.metadata.name == me {
+            continue;
+        }
+        if let Some(address) = node.status.as_ref().and_then(|s| s["address"].as_str()) {
+            peers.push(address.to_owned());
+            if let Some(lan) = crate::view::lan_fallback(node) {
+                peers.push(lan.to_owned());
+            }
+        }
+    }
+    peers
+}
+
 /// For as long as the node runs: have the cluster hold the key and take it off the disk
 /// once another node does; restart when the cluster locks this node, and end when it
 /// wipes it. `opened`: the key the state was opened with, and who gave it at this start
@@ -2674,11 +2692,7 @@ pub async fn keep(
             };
             let held = state.store.get(&me);
             let mine = held.filter(this);
-            let address = |node: &kith_api::Resource| {
-                let there = node.status.as_ref()?["address"].as_str()?;
-                (node.metadata.name != cluster.me.name).then(|| there.to_string())
-            };
-            let peers: Vec<String> = state.store.list(Some("Node")).filter_map(address).collect();
+            let peers = boot_peers(state.store.list(Some("Node")), &cluster.me.name);
             (
                 held.is_some(),
                 mine.map(|key| (key.spec.clone(), key.status.clone())),
@@ -3739,6 +3753,42 @@ mod tests {
         pub fn parse(bytes: &[u8]) -> Option<Record> {
             Record::parse_said(bytes, &mut |_| {})
         }
+    }
+
+    #[test]
+    fn lan_fallback_keeps_the_boot_contacts_in_order() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        let mesh = SocketAddr::from((Ipv6Addr::LOCALHOST, 7443)).to_string();
+        let lan = SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)).to_string();
+        let mut node =
+            kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: b}\nspec: {}\n")
+                .unwrap()
+                .remove(0)
+                .unwrap();
+        node.status = Some(json!({"address": mesh,"lan": lan}));
+        let list = |node: &kith_api::Resource| boot_peers(std::iter::once(node), "a");
+        assert_eq!(list(&node), [&mesh, &lan].map(String::as_str));
+        assert!(boot_peers(std::iter::once(&node), "b").is_empty());
+        let record = Record {
+            secret: vec![1; 32],
+            peers: list(&node),
+            ..Default::default()
+        };
+        assert_eq!(Record::parse(record.text().as_bytes()).unwrap().peers, record.peers);
+        node.spec["roaming"] = json!(true);
+        assert_eq!(list(&node), [mesh.as_str()]);
+        node.spec["roaming"] = json!(false);
+        for other in [
+            json!(mesh),
+            json!("invalid"),
+            json!(SocketAddr::from((Ipv4Addr::LOCALHOST, 7444))),
+            Value::Null,
+        ] {
+            node.status.as_mut().unwrap()["lan"] = other;
+            assert_eq!(list(&node), [mesh.as_str()]);
+        }
+        node.status = Some(json!({"lan":lan}));
+        assert!(list(&node).is_empty());
     }
 
     /// What the web UI shows once, a new recovery key, is kept by no cache: the answer, and a

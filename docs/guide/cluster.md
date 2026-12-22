@@ -95,6 +95,10 @@ the plan allowed 0.3 ms).
   `--mesh`, or listening on one address) stays at its LAN address, and so does a worker; a node
   with no mesh key does not hold the others back, but the leader stays on the LAN while a control
   node has none.
+- A blob transfer tries the mesh address first. If the connection fails, it can
+  reach the same holder at the LAN address the leader kept. An encrypted node
+  also saves both contacts for its next boot, when its tunnel may still be down.
+  A roaming node has no LAN fallback.
 - The move is reversible: when a moved node stops saying it serves the API on the mesh (it
   restarted without `--mesh`, or with a `--listen` of its own), or the leader's handshake with it
   is more than six minutes old (or missing, once the leader has been looking for six minutes),
