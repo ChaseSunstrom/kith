@@ -3514,6 +3514,9 @@ fn session_survives_its_node() {
     const LOST_AFTER: u64 = 10;
     const RECONCILE: u64 = 5;
     let test = "session";
+    // (Its unit runs on this host: a name of its own, so two runs of these tests do not meet.)
+    let name = unique("session");
+    let workload = format!("workload/{name}");
     let lost_after = LOST_AFTER.to_string();
     let quick = ["--lost-after", lost_after.as_str()];
     let mut alpha = Node::start(test, "alpha", &quick);
@@ -3541,7 +3544,7 @@ fn session_survives_its_node() {
     let recipe = format!(
         "apiVersion: kith.dev/v1\nkind: Volume\nmetadata: {{ name: home }}\nspec: {{ node: alpha, path: home, replicas: 2, sync: 10s }}\n---\n\
          apiVersion: kith.dev/v1\nkind: Secret\nmetadata: {{ name: session-key }}\nspec: {{ data: {{ SESSION_KEY: {key} }} }}\n---\n\
-         apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: session }}\nspec:\n  replicas: 1\n  template:\n    \
+         apiVersion: kith.dev/v1\nkind: Workload\nmetadata: {{ name: {name} }}\nspec:\n  replicas: 1\n  template:\n    \
            containers: [{{ name: home, image: img, volumeMounts: [{{ volume: home, path: /home/dev }}] }}]\n    \
            exec:\n      - name: run\n        command: [sh, -c, 'echo \"$SESSION_KEY\" > {seen}/$NODE; exec sleep 300']\n        \
            env: [{{ name: SESSION_KEY, secret: {{ name: session-key, key: SESSION_KEY }} }}, {{ name: NODE, field: node }}]\n",
@@ -3568,7 +3571,7 @@ fn session_survives_its_node() {
     wait_for("the session to run on alpha with its key", || said("alpha") == key);
     // (What beta reads is its own copy of the store, which catches up.)
     wait_for("the Workload to be placed on alpha", || {
-        bound(&beta, "workload/session").as_deref() == Some("alpha")
+        bound(&beta, &workload).as_deref() == Some("alpha")
     });
     wait_for("a copy to be picked", || {
         status(&beta, "volume/home")["replicas"][0].is_string()
@@ -3591,12 +3594,12 @@ fn session_survives_its_node() {
     // The silence, a Raft election if alpha led, the pass that moves the Volume and the pass that
     // places the Workload (two reconciles), and slack.
     let by = deadline_for(Duration::from_secs(LOST_AFTER + 2 * RECONCILE + 15));
-    while bound(replica, "workload/session").as_deref() != Some(picked.as_str()) {
+    while bound(replica, &workload).as_deref() != Some(picked.as_str()) {
         assert!(
             lost_at.elapsed() < by,
             "the Workload is not on {picked} {:?} after its node was lost: {}",
             lost_at.elapsed(),
-            status(replica, "workload/session")
+            status(replica, &workload)
         );
         std::thread::sleep(Duration::from_millis(100));
     }

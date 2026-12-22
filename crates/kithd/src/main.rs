@@ -1498,7 +1498,9 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             tokio::join!(device, levels::run(shared.clone(), held, stopping.clone()));
         };
         let (strays, taken) = tokio::sync::mpsc::unbounded_channel();
-        let taken = args.ingress.then_some(taken);
+        // (Ports 443 and 80 are the ingress's or the proxy's: the two agree in `ports` on which.)
+        let ports = Arc::new(ingress::Ports::new(args.ingress));
+        let taken = args.ingress.then(|| (taken, ports.clone()));
         // (Without a mesh too: a node's Services answer its pods there as well, T-0723.)
         let services = services::run(shared.clone(), args.people.is_some(), taken, stopping.clone());
         // (What each pod may reach, kept in step with its policies: on a node alone too.)
@@ -1513,7 +1515,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             let holds_ca = shared.cluster.as_ref().is_some_and(|cluster| cluster.ca.is_some());
             let ingress = async {
                 if args.ingress || args.acme.is_some() {
-                    let strays = args.ingress.then_some(strays);
+                    let strays = args.ingress.then(|| (strays, ports.clone()));
                     ingress::run(shared.clone(), args.acme.clone(), strays, stopping.clone()).await;
                 } else if holds_ca {
                     ingress::keep_lan_only(shared.clone(), stopping.clone()).await;
@@ -1566,7 +1568,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                 }
             };
             tokio::join!(
-                say_serves(shared.clone(), says, stopping.clone()),
+                say_serves(shared.clone(), says, ports.waiting(), stopping.clone()),
                 format,
                 sampler,
                 clock
@@ -1623,14 +1625,27 @@ fn serves(dns: Option<std::net::SocketAddr>, ingress: bool) -> serde_json::Value
 }
 
 /// Keep what this node says of itself in its own Node's status as its flags say (what it
-/// `serves`, and its own `policy` where it has one), for as long as the node runs.
-async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, mut stopping: watch::Receiver<bool>) {
+/// `serves`, and its own `policy` where it has one), for as long as the node runs. With the ingress it
+/// says as well why that has not got its ports (`serves.waiting`), while it has not.
+async fn say_serves(
+    shared: Arc<Shared>,
+    mine: Vec<(&str, serde_json::Value)>,
+    mut waiting: watch::Receiver<Option<String>>,
+    mut stopping: watch::Receiver<bool>,
+) {
     let Some(cluster) = &shared.cluster else { return };
     let node = format!("Node/{}", cluster.me.name);
     let mut generation = shared.generation.subscribe();
     loop {
         // (What the clock found is said too, and it changes by itself: `clock::CHANGED` wakes this.)
         let mut mine = mine.clone();
+        // (In `serves`, which a worker may write of itself, and a control node of before this one takes too.)
+        if let Some(why) = waiting.borrow_and_update().clone() {
+            let serves = mine
+                .iter_mut()
+                .filter(|(field, said)| *field == "serves" && said.is_object());
+            serves.for_each(|(_, said)| said["waiting"] = why.clone().into());
+        }
         mine.push(("clock", clock::status()));
         mine.push(("modules", modules::status()));
         // (Not known until the store has this node: asked again when the store changes.)
@@ -1666,6 +1681,8 @@ async fn say_serves(shared: Arc<Shared>, mine: Vec<(&str, serde_json::Value)>, m
                 tokio::select! {
                     _ = generation.changed() => {}
                     () = clock::CHANGED.notified() => {}
+                    // (Its sender is kept by the ingress's `Ports`, which outlives this.)
+                    _ = waiting.changed() => {}
                 }
             }
         };
@@ -2040,6 +2057,52 @@ mod tests {
         assert_eq!(serves(Some(dns), false), serde_json::json!({ "dns": 5353 }));
         // A restart without the flags takes what the last start said off.
         assert_eq!(serves(None, false), serde_json::Value::Null);
+    }
+
+    /// A node whose ingress has not got its ports says why in its own Node, beside what it serves, and
+    /// takes it off once it has them; a node with no ingress says nothing of them.
+    #[tokio::test]
+    async fn a_node_whose_ingress_waits_for_its_ports_says_why_in_its_status() {
+        use crate::cluster::{Cluster, pinned_peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let control = Cluster::new(pinned_peer::node(&ca, "a"), Some(ca)).unwrap();
+        let shared = pinned_peer::shared_of("serves-waiting", control, &[]).await;
+        let id = shared.raft.metrics().borrow().id;
+        let leads = shared.raft.wait(Some(std::time::Duration::from_secs(30)));
+        leads.current_leader(id, "leads").await.unwrap();
+        let node = "apiVersion: kith.dev/v1\nkind: Node\nmetadata: { name: a }\nspec: {}\n";
+        let apply = kith_store::Command::Apply {
+            resources: vec![kith_api::Resource::from_source(node).unwrap().remove(0).unwrap()],
+            at: kith_api::store::now(),
+        };
+        shared.submit(apply).await.unwrap();
+        let (why, waiting) = tokio::sync::watch::channel(Some("port 443: in use".to_string()));
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let mine = vec![("serves", serves(None, true)), ("policy", serde_json::Value::Null)];
+        let saying = tokio::spawn(say_serves(shared.clone(), mine, waiting, stopping));
+        let said = async |want: serde_json::Value| {
+            let there = async {
+                loop {
+                    let status = shared.store.lock().unwrap().store.get("Node/a").unwrap().status.clone();
+                    if status.is_some_and(|status| status["serves"] == want) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            // (After a write it rests for ten seconds.)
+            tokio::time::timeout(std::time::Duration::from_secs(40), there)
+                .await
+                .is_ok()
+        };
+        assert!(said(serde_json::json!({ "ingress": true, "waiting": "port 443: in use" })).await);
+        why.send(None).unwrap();
+        assert!(
+            said(serde_json::json!({ "ingress": true })).await,
+            "taken off once it has them"
+        );
+        stop.send(true).unwrap();
+        saying.await.unwrap();
     }
 
     #[test]

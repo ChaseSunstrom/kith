@@ -1215,13 +1215,17 @@ pub trait Hands {
 
     /// The kernel's program for `entries` put on the containers' cgroup, IPv4 (`v4`) or IPv6: made
     /// here, with this node's network namespace, which the root part reads itself (T-1089).
+    /// An emptying that fails says whether there is a program to empty (`connect::refused`).
     fn service_table(&self, v4: bool, entries: &[Entry]) -> Result<(), String> {
-        let netns = kith_dm_sys::netns_cookie().map_err(|e| e.to_string())?;
-        let program = match v4 {
-            true => crate::services::connect::program4(entries, netns),
-            false => crate::services::connect::program(entries, netns),
+        let put = |netns| {
+            let program = match v4 {
+                true => crate::services::connect::program4(entries, netns),
+                false => crate::services::connect::program(entries, netns),
+            };
+            crate::services::connect::put(v4, &program)
         };
-        crate::services::connect::put(v4, &program).map_err(|e| e.to_string())
+        let said = kith_dm_sys::netns_cookie().and_then(put);
+        said.map_err(|e| crate::services::connect::refused(e.to_string(), entries.is_empty(), v4))
     }
 }
 

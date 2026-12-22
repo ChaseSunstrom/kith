@@ -430,7 +430,9 @@ is never without a ready replica.
 
 With `--ingress` (and `--mesh`; for nodes with a public address) a node serves HTTPS on 443 for
 every Service with `expose`, by host, passing the connection to the Service's first TCP port;
-port 80 redirects. The ports need CAP_NET_BIND_SERVICE.
+port 80 redirects. The ports need CAP_NET_BIND_SERVICE. Where another process has one of them, the
+node's `status.serves.waiting` (and `kith get node`) says so, and the ingress takes them within half
+a minute of their being free, with no restart; certificates are made and renewed meanwhile.
 
 - **Certificates** live in the Secret `tls-<host>` beside the Service (`tls.crt`, `tls.key`,
   PEM): apply your own, or start with `--acme` (`--acme URL` for another directory; the flag
@@ -947,7 +949,8 @@ Every node started with `--dns` answers the same names.
   Refused hosts, ones the Namespace does not keep, and roaming or unreachable nodes are left
   out.
 - **Who serves:** a node's `status.serves` says its `dns` port and `ingress: true`, from its own
-  flags (cleared by a restart without them). Its LAN address is the one it was admitted from
+  flags (cleared by a restart without them), and `waiting: <why>` while the ingress has not got its
+  ports. Its LAN address is the one it was admitted from
   (`status.address`, or `status.lan` once the leader has moved that to the mesh); NAT, a moved node or `127.0.0.1` do not count. A roaming node has its mesh
   address. `kith get node` shows both.
 
