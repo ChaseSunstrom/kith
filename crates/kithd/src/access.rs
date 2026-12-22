@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn for_identities_covers_every_identity_route() {
         // A route added to the public API must be classified here. Local scan,
-        // restart and volume moves, and the test-only forge route, stay separate.
+        // restart, volume moves and VM moves, and the test-only forge route, stay separate.
         let mut seen = std::collections::BTreeSet::new();
         for source in [include_str!("api.rs"), include_str!("ui.rs"), include_str!("kube.rs")] {
             let router = source
@@ -607,7 +607,10 @@ mod tests {
                 }
                 let local = matches!(
                     path,
-                    "/v1/scan/{node}" | "/v1/restart/{*key}" | "/v1/volume-move/{namespace}/{name}"
+                    "/v1/scan/{node}"
+                        | "/v1/restart/{*key}"
+                        | "/v1/migrate/{*key}"
+                        | "/v1/volume-move/{namespace}/{name}"
                 );
                 assert_eq!(for_identities(path), !local, "{path}");
                 seen.insert(path);
