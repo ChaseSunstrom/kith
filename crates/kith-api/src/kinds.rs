@@ -1379,7 +1379,7 @@ spec! {
         pub approve: Option<String>,
         /// The Secret whose `username` and `password` the git server (over `https://`) or the
         /// registry is asked with. Read as whoever applied the Source may read it.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub credentials: Option<RegistryCredentials>,
     }
 
@@ -1392,7 +1392,7 @@ spec! {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub verify_signed_commits: Option<bool>,
         /// The keys that may sign, each as a line of its `.pub` file (`ssh-ed25519 AAAA… name`).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub signers: Option<Vec<String>>,
     }
 
@@ -1503,14 +1503,6 @@ spec! {
         pub namespaced: Option<bool>,
         /// JSON Schema of the new kind's `spec`.
         pub schema: serde_json::Value,
-        /// JSON Schema of the `status` its controller answers: an answer that does not fit is not
-        /// carried out.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub status_schema: Option<serde_json::Value>,
-        /// Other versions its resources may be of, side by side with `version`: each says which it
-        /// is in its `apiVersion` and is held to that one's schema. Nothing is converted.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub versions: Vec<KindVersion>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub columns: Vec<Column>,
         /// Run by kithd for each resource of the kind: says what should exist because
@@ -1521,6 +1513,14 @@ spec! {
         /// it or refuses it.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub admission: Option<WasmModule>,
+        /// JSON Schema of the `status` its controller answers: an answer that does not fit is not
+        /// carried out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status_schema: Option<serde_json::Value>,
+        /// Other versions its resources may be of, side by side with `version`: each says which it
+        /// is in its `apiVersion` and is held to that one's schema. Nothing is converted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub versions: Vec<KindVersion>,
     }
 
     pub struct KindVersion {

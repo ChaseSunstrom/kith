@@ -4423,7 +4423,8 @@ mod tests {
 
     /// A field that came with a format is refused until its mark whichever way it comes in, with a value
     /// or with null: over the API and in a dry run, from a controller, a Source or a Release, as a node's
-    /// own write, and passed on by another node, which may be one that is not updated yet.
+    /// own write, and passed on by another node, which may be one that is not updated yet. So is a mapping
+    /// written as a list, which has no names, before the mark and after it.
     #[tokio::test]
     async fn every_way_in_refuses_a_field_before_its_format() {
         use crate::cluster::pinned_peer::{at, node};
@@ -4452,6 +4453,35 @@ mod tests {
             Err(_) => "refused for something else".to_string(),
         };
         let log = |said: Result<Done, Error>| said.map_or_else(|why| why.to_string(), |_| "taken".to_string());
+        let ways = async |resource: serde_json::Value| {
+            let resources: Vec<kith_api::Resource> = vec![serde_json::from_value(resource).unwrap()];
+            let apply = || Command::Apply {
+                resources: resources.clone(),
+                at: 1,
+            };
+            let here = shared.submit_node_here(apply()).await;
+            let alone = shared.write_here(apply()).await;
+            [
+                (
+                    "API",
+                    api(crate::api::applied(&shared, &Caller::Admin, resources.clone()).await),
+                ),
+                (
+                    "dry run",
+                    api(crate::api::plan(&shared, &Caller::Admin, resources.clone()).await),
+                ),
+                ("controller", log(shared.submit(apply()).await)),
+                ("node", log(shared.submit_node(apply()).await)),
+                ("Source", here.map_or_else(|why| why.to_string(), |_| "taken".into())),
+                ("leader", alone.map_or_else(|why| why, |_| "taken".into())),
+                ("log", log(shared.write(apply()).await)),
+                ("another node", passed(apply()).await),
+            ]
+        };
+        let by_position = serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source", "metadata": { "name": "n" },
+            "spec": { "git": ["https://git.example/r", null, null, ["k"]] },
+        });
         let mut asked = 0;
         for field in kith_store::fields::NEW {
             for kind in field.kinds {
@@ -4460,30 +4490,7 @@ mod tests {
                         "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": "n" },
                         "spec": field.around(value),
                     });
-                    let resources: Vec<kith_api::Resource> = vec![serde_json::from_value(resource).unwrap()];
-                    let apply = || Command::Apply {
-                        resources: resources.clone(),
-                        at: 1,
-                    };
-                    let here = shared.submit_node_here(apply()).await;
-                    let alone = shared.write_here(apply()).await;
-                    let ways = [
-                        (
-                            "API",
-                            api(crate::api::applied(&shared, &Caller::Admin, resources.clone()).await),
-                        ),
-                        (
-                            "dry run",
-                            api(crate::api::plan(&shared, &Caller::Admin, resources.clone()).await),
-                        ),
-                        ("controller", log(shared.submit(apply()).await)),
-                        ("node", log(shared.submit_node(apply()).await)),
-                        ("Source", here.map_or_else(|why| why.to_string(), |_| "taken".into())),
-                        ("leader", alone.map_or_else(|why| why, |_| "taken".into())),
-                        ("log", log(shared.write(apply()).await)),
-                        ("another node", passed(apply()).await),
-                    ];
-                    for (way, said) in ways {
+                    for (way, said) in ways(resource).await {
                         let sentence = format!("spec.{} can be used only after every node is updated", field.at);
                         assert!(said.contains(&sentence), "{kind}, {way}: {said}");
                         asked += 1;
@@ -4493,8 +4500,16 @@ mod tests {
         }
         assert_eq!(asked % 16, 0);
         assert!(asked >= 64);
+        for mark in [Command::MarkDrain, Command::MarkFields] {
+            shared.write_at(mark).await.unwrap();
+            for (way, said) in ways(by_position.clone()).await {
+                assert!(
+                    said.contains("spec.git is a mapping: write its fields by name"),
+                    "{way}: {said}"
+                );
+            }
+        }
         assert!(!holds(&shared, "Source/default/n") && !holds(&shared, "KindDefinition/n"));
-        shared.write_at(Command::MarkFields).await.unwrap();
         let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: n }\n\
                       spec: { git: { url: 'https://git.example/r', signers: [k] } }\n";
         let resources = vec![kith_api::Resource::from_source(source).unwrap().remove(0).unwrap()];
