@@ -3037,7 +3037,9 @@ fn status_summary(resource: &Resource) -> String {
                     ""
                 };
                 let serves = serves_summary(status);
-                let why = unschedulable_text(&resource.spec).map(|why| format!("; {why}")).unwrap_or_default();
+                let why = unschedulable_text(&resource.spec)
+                    .map(|why| format!("; {why}"))
+                    .unwrap_or_default();
                 format!("{state} at {}{mesh}{serves}{why}", clean(address))
             }
             (Some(state), _, Some(address)) => format!("{state} at {}", clean(address)),
@@ -3105,7 +3107,10 @@ mod unschedulable_tests {
             Some("unschedulable: update cordon, unstamped: no plan's end lifts it")
         );
         assert_eq!(unschedulable_text(&json!({ "taints": [] })), None);
-        assert_eq!(unschedulable_text(&json!({ "taints": [{ "key": "example.com/other" }] })), None);
+        assert_eq!(
+            unschedulable_text(&json!({ "taints": [{ "key": "example.com/other" }] })),
+            None
+        );
     }
 }
 

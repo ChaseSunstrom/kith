@@ -939,7 +939,11 @@ impl Shared {
     /// (`submit_as_logged`), for every Apply: kithd's own writes too, so nothing here may refuse what
     /// the fetcher writes (`releases::claims` refuses a repository's Package by design: people's
     /// applies are asked that in `api::applied`).
-    pub(crate) fn asked_of(&self, store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
+    pub(crate) fn asked_of(
+        &self,
+        store: &kith_api::store::Store,
+        resources: &[kith_api::Resource],
+    ) -> Result<(), String> {
         crate::blobs::put_first(store, resources)
             .and_then(|()| crate::exits::admitted(store, resources))
             .and_then(|()| crate::ingress::lan_admitted(store, resources))
@@ -2984,8 +2988,15 @@ mod tests {
         )
         .await;
         let started = std::time::Instant::now();
-        assert_eq!(other.submit_node_here(apply(map("not-kept-here"))).await.ok(), Some(false));
-        assert!(started.elapsed() < Duration::from_secs(5), "left after {:?}", started.elapsed());
+        assert_eq!(
+            other.submit_node_here(apply(map("not-kept-here"))).await.ok(),
+            Some(false)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "left after {:?}",
+            started.elapsed()
+        );
         assert!(!holds(&other, "ConfigMap/default/not-kept-here"));
     }
 

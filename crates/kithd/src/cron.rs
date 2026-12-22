@@ -232,12 +232,18 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 async fn round(shared: &Shared, at: u64) {
     let step = {
         let state = shared.store.lock().expect("nothing panics holding the store");
-        plan(&state.store, at, &|store: &Store, resources: &[Resource]| shared.asked_of(store, resources))
+        plan(&state.store, at, &|store: &Store, resources: &[Resource]| {
+            shared.asked_of(store, resources)
+        })
     };
     // (Planned from this node's view as the leader: put here, or left to the leader that is.)
     // The Jobs are this node's own writes, signed by its key (`own_writes`).
     // ponytail: a Job Apply signs per entry; the nonce book holds 4096 per node in 5 minutes.
-    let attempted: Vec<String> = step.make.iter().filter_map(|job| owner(job).map(str::to_string)).collect();
+    let attempted: Vec<String> = step
+        .make
+        .iter()
+        .filter_map(|job| owner(job).map(str::to_string))
+        .collect();
     let mut replaces = step.replaces;
     let mut made = Vec::new();
     let mut refused = Vec::new();
@@ -267,7 +273,13 @@ async fn round(shared: &Shared, at: u64) {
         if !removed {
             continue;
         }
-        match shared.submit_node_here(Command::Apply { resources: vec![job], at }).await {
+        match shared
+            .submit_node_here(Command::Apply {
+                resources: vec![job],
+                at,
+            })
+            .await
+        {
             Ok(true) | Err(kith_api::store::Error::Conflict(_)) => made.extend(of),
             Ok(false) => return,
             Err(e) => {
@@ -321,7 +333,11 @@ mod tests {
         // Friday 2026-11-13 09:30:10; a Job made for the minute before is still running.
         let (at, minute) = (1_794_562_210, 1_794_562_200 / 60);
         let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
-        let cron = resource("CronJob", "anew", json!({ "schedule": "* * * * *", "concurrency": "replace", "job": job }));
+        let cron = resource(
+            "CronJob",
+            "anew",
+            json!({ "schedule": "* * * * *", "concurrency": "replace", "job": job }),
+        );
         let mut store = Store::default();
         store.apply(cron).unwrap();
         // (Made from the CronJob as the store holds it: its namespace is the default's.)
@@ -330,23 +346,34 @@ mod tests {
         store.apply(running.clone()).unwrap();
         let refused = |_: &Store, _: &[Resource]| Err("the Job's exec is refused".to_string());
         let step = plan(&store, at, &refused);
-        assert!(step.make.is_empty(), "{:?}", step.make.iter().map(|job| &job.metadata.name).collect::<Vec<_>>());
-        assert!(step.replaces.is_empty(), "the running Job is removed for one that is refused: {:?}", step.replaces);
+        assert!(
+            step.make.is_empty(),
+            "{:?}",
+            step.make.iter().map(|job| &job.metadata.name).collect::<Vec<_>>()
+        );
+        assert!(
+            step.replaces.is_empty(),
+            "the running Job is removed for one that is refused: {:?}",
+            step.replaces
+        );
         let said: Vec<String> = step
             .last
             .iter()
             .filter_map(|(_, says)| says.get("message").map(|message| message.to_string()))
             .collect();
-        assert!(said.iter().any(|said| said.contains("the Job's exec is refused")), "{said:?}");
+        assert!(
+            said.iter().any(|said| said.contains("the Job's exec is refused")),
+            "{said:?}"
+        );
         // Accepted, the Job it replaces is removed, and the new one made.
-        let held: Vec<(String, Option<&str>)> = store
-            .list(Some("Job"))
-            .map(|job| (job.key(), owner(job)))
-            .collect();
+        let held: Vec<(String, Option<&str>)> = store.list(Some("Job")).map(|job| (job.key(), owner(job))).collect();
         assert_eq!(held.len(), 1, "{held:?}");
         let step = plan(&store, at, &ok);
         assert_eq!(step.make.len(), 1);
-        assert_eq!(step.replaces.get(&step.make[0].metadata.name), Some(&vec![running.key()]));
+        assert_eq!(
+            step.replaces.get(&step.make[0].metadata.name),
+            Some(&vec![running.key()])
+        );
     }
 
     /// A `replace` CronJob's removal belongs to the Job it makes room for, and the history limits' pruning of
@@ -358,8 +385,16 @@ mod tests {
         let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
         let mut store = Store::default();
         for cron in [
-            resource("CronJob", "anew", json!({ "schedule": "* * * * *", "concurrency": "replace", "job": job })),
-            resource("CronJob", "often", json!({ "schedule": "* * * * *", "concurrency": "allow", "job": job })),
+            resource(
+                "CronJob",
+                "anew",
+                json!({ "schedule": "* * * * *", "concurrency": "replace", "job": job }),
+            ),
+            resource(
+                "CronJob",
+                "often",
+                json!({ "schedule": "* * * * *", "concurrency": "allow", "job": job }),
+            ),
         ] {
             store.apply(cron).unwrap();
         }
@@ -379,7 +414,12 @@ mod tests {
         let made = &step.make[0].metadata.name;
         assert_eq!(made, &format!("anew-{minute}"));
         assert_eq!(step.replaces.get(made), Some(&vec![running.key()]));
-        assert_eq!(step.replaces.len(), 1, "only the replacing Job has removals: {:?}", step.replaces);
+        assert_eq!(
+            step.replaces.len(),
+            1,
+            "only the replacing Job has removals: {:?}",
+            step.replaces
+        );
         assert_eq!(step.delete.len(), 1, "pruning of `often` is apart: {:?}", step.delete);
         assert!(!step.replaces.values().flatten().any(|key| step.delete.contains(key)));
     }
@@ -390,7 +430,11 @@ mod tests {
         // Friday 2026-11-13 09:30:10 (due), and 09:31:10 (not).
         let (due, not_due) = (1_794_562_210, 1_794_562_270);
         let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
-        let daily = resource("CronJob", "daily", json!({ "schedule": "30 9 * * *", "concurrency": "allow", "job": job }));
+        let daily = resource(
+            "CronJob",
+            "daily",
+            json!({ "schedule": "30 9 * * *", "concurrency": "allow", "job": job }),
+        );
         let mut store = Store::default();
         store.apply(daily).unwrap();
         let refused = |_: &Store, _: &[Resource]| Err("the admission refuses it".to_string());
@@ -398,13 +442,26 @@ mod tests {
         let said = step.last.iter().find_map(|(_, says)| says.get("message").cloned());
         assert_eq!(said, Some(json!("the admission refuses it")));
         store
-            .set_status("CronJob/default/daily", Some(json!({ "message": "the admission refuses it" })))
+            .set_status(
+                "CronJob/default/daily",
+                Some(json!({ "message": "the admission refuses it" })),
+            )
             .unwrap();
         let step = plan(&store, not_due, &ok);
-        assert!(step.last.is_empty(), "a minute that is not due cleared it: {:?}", step.last);
+        assert!(
+            step.last.is_empty(),
+            "a minute that is not due cleared it: {:?}",
+            step.last
+        );
         let step = plan(&store, due, &ok);
         assert_eq!(step.make.len(), 1);
-        assert!(step.last.iter().any(|(_, says)| says.get("message") == Some(&Value::Null)), "{:?}", step.last);
+        assert!(
+            step.last
+                .iter()
+                .any(|(_, says)| says.get("message") == Some(&Value::Null)),
+            "{:?}",
+            step.last
+        );
     }
 
     /// A Job of the due minute that is already in: its CronJob's `last` is said, not a second Job made.
@@ -412,13 +469,21 @@ mod tests {
     fn a_job_already_in_for_the_due_minute_is_said_as_the_run() {
         let (due, minute) = (1_794_562_210, 1_794_562_200 / 60);
         let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
-        let daily = resource("CronJob", "daily", json!({ "schedule": "30 9 * * *", "concurrency": "allow", "job": job }));
+        let daily = resource(
+            "CronJob",
+            "daily",
+            json!({ "schedule": "30 9 * * *", "concurrency": "allow", "job": job }),
+        );
         let mut store = Store::default();
         store.apply(daily).unwrap();
         let cron = store.list(Some("CronJob")).next().unwrap().clone();
         store.apply(job_for(&cron, format!("daily-{minute}"))).unwrap();
         let step = plan(&store, due, &ok);
-        assert!(step.make.is_empty(), "{:?}", step.make.iter().map(|job| &job.metadata.name).collect::<Vec<_>>());
+        assert!(
+            step.make.is_empty(),
+            "{:?}",
+            step.make.iter().map(|job| &job.metadata.name).collect::<Vec<_>>()
+        );
         assert_eq!(step.last[0].1["last"], "2026-11-13T09:30:00Z");
     }
 
@@ -434,7 +499,11 @@ mod tests {
         )
         .await;
         let job = json!({ "template": { "exec": [{ "name": "tick", "command": ["true"] }] } });
-        let daily = resource("CronJob", "daily", json!({ "schedule": "* * * * *", "concurrency": "allow", "job": job }));
+        let daily = resource(
+            "CronJob",
+            "daily",
+            json!({ "schedule": "* * * * *", "concurrency": "allow", "job": job }),
+        );
         shared.store.lock().unwrap().store.apply(daily).unwrap();
         let at = 1_794_562_210;
         round(&shared, at).await;
@@ -503,7 +572,10 @@ mod tests {
             )
             .unwrap();
         assert!(
-            plan(&wrong, at, &ok).last.iter().all(|(key, _)| !key.ends_with("berlin")),
+            plan(&wrong, at, &ok)
+                .last
+                .iter()
+                .all(|(key, _)| !key.ends_with("berlin")),
             "said once"
         );
         let made = &step.make[1];

@@ -1356,8 +1356,20 @@ mod left_tests {
         .await;
         let why = done.err();
         assert!(why.as_ref().is_some_and(|why| leaving(why)), "{why:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "waited {:?}", started.elapsed());
-        assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/released").is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("ConfigMap/default/released")
+                .is_none()
+        );
     }
 }
 

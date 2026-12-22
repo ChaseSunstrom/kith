@@ -841,8 +841,20 @@ mod tests {
         };
         let started = Instant::now();
         assert!(!put_here(&shared, vec![apply], "test", true).await, "the round went on");
-        assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
-        assert!(shared.store.lock().unwrap().store.get("ConfigMap/default/planned").is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            shared
+                .store
+                .lock()
+                .unwrap()
+                .store
+                .get("ConfigMap/default/planned")
+                .is_none()
+        );
     }
 
     // Most scheduling tests only inspect placement.

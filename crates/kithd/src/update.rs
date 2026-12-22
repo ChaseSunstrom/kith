@@ -338,29 +338,34 @@ pub fn step_among(
             }
         }
         Decided {
-        status: Map::from_iter([
-            ("phase".to_string(), json!(phase)),
-            ("reason".to_string(), json!(reason)),
-            ("release".to_string(), json!(release.map(|(version, _)| version))),
-            ("of".to_string(), json!(release.map(|(_, of)| of).or(kept_of.as_deref()))),
-            ("nodes".to_string(), json!(states)),
-            ("since".to_string(), json!(since)),
-            ("cordoned".to_string(), json!(cordoned)),
-            ("drained".to_string(), json!(held.drained)),
-            ("undraining".to_string(), json!(held.lifting)),
-            ("uncordoning".to_string(), json!(held.uncordoning)),
-            ("gaveUp".to_string(), json!(held.gave)),
-            ("idleSince".to_string(), json!(held.idle)),
-        ]),
-        cordon,
-        drain: held.drain,
+            status: Map::from_iter([
+                ("phase".to_string(), json!(phase)),
+                ("reason".to_string(), json!(reason)),
+                ("release".to_string(), json!(release.map(|(version, _)| version))),
+                (
+                    "of".to_string(),
+                    json!(release.map(|(_, of)| of).or(kept_of.as_deref())),
+                ),
+                ("nodes".to_string(), json!(states)),
+                ("since".to_string(), json!(since)),
+                ("cordoned".to_string(), json!(cordoned)),
+                ("drained".to_string(), json!(held.drained)),
+                ("undraining".to_string(), json!(held.lifting)),
+                ("uncordoning".to_string(), json!(held.uncordoning)),
+                ("gaveUp".to_string(), json!(held.gave)),
+                ("idleSince".to_string(), json!(held.idle)),
+            ]),
+            cordon,
+            drain: held.drain,
         }
     };
     let Some((target, of)) = release else {
         let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
         // (Nothing is being drained for a release that is not there.)
         // (Nothing is let go of but a drain: an updating node waits for its release to return.)
-        let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| false);
+        let_go_draining(&mut states, &mut since, &mut cordoned, &mut held, &mut cordon, |_| {
+            false
+        });
         return done("Waiting", why, states, since, cordoned, cordon, held);
     };
     // Another release than the one this status is about, or that one changed (signed
@@ -3680,7 +3685,12 @@ mod tests {
         // An operator's drain (no plan stamp) is what the Node shows now: nothing of the plan's to lift.
         let mut a = node("a", "2", false);
         a.drained = true;
-        let out = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&a), 100);
+        let out = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
         assert_eq!(out.status["undraining"], json!([]));
         assert!(out.drain.is_empty(), "{:?}", out.drain);
         // The plan's own drain whose lift was lost is asked again, while the Node shows it.
@@ -3700,12 +3710,22 @@ mod tests {
         let rel = Some(("2", "next@1"));
         let mut a = node("a", "2", false);
         a.cordon_by = Some("p".into());
-        let again = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&a), 100);
+        let again = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
         assert_eq!(again.cordon, [("a".to_string(), false)]);
         assert_eq!(again.status["uncordoning"], json!(["a"]));
         // Another plan's cordon is not this plan's to lift.
         a.cordon_by = Some("q".into());
-        let theirs = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&a), 100);
+        let theirs = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            100,
+        );
         assert!(theirs.cordon.is_empty(), "{:?}", theirs.cordon);
         assert_eq!(theirs.status["uncordoning"], json!([]));
         // Lifted: the Node shows none, so nothing is asked again.
@@ -3731,10 +3751,20 @@ mod tests {
         let first = step(&with_status(spec.clone(), status), rel, std::slice::from_ref(&a), 60);
         assert_eq!(first.cordon, [("a".to_string(), false)]);
         assert_eq!(first.status["uncordoning"], json!(["a"]));
-        let second = step(&with_status(spec.clone(), first.status.clone().into()), rel, std::slice::from_ref(&a), 65);
+        let second = step(
+            &with_status(spec.clone(), first.status.clone().into()),
+            rel,
+            std::slice::from_ref(&a),
+            65,
+        );
         assert_eq!(second.cordon, [("a".to_string(), false)]);
         a.cordon_by = None;
-        let third = step(&with_status(spec, second.status.into()), rel, std::slice::from_ref(&a), 70);
+        let third = step(
+            &with_status(spec, second.status.into()),
+            rel,
+            std::slice::from_ref(&a),
+            70,
+        );
         assert!(third.cordon.is_empty(), "{:?}", third.cordon);
         assert_eq!(third.status["uncordoning"], json!([]));
     }
@@ -3755,13 +3785,28 @@ mod tests {
         a.drain_by = Some("p".into());
         a.cordon_by = Some("p".into());
         // Still on its way, and not late: kept, and nothing is let go of.
-        let kept = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&a), 60);
+        let kept = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&a),
+            60,
+        );
         assert_eq!(kept.status["nodes"], json!({ "a": "updating" }), "{:?}", kept.status);
-        assert!(kept.cordon.is_empty() && kept.drain.is_empty(), "{:?} {:?}", kept.cordon, kept.drain);
+        assert!(
+            kept.cordon.is_empty() && kept.drain.is_empty(),
+            "{:?} {:?}",
+            kept.cordon,
+            kept.drain
+        );
         // Back on the release: done, and its cordon and drain are let go.
         let mut arrived = a.clone();
         arrived.version = Some("2".into());
-        let done = step(&with_status(spec.clone(), status.clone()), rel, std::slice::from_ref(&arrived), 60);
+        let done = step(
+            &with_status(spec.clone(), status.clone()),
+            rel,
+            std::slice::from_ref(&arrived),
+            60,
+        );
         assert_eq!(done.status["nodes"], json!({ "a": "done" }), "{:?}", done.status);
         assert_eq!(done.cordon, [("a".to_string(), false)]);
         assert_eq!(done.drain, [("a".to_string(), false)]);
@@ -3782,7 +3827,12 @@ mod tests {
         });
         let mut a = node("a", "1", false);
         a.labels.insert("pool".into(), "web".into());
-        let out = step(&with_status(spec, status), Some(("2", "next@1")), std::slice::from_ref(&a), 60);
+        let out = step(
+            &with_status(spec, status),
+            Some(("2", "next@1")),
+            std::slice::from_ref(&a),
+            60,
+        );
         assert!(out.cordon.contains(&("a".to_string(), true)), "{:?}", out.cordon);
     }
 

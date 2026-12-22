@@ -693,7 +693,10 @@ spec:
             drop(naps.meet(key, 1000, |_| true));
         }
         let held_name = service(0);
-        let _held = naps.hold(&held_name).ok().expect("a Service that may sleep can be held");
+        let _held = naps
+            .hold(&held_name)
+            .ok()
+            .expect("a Service that may sleep can be held");
         let (seen, wake) = naps.say(2000);
         assert!(
             shape(&Value::Object(seen.clone())).is_ok(),
@@ -701,7 +704,10 @@ spec:
             seen.len()
         );
         assert!(seen.contains_key(&service(0)), "the held Service is not left out");
-        assert!(wake.contains_key(&service(0)), "the wake of the held Service is not left out");
+        assert!(
+            wake.contains_key(&service(0)),
+            "the wake of the held Service is not left out"
+        );
     }
 
     #[test]

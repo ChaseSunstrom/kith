@@ -1574,7 +1574,10 @@ mod tests {
         let mut spent = 0;
         let (to, said, _) = led(&[EIGHT_HOURS, EIGHT_HOURS + 300_000], 3, false, true, &mut spent).await;
         assert_eq!(to, None, "{said}");
-        assert!(said["error"].as_str().unwrap().contains("the cluster's voters"), "{said}");
+        assert!(
+            said["error"].as_str().unwrap().contains("the cluster's voters"),
+            "{said}"
+        );
     }
 
     #[tokio::test]
