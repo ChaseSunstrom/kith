@@ -3545,6 +3545,11 @@ fn deletion_message(key: &str, answer: &kith_api::Resource, now: bool) -> String
     let status = answer.status.as_ref();
     let flag = |name: &str| status.is_some_and(|status| status[name] == true);
     let had_hooks = status.is_some_and(|status| status["deleteJobs"].as_array().is_some_and(|jobs| !jobs.is_empty()));
+    // (One with something installed and no record: nobody can say that it had none.)
+    let unknown = status.is_some_and(|status| !status["version"].is_null() && !status["deleteJobs"].is_array());
+    if now && answer.kind == "Release" && unknown {
+        return format!("{key} deleted; whether it had delete hooks was not known, and none ran");
+    }
     if now && (had_hooks || flag("deleting")) {
         return format!("{key} deleted without its delete hooks");
     }
@@ -3609,6 +3614,21 @@ mod deletion_message_tests {
         let plain = release(serde_json::json!({ "version": "1.0.0", "deleteJobs": [] }));
         assert_eq!(
             deletion_message("Release/shop/mine", &plain, true),
+            "Release/shop/mine deleted"
+        );
+        // With `--now`, one with a version and no record: not said to have had none.
+        for status in [
+            serde_json::json!({ "version": "1.0.0" }),
+            serde_json::json!({ "version": "1.0.0", "deleteJobs": "x" }),
+        ] {
+            assert_eq!(
+                deletion_message("Release/shop/mine", &release(status), true),
+                "Release/shop/mine deleted; whether it had delete hooks was not known, and none ran"
+            );
+        }
+        let refused = release(serde_json::json!({ "state": "error" }));
+        assert_eq!(
+            deletion_message("Release/shop/mine", &refused, true),
             "Release/shop/mine deleted"
         );
     }
