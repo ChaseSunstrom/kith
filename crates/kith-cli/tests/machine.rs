@@ -7,14 +7,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::Sandbox;
+use common::{Sandbox, kith_command};
 
 impl Sandbox {
     /// `kith ARGS` with HOME as given [default: the sandbox, which the caller owns].
     fn kith_at(&self, home: &Path, args: &[&str]) -> (i32, String, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+        let out = kith_command(self.path())
             .args(args)
-            .current_dir(self.path())
             .env("KITH_STORE", self.path().join("store.json"))
             .env("HOME", home)
             .env("USER", "ada")
