@@ -16,7 +16,7 @@ use crate::Shared;
 use kith_api::Resource;
 use kith_store::Command;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,11 +156,82 @@ fn within(window: &str, now: u32) -> Result<bool, String> {
     })
 }
 
+/// The voters that some plan has updating or draining, whatever its selector says now (a node
+/// that left its plan's selector is still going). A plan starts no voter while one is going, so
+/// two plans in one pass never restart two of them: `going_voters` is kept across the plans.
+fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node], now: u64) -> BTreeSet<String> {
+    let mut going = BTreeSet::new();
+    for plan in plans {
+        let Some(status) = plan.status.as_ref() else {
+            continue;
+        };
+        let target = status["release"].as_str();
+        for (name, state) in status["nodes"].as_object().into_iter().flatten() {
+            let updating = state.as_str() == Some("updating");
+            if !updating && state.as_str() != Some("draining") {
+                continue;
+            }
+            let Some(node) = nodes.iter().find(|node| node.voter && &node.name == name) else {
+                continue;
+            };
+            // (A voter up on the release its plan wants has arrived, though its plan has not
+            // yet said so: it goes no more. An update past its patience on a node that is up is
+            // one its plan gave up on: `failed` in its own plan, it holds no other back. Down,
+            // a node still does.)
+            let arrived = node.up && node.version.as_deref() == target;
+            let since = status["since"][name].as_u64();
+            let late = updating && node.up && since.is_some_and(|at| now.saturating_sub(at) > PATIENCE);
+            if !arrived && !late {
+                going.insert(name.clone());
+            }
+        }
+    }
+    going
+}
+
+/// Whether node `name` is still the turn of a plan: the plan says `updating` for it, and the plan's
+/// selector holds for its labels. Read again just before the node restarts (`node`), since the
+/// turn was taken before a fetch that takes a while.
+fn still_its_turn(shared: &Shared, name: &str) -> bool {
+    let state = shared.store.lock().expect("nothing panics holding the store");
+    let store = &state.store;
+    let labels = store
+        .get(&format!("Node/{name}"))
+        .map(|node| node.metadata.labels.clone())
+        .unwrap_or_default();
+    store.list(Some("UpdatePlan")).any(|plan| {
+        let updating = plan
+            .status
+            .as_ref()
+            .is_some_and(|status| status["nodes"][name].as_str() == Some("updating"));
+        let selected = plan.spec["selector"].as_object().is_none_or(|wanted| {
+            wanted
+                .iter()
+                .all(|(label, value)| labels.get(label).map(String::as_str) == value.as_str())
+        });
+        updating && selected
+    })
+}
+
+/// [`step_among`] for a plan that shares its pass with no other.
+#[cfg(test)]
+pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now: u64) -> Decided {
+    let mut going = voters_going(std::iter::once(plan), nodes, now);
+    step_among(plan, release, nodes, now, &mut going)
+}
+
 /// What the plan's status should now say, and which nodes to cordon. `release` is the
 /// OSRelease the plan names, if there is one: its version, and what tells it from every
 /// other release and from itself before it was changed (`NAME@REVISION`). `now` is
-/// seconds since 1970.
-pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now: u64) -> Decided {
+/// seconds since 1970. `going_voters` holds the voters going in any plan: this plan adds
+/// the voter it starts to it, so the plans after it in the same pass see it.
+pub fn step_among(
+    plan: &Resource,
+    release: Option<(&str, &str)>,
+    nodes: &[Node],
+    now: u64,
+    going_voters: &mut BTreeSet<String>,
+) -> Decided {
     let spec = &plan.spec;
     let old = plan.status.as_ref();
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
@@ -409,8 +480,10 @@ pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now:
     let mut seat_waits = Vec::new();
     for node in waiting {
         let now_going = going(&states);
-        let alone = now_going.is_empty();
-        let fits = now_going.len() < most && !now_going.iter().any(|other| other.voter);
+        // (No voter is going in any plan: the one that is, whichever plan picked it, goes alone.)
+        let elsewhere = going_voters.is_empty();
+        let alone = now_going.is_empty() && elsewhere;
+        let fits = now_going.len() < most && !now_going.iter().any(|other| other.voter) && elsewhere;
         let busy = node.seat.as_ref().filter(|_| idle_wait);
         // (The count runs while it waits for its turn too.)
         let began = idle_before.get(&node.name).copied().unwrap_or(now);
@@ -437,6 +510,9 @@ pub fn step(plan: &Resource, release: Option<(&str, &str)>, nodes: &[Node], now:
             held.gave.insert(node.name.clone(), why);
         }
         idle.remove(&node.name);
+        if node.voter {
+            going_voters.insert(node.name.clone());
+        }
         since.insert(node.name.clone(), now);
         if spec["drain"].as_bool() == Some(true) {
             // Cordoned and drained, then restarted once what moves is running elsewhere.
@@ -720,6 +796,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             let seconds = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
+            let mut going_voters = voters_going(store.list(Some("UpdatePlan")), &nodes, seconds);
             for plan in store.list(Some("UpdatePlan")) {
                 let release = store.get(&format!(
                     "OSRelease/{}",
@@ -730,7 +807,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     Some((release.spec["version"].as_str()?, of))
                 });
                 let release = release.as_ref().map(|(version, of)| (*version, of.as_str()));
-                let decided = step(plan, release, &nodes, seconds);
+                let decided = step_among(plan, release, &nodes, seconds, &mut going_voters);
                 if plan.status.as_ref().and_then(Value::as_object) != Some(&decided.status) {
                     let statuses = vec![(plan.key(), decided.status)];
                     commands.push(Command::Patch { statuses });
@@ -1777,6 +1854,12 @@ pub async fn node(
                 Ok(()) => fetch(&url, wanted.clone(), &release, slot, &keys, &version, back, lan).await,
                 Err(e) => Err(format!("keeping a note of the update: {e}")),
             };
+            // (The turn was taken before the fetch, which takes a while: a plan may have let this node
+            // go since, relabelled or deleted. Then it does not restart beside another voter.)
+            if !still_its_turn(&shared, &cluster.me.name) {
+                eprintln!("kithd: no longer this node's turn in an update plan: not restarting into kith OS {wanted}");
+                continue;
+            }
             match wrote {
                 // (Kithd alone differs, and this kithd has a keeper to start the next: it is
                 // staged and started with no unit stopped. Else, or if that fails, the restart.)
@@ -2924,6 +3007,127 @@ mod tests {
         some[1].up = false;
         let decided = step(&plan(json!({}), None), Some(("2", "next@1")), &some, 0);
         assert_eq!(states(&decided), [("a".to_string(), "done".to_string())]);
+    }
+
+    #[test]
+    fn two_plans_in_one_pass_never_restart_two_voters() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        // The pass as `run` makes it: the plans share one snapshot and one set of voters going.
+        let (a_plan, b_plan) = (plan(first.clone(), None), plan(second.clone(), None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, 0);
+        let a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 0, &mut going);
+        assert_eq!(told(&a), ["v1"]);
+        assert!(told(&b).is_empty(), "two voters going at once: {:?}", told(&b));
+
+        // The next pass, with v1 still updating in the first plan: the second still waits.
+        let (a_plan, b_plan) = (plan(first, Some(&a)), plan(second, Some(&b)));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, 60);
+        assert_eq!(going, BTreeSet::from(["v1".to_string()]));
+        let again_a = step_among(&a_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
+        let again_b = step_among(&b_plan, Some(("2", "next@1")), &nodes, 60, &mut going);
+        assert_eq!(
+            (told(&again_a), told(&again_b)),
+            (vec!["v1".to_string()], Vec::<String>::new())
+        );
+    }
+
+    /// A voter one plan left `updating` never holds the other plans back for ever: once it is up
+    /// past the patience, it is a voter the plan gave up on, whether it still selects it or not.
+    #[test]
+    fn a_voter_left_updating_by_a_plan_that_no_longer_selects_it_does_not_stall_the_others() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        let a = step(&plan(first.clone(), None), Some(("2", "next@1")), &nodes, 0);
+        assert_eq!(told(&a), ["v1"]);
+        // v1 is relabelled while it updates, and stays up on the old version past the patience.
+        nodes[0].labels.clear();
+        let later = PATIENCE + 1;
+        let (a_plan, b_plan) = (plan(first, Some(&a)), plan(second.clone(), None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, later);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, later, &mut going);
+        assert_eq!(
+            told(&b),
+            ["v2"],
+            "a plan that left a voter updating blocks every other plan"
+        );
+        // Down, it is still going: a voter that is restarting holds the others back.
+        nodes[0].up = false;
+        assert!(voters_going([&a_plan, &b_plan].into_iter(), &nodes, later).contains("v1"));
+    }
+
+    /// A plan whose OSRelease is gone says nothing is going, and holds no voter back either.
+    #[test]
+    fn a_voter_left_updating_by_a_plan_whose_release_is_gone_does_not_stall_the_others() {
+        let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
+        nodes[0].labels.insert("ring".into(), "a".into());
+        nodes[1].labels.insert("ring".into(), "b".into());
+        let (first, second) = (
+            json!({ "selector": { "ring": "a" } }),
+            json!({ "selector": { "ring": "b" } }),
+        );
+        let a = step(&plan(first.clone(), None), Some(("2", "next@1")), &nodes, 0);
+        assert_eq!(told(&a), ["v1"]);
+        nodes[0].version = Some("2".into());
+        let later = PATIENCE + 1;
+        let a_gone = step_among(&plan(first, Some(&a)), None, &nodes, later, &mut BTreeSet::new());
+        let (a_plan, b_plan) = (plan(json!({}), Some(&a_gone)), plan(second, None));
+        let mut going = voters_going([&a_plan, &b_plan].into_iter(), &nodes, later);
+        let b = step_among(&b_plan, Some(("2", "next@1")), &nodes, later, &mut going);
+        assert_eq!(
+            told(&b),
+            ["v2"],
+            "a plan with no release left a voter updating and blocks the rest"
+        );
+    }
+
+    /// A node restarts only while a plan says it is updating and selects it: a plan that let it go
+    /// (its label changed, or its mark gone) does not let it restart beside another voter.
+    #[tokio::test]
+    async fn a_node_a_plan_let_go_does_not_restart_into_the_update() {
+        use crate::cluster::pinned_peer::{node as identity, shared_with};
+        let ca = crate::pki::Ca::create().unwrap();
+        let shared = shared_with("turn-let-go", identity(&ca, "turn-c"), &[]).await;
+        let labelled = |ring: &str| {
+            format!(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{name: turn-c, labels: {{ring: {ring}}}}}\nspec: {{}}\n"
+            )
+        };
+        let plan = "apiVersion: kith.dev/v1\nkind: UpdatePlan\nmetadata: {name: p}\nspec: {release: next, selector: {ring: a}}\n";
+        let apply = |text: &str| {
+            let resource = Resource::from_source(text).unwrap().remove(0).unwrap();
+            shared.store.lock().unwrap().store.apply(resource).unwrap();
+        };
+        let status = |nodes: Value| {
+            let mut state = shared.store.lock().unwrap();
+            state
+                .store
+                .set_status("UpdatePlan/p", Some(json!({ "nodes": nodes })))
+                .unwrap();
+        };
+        apply(&labelled("a"));
+        apply(plan);
+        assert!(!still_its_turn(&shared, "turn-c"), "no plan says it is updating yet");
+        status(json!({ "turn-c": "updating" }));
+        assert!(still_its_turn(&shared, "turn-c"));
+        // Relabelled out of the selector while it fetches: its plan no longer selects it.
+        apply(&labelled("b"));
+        assert!(!still_its_turn(&shared, "turn-c"));
+        // Back in it, but its plan has let it go.
+        apply(&labelled("a"));
+        status(json!({ "turn-c": "done" }));
+        assert!(!still_its_turn(&shared, "turn-c"));
     }
 
     #[test]

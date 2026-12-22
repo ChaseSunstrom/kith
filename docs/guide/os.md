@@ -568,8 +568,9 @@ update is held to the floor too when the image holds release keys; with none, a 
 newer or older, on the word of whoever is at the machine.
 
 **The order.** The node that leads picks who goes next: nodes that do not vote on the store
-first, `maxUnavailable` at a time; then the voters, one at a time, each only while every other
-voter is up, and itself last. A node whose turn it is fetches the file, writes its other slot
+first, `maxUnavailable` at a time; then the voters, one at a time across every UpdatePlan (a
+voter another plan has updating or draining is waited for), each only while every other voter
+is up, and itself last. A node whose turn it is fetches the file, writes its other slot
 and restarts. Every node says what it runs in its Node's status (`os.version`, `os.slot`); the
 plan's status says where the rollout is:
 
