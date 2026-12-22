@@ -3010,7 +3010,8 @@ fn status_summary(resource: &Resource) -> String {
                     ""
                 };
                 let serves = serves_summary(status);
-                format!("{state} at {}{mesh}{serves}", clean(address))
+                let why = unschedulable_text(&resource.spec).map(|why| format!("; {why}")).unwrap_or_default();
+                format!("{state} at {}{mesh}{serves}{why}", clean(address))
             }
             (Some(state), _, Some(address)) => format!("{state} at {}", clean(address)),
             // An encrypted Volume that is not open says why (T-1030).
@@ -3020,6 +3021,64 @@ fn status_summary(resource: &Resource) -> String {
             (Some(state), ..) | (None, _, Some(state)) => clean(state),
             _ => String::new(),
         },
+    }
+}
+
+/// Why a Node takes no workloads, from its taints: the update's cordon and the drain, each put on by
+/// an update plan (named), by an operator (`owner`), or with no stamp at all, which no plan's end
+/// lifts (an operator does that by hand). `None` when it takes them.
+fn unschedulable_text(spec: &serde_json::Value) -> Option<String> {
+    let said: Vec<String> = spec["taints"]
+        .as_array()?
+        .iter()
+        .filter_map(|taint| {
+            let what = match taint["key"].as_str()? {
+                "kith.dev/update" => "update cordon",
+                "kith.dev/drain" => "drain",
+                _ => return None,
+            };
+            let value = taint["value"].as_str().unwrap_or_default();
+            let owner = value == "owner" || value.starts_with("owner;");
+            let plan = value.strip_prefix("owner;").unwrap_or(value).strip_prefix("plan:");
+            Some(match (plan, owner) {
+                (Some(plan), _) => format!("{what} of update plan {plan}"),
+                (None, true) => format!("{what} by an operator"),
+                (None, false) => format!("{what}, unstamped: no plan's end lifts it"),
+            })
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("unschedulable: {}", said.join("; ")))
+}
+
+#[cfg(test)]
+mod unschedulable_tests {
+    use super::unschedulable_text;
+    use serde_json::json;
+
+    #[test]
+    fn get_node_says_why_a_node_is_unschedulable_by_plan_operator_or_unstamped() {
+        let by_plan = json!({ "taints": [{ "key": "kith.dev/update", "effect": "noSchedule", "value": "plan:web" }] });
+        assert_eq!(
+            unschedulable_text(&by_plan).as_deref(),
+            Some("unschedulable: update cordon of update plan web")
+        );
+        // An operator cordoned it first, then the update drained it: the drain is the plan's, the cordon the operator's.
+        let both = json!({ "taints": [
+            { "key": "kith.dev/update", "effect": "noSchedule", "value": "owner;plan:web" },
+            { "key": "kith.dev/drain", "effect": "noExecute", "value": "owner" },
+        ] });
+        assert_eq!(
+            unschedulable_text(&both).as_deref(),
+            Some("unschedulable: update cordon of update plan web; drain by an operator")
+        );
+        // The n21 case: an update cordon with no plan stamp, and a drain an operator put on.
+        let unstamped = json!({ "taints": [{ "key": "kith.dev/update", "effect": "noSchedule" }] });
+        assert_eq!(
+            unschedulable_text(&unstamped).as_deref(),
+            Some("unschedulable: update cordon, unstamped: no plan's end lifts it")
+        );
+        assert_eq!(unschedulable_text(&json!({ "taints": [] })), None);
+        assert_eq!(unschedulable_text(&json!({ "taints": [{ "key": "example.com/other" }] })), None);
     }
 }
 
