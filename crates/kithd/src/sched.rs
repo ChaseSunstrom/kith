@@ -1956,7 +1956,7 @@ spec: {}
 apiVersion: kith.dev/v1
 kind: Workload
 metadata: { name: sealed }
-spec: { template: { confidential: true, vms: [{ name: vm, firmware: /fw, memory: 1Gi }] } }
+spec: { template: { confidential: true, vms: [{ name: vm, firmware: /fw, disks: [{ path: /d.raw }], memory: 1Gi }] } }
 ";
         let there = |_: &str| (Some((4.0, 8e9)), None);
         let grace = Duration::from_secs(300);

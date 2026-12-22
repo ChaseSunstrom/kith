@@ -250,8 +250,6 @@ fn hook_run(resource: &Resource) -> Option<String> {
 /// Where each unit started is written down for the next kithd ([`kith_runtime::Runtime::record`]).
 pub const UNITS: &str = "/run/kith/units";
 
-/// What a unit was started as: what `differs` compares, hashed (its values hold secrets). A
-/// kithd started again takes back a running unit only if its slot's mark is the same.
 /// What a pass takes of the unit wanted now (`new`) into the slot (`slot`) that is the same unit: nothing is
 /// started over for these. `incoming` is one of them: the switch that makes a streamed-in replica the replica's own
 /// ends its incoming state, and a slot that kept it would start the machine over as an incoming one at its next
@@ -260,6 +258,8 @@ fn refreshed(slot: &mut Slot, new: &Slot) {
     (slot.revision, slot.init, slot.after, slot.incoming) = (new.revision, new.init, new.after, new.incoming);
 }
 
+/// What a unit was started as: what `differs` compares, hashed (its values hold secrets). A
+/// kithd started again takes back a running unit only if its slot's mark is the same.
 fn mark(slot: &Slot) -> String {
     use sha2::Digest;
     let what = format!(
@@ -2692,6 +2692,15 @@ impl Controller {
             if let Some(dir) = waiting().filter(|_| running && matches!(slot.run, Run::Exec(_))) {
                 tokio::spawn(crate::vm_migrate::cutover(dir));
             }
+            // One that waits to be streamed into says `listening`, which the source's driver starts on (T-1270):
+            // each pass till the record has it (a word with no leader to take it is lost).
+            let waits = slot.incoming && slot.handle.is_some() && slot.state == "running" && !slot.leaving;
+            if waits && crate::vm_migrate::phase_of(shared, &slot.owner, slot.replica).as_deref() == Some("asked") {
+                let (said, key, replica) = (shared.clone(), slot.owner.clone(), slot.replica);
+                tokio::spawn(
+                    async move { crate::vm_migrate::say_phase(&said, &key, replica, "listening", None).await },
+                );
+            }
             // And one a move streamed out of here is paused till the switch: where that does not come, it runs on.
             let leaving = || crate::vm_migrate::leaving_dir(&state, &slot.owner, slot.replica);
             if let Some(dir) = leaving().filter(|_| running && matches!(slot.run, Run::Exec(_))) {
@@ -3077,14 +3086,6 @@ impl Controller {
                             }
                             _ => None,
                         };
-                        // (T-1270: a target's incoming replica is running, so it says `listening`; the source's
-                        // driver starts on that. Said by this node, which the record names as its target.)
-                        if slot.incoming {
-                            let (said, key, replica) = (shared.clone(), slot.owner.clone(), slot.replica);
-                            tokio::spawn(async move {
-                                crate::vm_migrate::say_phase(&said, &key, replica, "listening", None).await
-                            });
-                        }
                         // Why it was replaced for what it wrote stays said while it runs again, once.
                         let replaced = std::mem::take(&mut slot.replaced);
                         let replaced = slot

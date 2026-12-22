@@ -779,7 +779,7 @@ pub(crate) async fn drive_out(shared: Arc<Shared>, key: String, replica: u32) {
 const SAY_AGAIN: Duration = Duration::from_secs(2);
 
 /// How far this node's store says the move of a replica is.
-fn phase_of(shared: &Shared, key: &str, replica: u32) -> Option<String> {
+pub(crate) fn phase_of(shared: &Shared, key: &str, replica: u32) -> Option<String> {
     let state = shared.store.lock().expect("a handler panicked holding the store");
     let status = state.store.get(key)?.status.as_ref()?;
     status[RECORDS][replica.to_string()]["phase"].as_str().map(String::from)
@@ -1074,7 +1074,9 @@ pub(crate) fn drained(
         let lately = record["at"]
             .as_u64()
             .is_some_and(|at| now.saturating_sub(at) <= 2 * Pace::LIVE.cap.as_secs());
-        if is_open(record) || lately || !draining(from) || !ready(from) {
+        // (One that arrived is on its way to its new node in this very pass: not asked for again.)
+        let arrived = status[RECORDS][replica]["phase"] == "completed";
+        if arrived || is_open(record) || lately || !draining(from) || !ready(from) {
             continue;
         }
         // (Another node will do where that one cannot take it as it runs: one with this one's processor.)
@@ -2180,7 +2182,7 @@ spec:
         assert!(refused(&there, "b").contains("node b does not say what QEMU it has"));
         says(&mut there, "Node/a", json!({}));
         assert!(refused(&there, "b").contains("node a does not say what processor it has"));
-        let sealed = "\n    confidential: true\n    vms: [{ name: machine, firmware: /fw, memory: 1Gi }]\n";
+        let sealed = "\n    confidential: true\n    vms: [{ name: machine, firmware: /fw, disks: [{ path: /d.raw }], memory: 1Gi }]\n";
         let sealed = VM.split("\n    vms:").next().unwrap().to_string() + sealed;
         assert!(refused(&store(NODES, &sealed), "b").contains("confidential"));
         let mut before = Store::default();
