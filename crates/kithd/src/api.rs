@@ -2923,7 +2923,9 @@ spec: {}
                 );
                 let mut plain = batch;
                 for list in ["containers", "vms"] {
-                    if let Some(unit) = plain[0].spec["template"][list].get_mut(0) {
+                    // (`get_mut`: an index would put in the list that is not there.)
+                    if let Some(units) = plain[0].spec["template"].get_mut(list) {
+                        let unit = &mut units[0];
                         unit["ports"][0]["protocol"] = "tcp".into();
                     }
                 }
