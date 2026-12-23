@@ -294,6 +294,10 @@ no name on the state disk, and gives root the file with what the OSRelease says 
 nothing of who fetched it. It looks at the release's key (given, kept, or the image's), at the floor, and at
 the signature and the version in the header, and then at each piece's hash as it writes it: a file changed
 meanwhile is a damaged update. It never takes the first key it sees on trust, as one process does.
+What it reads of its own beside the serving part's files (the keys kept, before and waiting, the floor, the
+note of a try, the header of each slot) has its name from before that part runs, and is emptied and never
+removed while it does: whose a file is would not say who put it at a free name, for a container that is the
+node's root owns its log, which the serving part may move.
 It names what it writes itself: the slot by the one that runs, the boot entry by the next number on the ESP.
 The floor rises, and handed-over keys are taken, only when the root part finds its own slot marked good. There is no
 `Reboot`: on kith OS the machine restarts when the serving part ends well, which it always could do.

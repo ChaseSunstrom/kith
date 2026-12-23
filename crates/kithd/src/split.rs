@@ -417,8 +417,30 @@ pub fn kithds(name: &str) -> bool {
 }
 
 /// The files right under the state directory that root's part reads and trusts, and may have none of
-/// (`update.rs`): each with what says as much as none. They are made too, so that the names are taken.
-const SAY_NOTHING: [(&str, &str); 2] = [("os-release-keys", "# none kept yet\n"), ("os-release-floor", "0\n")];
+/// (`update.rs`, `os.rs`): each with what says as much as none. They are made too, so that the names are taken,
+/// and stay taken for as long as a serving part runs ([`let_go`]): whose a file is says nothing there of who put
+/// it at its name, for a container that is the node's root writes its log, which the serving part may move.
+const SAY_NOTHING: [(&str, &str); 7] = [
+    ("os-release-keys", "# none kept yet\n"),
+    ("os-release-keys.next", "# none waits\n"),
+    ("os-release-keys.before", "# none before\n"),
+    ("os-release-floor", "0\n"),
+    ("os-release-signed-a", "none kept yet\n"),
+    ("os-release-signed-b", "none kept yet\n"),
+    ("os-update.json", "{}\n"),
+];
+
+/// What root's own file at `path` says is over: it is removed; or, where the serving part could take its name
+/// then, it stays and says as much as none does.
+pub fn let_go(path: &Path) -> std::io::Result<()> {
+    let nothing = SAY_NOTHING
+        .iter()
+        .find(|(name, _)| path.file_name().and_then(|its| its.to_str()) == Some(*name));
+    match nothing {
+        Some((_, nothing)) if beside_others(path) => crate::pki::write_whole(path, nothing.as_bytes()),
+        _ => std::fs::remove_file(path),
+    }
+}
 
 /// Whether a file is root's own (kithd's, where it is not root): nobody else can have written what is in
 /// it. Who made it is not enough to ask: the serving part may move or link into a directory of its own what
@@ -440,12 +462,17 @@ pub fn planted(path: &Path) -> bool {
     beside_others(path) && std::fs::symlink_metadata(path).is_ok_and(|meta| !roots_own(&meta))
 }
 
-/// The text of root's own file at `path`, a secret of its own: an error for one that is [`planted`], or that
-/// has another name. What is asked is the file that is read, and no link is followed to it.
+/// The text of root's own file at `path`: [`open_own`].
 pub fn read_own(path: &Path) -> std::io::Result<String> {
+    open_own(path).and_then(std::io::read_to_string)
+}
+
+/// Root's own file at `path`, to read: an error for one that is [`planted`], or that has another name. What is
+/// asked is the file that is read, and no link is followed to it.
+pub fn open_own(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     if !beside_others(path) {
-        return std::fs::read_to_string(path);
+        return File::open(path);
     }
     let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
     let file = std::fs::OpenOptions::new()
@@ -454,7 +481,7 @@ pub fn read_own(path: &Path) -> std::io::Result<String> {
         .open(path)?;
     let meta = file.metadata()?;
     match roots_own(&meta) && meta.nlink() == 1 {
-        true => std::io::read_to_string(file),
+        true => Ok(file),
         false => Err(std::io::Error::other(format!(
             "{} is not root's alone (root's own, for nobody else to write, with no other name): kithd's serving part may have put it there. `find {} -samefile {}` lists its names. If it is this node's, put a copy that root made in its place; else take it away",
             path.display(),
@@ -2269,9 +2296,17 @@ mod tests {
         assert!(keys.is_file() && floor.is_file());
         assert_eq!(crate::update::keys_in(&keys), Ok(Vec::new()));
         assert_eq!(crate::update::above(&floor, "0.1"), Ok(()));
+        // Each of root's names is taken for as long as a serving part runs, and what was at one going frees none:
+        // it could put there what looks like root's own, a container's log.
+        for (name, nothing) in SAY_NOTHING {
+            std::fs::write(dir.join(name), "says something").unwrap();
+            let_go(&dir.join(name)).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), nothing, "{name}");
+        }
+        assert!(crate::os::kept_signed(&dir, 'a').is_err() && crate::os::kept_signed(&dir, 'b').is_err());
         // One process again: as it was. And what says something stays, either way.
         settle_with(&dir, None, &owners).unwrap();
-        assert!(!keys.exists() && !floor.exists());
+        assert!(SAY_NOTHING.iter().all(|(name, _)| !dir.join(name).exists()));
         std::fs::write(&floor, "1.9\n").unwrap();
         for to in [Some(SERVING_ID), None] {
             settle_with(&dir, to, &owners).unwrap();

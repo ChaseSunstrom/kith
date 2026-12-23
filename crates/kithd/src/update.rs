@@ -1288,7 +1288,12 @@ impl Tried {
     // Keep the attempt until the plan has settled it. The old "updating"
     // status may outlive a change of selector during a download.
     fn cancel(&mut self, state: &Path, disarmed: Result<(), String>) -> std::io::Result<()> {
-        self.why = "its turn ended before the restart".into();
+        self.call_off(state, "its turn ended before the restart", disarmed)
+    }
+
+    /// For `why` it is not started, where the entry that would start it was taken away (`disarmed`).
+    fn call_off(&mut self, state: &Path, why: &str, disarmed: Result<(), String>) -> std::io::Result<()> {
+        self.why = why.into();
         if let Err(why) = disarmed {
             self.why
                 .push_str(&format!(", the boot entry may still be armed: {why}"));
@@ -1307,15 +1312,14 @@ fn tried(state: &Path) -> PathBuf {
 
 /// The note of what was tried, if there is one. (Not one that a serving part of kithd's put there.)
 fn noted(state: &Path) -> Option<Tried> {
-    let file = tried(state);
-    let text = (!crate::split::planted(&file)).then(|| std::fs::read(&file).ok())??;
-    serde_json::from_slice(&text).ok()
+    let text = crate::split::read_own(&tried(state)).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// Forget the update that was tried: the note is removed, and the directory written out,
 /// so a power cut does not bring it back (a stale "failed" in the node's status).
 fn forget(state: &Path) -> std::io::Result<()> {
-    std::fs::remove_file(tried(state))?;
+    crate::split::let_go(&tried(state))?;
     std::fs::File::open(state)?.sync_all()
 }
 
@@ -1593,15 +1597,11 @@ impl Keys {
         self.kept.with_extension("next")
     }
 
-    /// What waits there: none where there is nothing. What a serving part of kithd's put there is not taken, or
-    /// it would choose whose releases this node takes: it is removed.
+    /// What waits there: none where there is nothing. What a serving part of kithd's put there would choose whose
+    /// releases this node takes: the name is never free for it (`split::let_go`), and what is read is one file,
+    /// looked at once it is open.
     fn waiting(&self) -> std::io::Result<Option<String>> {
-        let next = self.next();
-        if crate::split::planted(&next) {
-            eprintln!("kithd: {}: not root's own: removed", next.display());
-            std::fs::remove_file(&next)?;
-        }
-        match std::fs::read_to_string(&next) {
+        match crate::split::read_own(&self.next()) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             waiting => waiting.map(Some),
         }
@@ -1677,7 +1677,7 @@ impl Keys {
         }
         match handed {
             Some(text) => crate::pki::write_whole(&next, text.as_bytes()).map_err(failed),
-            None => match std::fs::remove_file(&next) {
+            None => match crate::split::let_go(&next) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
                 _ => Ok(()),
             },
@@ -1706,7 +1706,7 @@ impl Keys {
             }
             crate::pki::write_whole(&self.kept, next.as_bytes()).map_err(failed)?;
         }
-        std::fs::remove_file(self.next()).map_err(failed)?;
+        crate::split::let_go(&self.next()).map_err(failed)?;
         Ok(true)
     }
 }
@@ -2365,7 +2365,8 @@ pub async fn node(
                     return;
                 }
                 Err(why) => {
-                    if wait_for_slot(&state, &why).await {
+                    // (The note of it is the root part's where that is another process, and gone.)
+                    if matches!(side, Side::Here(_)) && wait_for_slot(&state, &why).await {
                         continue;
                     }
                     eprintln!("kithd: no update to kith OS {wanted}: {why}");

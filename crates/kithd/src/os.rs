@@ -769,10 +769,10 @@ pub fn keep_signed(
 /// What [`keep_signed`] kept for `slot`: the signature, the key, and the header block.
 pub fn kept_signed(state: &Path, slot: char) -> Result<(String, String, Vec<u8>), String> {
     let file = state.join(format!("os-release-signed-{slot}"));
-    if crate::split::planted(&file) {
-        return Err(format!("the release header kept for slot {slot} is not root's own"));
-    }
-    let bytes = std::fs::read(&file).map_err(|e| format!("no release header is kept for slot {slot} ({e})"))?;
+    let mut bytes = Vec::new();
+    crate::split::open_own(&file)
+        .and_then(|mut file| file.read_to_end(&mut bytes))
+        .map_err(|e| format!("no release header is kept for slot {slot} ({e})"))?;
     let text = |line: Option<&[u8]>| line.and_then(|line| std::str::from_utf8(line).ok()).map(str::to_string);
     let mut parts = bytes.splitn(3, |byte| *byte == b'\n');
     match (text(parts.next()), text(parts.next()), parts.next()) {
