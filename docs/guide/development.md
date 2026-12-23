@@ -45,13 +45,6 @@ python3 ci/bench.py              # the plan's numbers for one node: cached start
 python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why
 ```
 
-A plain `cargo test` leaves the opt-in tests out, and GitHub's CI does not run them, so
-`python3 ci/e2e.py` is part of every full check before a merge. It names each test that could not run on
-your machine (`SKIPPED target: test: why`) and fails when one fails or when the README's first run was
-skipped. Before a release, run `python3 ci/e2e.py --release`: the upgrade tests must then run too. Each
-stands an older kithd beside today's, built once from its commit and kept in `~/.cache/kith/older`: the last
-release's by its tag (`--older REV` names another; while no release has a tag, `UNRELEASED` in the script does).
-
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
 that is not pushed:
 `KITH_REMOTE=ADDR KITH_REMOTE_CREDS=DIR sh ci/remote.sh --fan [COMMIT|--tree [CARGO TEST ARGS]]`
@@ -315,6 +308,13 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
   `selector`, leave the node the pod runs on for last. Not run on a cluster here.
 
 ### Testing on several nodes
+
+A plain `cargo test` leaves the opt-in tests out, and GitHub's CI does not run them, so
+`python3 ci/e2e.py` is part of every full check before a merge. It names each test that could not run on
+your machine (`SKIPPED target: test: why`) and fails when one fails or when the README's first run was
+skipped. Before a release, run `python3 ci/e2e.py --release`: the upgrade tests must then run too. Each
+stands an older kithd beside today's, built once from its commit and kept in `~/.cache/kith/older`: the last
+release's by its tag (`--older REV` names another; while no release has a tag, `UNRELEASED` in the script does).
 
 ```sh
 KITH_E2E=1 cargo test -q -p kithd --test cluster rig_   # 3 nodes: one behind a NAT, a partition, a heal
