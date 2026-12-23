@@ -1128,6 +1128,8 @@ where
     };
     let mut log = Log::open(&dir.join("log.redb"))?;
     let machine = Machine::open(dir, changed, check)?;
+    log.until_saved(&machine);
+    let kept = machine.kept.clone();
     let mut forgotten = machine.forgot.subscribe();
     let state = machine.state.clone();
     // The snapshot may have a forget in it (or have cut a key from before) whose log this
@@ -1144,9 +1146,25 @@ where
         });
         left.map(|key| (index, key))
     };
+    let ends = state.lock().expect("nothing runs on it yet").index();
+    let gone = log
+        .last_purged()
+        .map_err(|e| format!("reading the log in {}: {e}", dir.display()))?;
+    if let Some(gone) = gone.filter(|gone| gone.index > ends) {
+        return Err(format!(
+            "{}: the store saved here ends at entry {ends}, and its log begins after entry {}: this node stopped while \
+             it took over a snapshot, before kithd kept the log until that was saved. What is missing is not on this \
+             machine, so it does not start. The other control nodes have it: see `If a node says that its log begins \
+             after its store ends` in the guide (docs/guide/cluster.md)",
+            dir.display(),
+            gone.index
+        ));
+    }
     let config = Arc::new(settings().validate().map_err(|e| format!("raft settings: {e}"))?);
     let raft = Raft::new(id, config, network, log.clone(), machine).await;
     let raft = raft.map_err(|e| format!("starting the store in {}: {e}", dir.display()))?;
+    kept.send_modify(|kept| kept.running = true);
+    drop(kept);
     let scrubbing = raft.clone();
     // (Ends when Raft drops the machine, which holds the sender.)
     tokio::spawn(async move {

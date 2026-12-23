@@ -1,6 +1,7 @@
 //! The Raft log, the vote and the committed index, in one redb file.
 
 use crate::TypeConfig;
+use crate::machine::Kept;
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
 use openraft::{AnyError, Entry, LogId, OptionalSend, RaftLogReader, StorageError, StorageIOError, Vote};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -11,6 +12,7 @@ use std::fmt::Debug;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Entries by index, as JSON.
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
@@ -56,6 +58,8 @@ fn writing(e: impl std::fmt::Display) -> Failed {
 #[derive(Clone)]
 pub struct Log {
     db: Arc<Database>,
+    /// How far the snapshot file goes, where there is one ([`Log::until_saved`]).
+    kept: Option<watch::Receiver<Kept>>,
 }
 
 /// Two entries that are not in one log: the one a message names, and one that is committed in this.
@@ -111,7 +115,10 @@ impl Log {
             Ok(format)
         })();
         crate::known(stamped.map_err(|e: String| failed(&e))?, path)?;
-        Ok(Log { db: Arc::new(db) })
+        Ok(Log {
+            db: Arc::new(db),
+            kept: None,
+        })
     }
 
     fn meta<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, Failed> {
@@ -403,7 +410,43 @@ impl RaftLogStorage<TypeConfig> for Log {
         })
     }
 
+    /// openraft asks for this as soon as it has begun to install a snapshot. A node that stopped before that was
+    /// saved had neither the snapshot nor the entries, and never started again. So this waits until it is. (Nobody
+    /// waits longer for it: openraft holds back all it answers until the snapshot is installed.) Where it was not
+    /// installed this is an error, which stops openraft, and the log is as it was.
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), Failed> {
+        if let Some(kept) = &mut self.kept {
+            let covers = |kept: &Kept| kept.upto >= Some(log_id.index);
+            let done = kept.wait_for(|kept| covers(kept) || !kept.running || kept.failed.is_some());
+            let why = match done.await {
+                Ok(kept) if covers(&kept) => None,
+                Ok(kept) => Some(
+                    kept.failed
+                        .clone()
+                        .unwrap_or_else(|| "no snapshot is being made".into()),
+                ),
+                Err(_) => Some("the store was closed".into()),
+            };
+            if let Some(why) = why {
+                return Err(writing(format!("the snapshot that covers the log is not saved: {why}")));
+            }
+        }
+        self.drop_upto(log_id)
+    }
+}
+
+impl Log {
+    /// From now on no entry is dropped before `machine` has saved a snapshot that covers it.
+    pub fn until_saved(&mut self, machine: &crate::Machine) {
+        self.kept = Some(machine.kept.subscribe());
+    }
+
+    /// The last entry that was dropped.
+    pub(crate) fn last_purged(&self) -> Result<Option<LogId<u64>>, Failed> {
+        self.meta("purged")
+    }
+
+    fn drop_upto(&self, log_id: LogId<u64>) -> Result<(), Failed> {
         let purged = serde_json::to_vec(&log_id).map_err(writing)?;
         self.write(|txn| {
             // In one transaction: a crash never leaves entries gone that `purged` does not cover.

@@ -287,6 +287,16 @@ fn read(bytes: &[u8], file: &Path) -> Result<Saved, String> {
     serde_json::from_slice(bytes).map_err(reading)
 }
 
+/// How far the snapshot file goes, or why no more is to come: what the log waits for before it drops what a
+/// snapshot covers ([`crate::Log::until_saved`]).
+#[derive(Default)]
+pub(crate) struct Kept {
+    pub upto: Option<u64>,
+    pub failed: Option<String>,
+    /// Raft runs: a snapshot may be on its way.
+    pub running: bool,
+}
+
 #[derive(Clone)]
 pub struct Machine {
     pub state: Arc<Mutex<State>>,
@@ -294,6 +304,7 @@ pub struct Machine {
     /// How far the snapshot file goes. Held while it is written: Raft may build one
     /// snapshot while it installs another, and the older must not replace the newer.
     saved: Arc<Mutex<Option<LogId<u64>>>>,
+    pub(crate) kept: Arc<tokio::sync::watch::Sender<Kept>>,
     /// Called after each batch of entries is applied, with the keys the batch changed (what
     /// [`State::touched`] keeps); `None` when it replaced the store, or Raft cannot say which keys.
     changed: Arc<dyn Fn(Option<Vec<String>>) + Send + Sync>,
@@ -325,6 +336,11 @@ impl Machine {
         state.forget();
         let machine = Machine {
             saved: Arc::new(Mutex::new(state.applied)),
+            kept: Arc::new(tokio::sync::watch::Sender::new(Kept {
+                upto: state.applied.map(|id| id.index),
+                failed: None,
+                running: false,
+            })),
             state: Arc::new(Mutex::new(state)),
             file,
             changed,
@@ -366,6 +382,7 @@ impl Machine {
         })();
         written.map_err(|e| failed(&e))?;
         *on_disk = saved.meta.last_log_id;
+        self.kept.send_modify(|kept| kept.upto = on_disk.map(|id| id.index));
         Ok(())
     }
 
@@ -505,10 +522,32 @@ impl RaftStateMachine<TypeConfig> for Machine {
         meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), Failed> {
+        let installed = self.install(meta, snapshot.get_ref());
+        let why = match &installed {
+            Err(e) => Some(e.to_string()),
+            // (An older one than the file has is not written over it.)
+            Ok(()) if self.kept.borrow().upto < meta.last_log_id.map(|id| id.index) => {
+                Some("the file has another that ends before it".into())
+            }
+            Ok(()) => None,
+        };
+        if why.is_some() {
+            self.kept.send_modify(|kept| kept.failed = why);
+        }
+        installed
+    }
+
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, Failed> {
+        self.load()?.map(snapshot).transpose()
+    }
+}
+
+impl Machine {
+    fn install(&self, meta: &SnapshotMeta<u64, BasicNode>, snapshot: &[u8]) -> Result<(), Failed> {
         let failed = |e: serde_json::Error| -> Failed {
             StorageIOError::read_snapshot(Some(meta.signature()), AnyError::error(e)).into()
         };
-        let mut state: State = serde_json::from_slice(snapshot.get_ref()).map_err(failed)?;
+        let mut state: State = serde_json::from_slice(snapshot).map_err(failed)?;
         // A snapshot in a format this build does not read is refused, as opening a file is (the stamp
         // it would be saved with is derived from the store, so it is the one the store is in).
         if let Some(why) = newer_than(&state, &self.file, crate::FORMAT) {
@@ -542,10 +581,6 @@ impl RaftStateMachine<TypeConfig> for Machine {
         state.forget();
         (self.changed)(None);
         Ok(())
-    }
-
-    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, Failed> {
-        self.load()?.map(snapshot).transpose()
     }
 }
 
