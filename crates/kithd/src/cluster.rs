@@ -253,17 +253,26 @@ pub struct Connection {
     guest: Option<(Slot, Timer)>,
     /// A node's: when the certificate it began with ends, or is as old as one may be; [`LATE_LINK`] where it
     /// was so from the start. It calls again, with its next one, or as one that is out of its time
-    /// ([`late`]): held open, a connection (a stream on it) would outlast it.
-    until: Option<Timer>,
+    /// ([`late`]): held open, a connection (a stream on it) would outlast it. One for who reads and one for
+    /// who writes ([`Side`]): they may be two tasks, and a timer wakes the last that asked it alone.
+    until: Option<[Timer; 2]>,
     comparison: Option<Arc<ComparisonDeadline>>,
+}
+
+/// Which half of a connection asks.
+#[derive(Clone, Copy)]
+enum Side {
+    Read,
+    Write,
 }
 
 impl Connection {
     /// An error once a guest has outstayed its time, or a node's certificate has ended. And a node has
     /// a time limit while the transport holds a comparison, even if it is still making slow progress.
-    fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
+    fn check(&mut self, side: Side, cx: &mut Context<'_>) -> std::io::Result<()> {
         let guest = self.guest.as_mut().map(|(_, deadline)| deadline);
-        let mut deadlines = guest.into_iter().chain(self.until.as_mut());
+        let until = self.until.as_mut().map(|both| &mut both[side as usize]);
+        let mut deadlines = guest.into_iter().chain(until);
         let late = deadlines.any(|deadline| deadline.as_mut().poll(cx).is_ready());
         if late || self.comparison.as_ref().is_some_and(|timer| timer.expired(cx)) {
             Err(std::io::ErrorKind::TimedOut.into())
@@ -275,14 +284,14 @@ impl Connection {
 
 impl AsyncRead for Connection {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        self.check(cx)?;
+        self.check(Side::Read, cx)?;
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
 impl AsyncWrite for Connection {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        self.check(cx)?;
+        self.check(Side::Write, cx)?;
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
@@ -297,12 +306,12 @@ impl AsyncWrite for Connection {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        self.check(cx)?;
+        self.check(Side::Write, cx)?;
         Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.check(cx)?;
+        self.check(Side::Write, cx)?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
@@ -604,7 +613,7 @@ fn listen_pools(
                         .then(|| (slot, Box::pin(tokio::time::sleep(GUEST_TIME))));
                     let cert = stream.get_ref().1.peer_certificates().and_then(|certs| certs.first());
                     let until = lasts(subject.as_ref(), cert, kith_api::store::now(), late);
-                    let until = until.map(|left| Box::pin(tokio::time::sleep(left)));
+                    let until = until.map(|left| [left; 2].map(|left| Box::pin(tokio::time::sleep(left))));
                     // (A voter's whose certificate is out of its time compares too.)
                     let comparison = matches!(&subject, Some(pki::Subject::Node(..) | pki::Subject::Late { .. }))
                         .then(|| Arc::new(ComparisonDeadline::default()));
@@ -5133,6 +5142,39 @@ spec: { role: session, subjects: [alice] }
             }
         });
         futures_util::future::join_all(streams).await;
+    }
+
+    /// The two halves of a stream are held by two tasks (a forwarded port): the one that waits for what never
+    /// comes is told of the end too, though the other asked last.
+    #[tokio::test]
+    async fn late_a_reader_that_waits_ends_with_the_certificate_though_the_writer_asked_last() {
+        use axum::serve::Listener;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ca = pki::Ca::create().unwrap();
+        let (me, b) = (node(&ca, "half-a"), node(&ca, "half-b"));
+        let b = made(&ca, &b, None, kith_api::store::now(), Duration::from_secs(5));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", tcp.local_addr().unwrap());
+        let mut listener = listen(tcp, pki::server_config(&me).unwrap()).unwrap();
+        let client = client_for(&b.ca, Some(pki::Live::new(&b).unwrap()), None).unwrap();
+        let asks = tokio::spawn(async move { client.get(url).send().await });
+        let (connection, _) = listener.accept().await;
+        let (mut reads, mut writes) = tokio::io::split(connection);
+        let reader = tokio::spawn(async move {
+            let mut buffer = [0; 1024];
+            while reads.read(&mut buffer).await? > 0 {}
+            Ok::<_, std::io::Error>(())
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // (An answer that never ends, so the other side hangs up on nothing.)
+        let begun = b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc";
+        writes.write_all(begun).await.unwrap();
+        writes.flush().await.unwrap();
+        let answer = asks.await.unwrap().unwrap();
+        let over = tokio::time::timeout(Duration::from_secs(12), reader).await;
+        let over = over.expect("the reader waits still").unwrap();
+        assert_eq!(over.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        drop((answer, writes));
     }
 
     /// (T-0731) Every kind of caller against every kind of route: a certificate out of its time counts only for
