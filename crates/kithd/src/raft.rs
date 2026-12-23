@@ -328,6 +328,21 @@ async fn agrees(
     Err((StatusCode::CONFLICT, why))
 }
 
+/// How far a message that says `commit` is committed, and whose own entries go to `end`, may move what is committed
+/// here, `ours`. By place, and only forward. openraft takes the lesser of the two as [`LogId`]s are ordered, by
+/// leader first: with an entry of a later term than what came after it (see [`fits`]) that is one behind `ours`, or
+/// one ahead of `end`. What is held back here comes with a later message.
+fn commits(
+    ours: Option<LogId<NodeId>>,
+    commit: Option<LogId<NodeId>>,
+    end: Option<LogId<NodeId>>,
+) -> Option<LogId<NodeId>> {
+    let (commit, end) = (commit?, end?);
+    let to = if end.index <= commit.index { end } else { commit };
+    let on = ours.is_none_or(|ours| to.index > ours.index && to > ours);
+    (on && to <= commit).then_some(to)
+}
+
 async fn append(
     State(shared): State<Arc<Shared>>,
     Json(mut rpc): Json<AppendEntriesRequest<TypeConfig>>,
@@ -348,7 +363,8 @@ async fn append(
         [rpc.prev_log_id].into_iter().chain(entries)
     };
     fits(&shared, &rpc.vote, rpc.leader_commit, positions())?;
-    agrees(&shared, &rpc.vote, positions().chain([rpc.leader_commit])).await?;
+    let committed = agrees(&shared, &rpc.vote, positions().chain([rpc.leader_commit])).await?;
+    rpc.leader_commit = commits(committed, rpc.leader_commit, positions().last().flatten());
     let mut missing = false;
     let mut repair = None;
     if payload {
@@ -2673,6 +2689,48 @@ fn membership_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_commits_as_far_as_it_reaches_and_never_back() {
+        let at = |term: u64, index: u64| Some(LogId::new(kith_store::openraft::CommittedLeaderId::new(term, 1), index));
+        // (An entry at 6 of a much later term than those after it.)
+        let past = at(1 << 62, 6);
+        for (what, ours, commit, end, to) in [
+            ("all of it", at(3, 5), at(3, 8), at(3, 8), at(3, 8)),
+            ("up to where it reaches", at(3, 5), at(3, 12), at(3, 8), at(3, 8)),
+            ("up to where the leader is", at(3, 5), at(3, 7), at(3, 9), at(3, 7)),
+            ("the first", None, at(3, 7), at(3, 9), at(3, 7)),
+            ("nothing new", at(3, 8), at(3, 8), at(3, 8), None),
+            ("a new leader that is behind", at(3, 8), at(3, 6), at(4, 9), None),
+            ("it says nothing", at(3, 5), None, at(3, 8), None),
+            ("it reaches nothing", at(3, 5), at(3, 8), None, None),
+            ("back to the entry", at(3, 8), past, past, None),
+            (
+                "back to it, by where it reaches",
+                at(3, 8),
+                at((1 << 62) + 1, 12),
+                past,
+                None,
+            ),
+            (
+                "past the end of a log that ends with it",
+                at(3, 5),
+                at(3, 12),
+                past,
+                None,
+            ),
+            ("on from it, of an earlier term", past, at(3, 9), at(3, 9), None),
+            (
+                "on from it, of a later",
+                past,
+                at((1 << 62) + 1, 9),
+                at((1 << 62) + 1, 9),
+                at((1 << 62) + 1, 9),
+            ),
+        ] {
+            assert_eq!(commits(ours, commit, end), to, "{what}");
+        }
+    }
 
     /// A refusal that says no words still says its status, and a 5xx says to look before it is tried
     /// again (the leader may have made the change).

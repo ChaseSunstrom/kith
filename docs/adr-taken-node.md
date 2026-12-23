@@ -459,7 +459,8 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   committed, a heartbeat's too, before openraft answers: that takes such a place for held without comparing, and
   a snapshot of a later leader for newer wherever it ends. Entries are in one order, by place and by leader, so
   one ahead of what is committed, or purged, is told as well where it is out of that order. The very entry this
-  node's log holds is let through before that: it may be one of a later term from before the update. So no
+  node's log holds is let through before that: it may be one of a later term from before the update. How far a
+  message commits is worked out by place, and only forward, so such an entry takes nothing back. So no
   leader commits a write on the word of a voter that does not hold it, no voter goes back behind what it
   applied, which stopped it, and the log says why nothing goes on. It cannot take back what the taken leader
   itself told both was committed. Where the entry is purged into the snapshot already, is not the last one

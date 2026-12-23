@@ -421,6 +421,119 @@ mod tests {
         assert!(voters.go_on("after").await);
     }
 
+    /// Two that hold an entry of a much later term than its leader's, not committed, as they could take it before that
+    /// was refused.
+    async fn holding(tag: &str) -> (Voters, LogId<NodeId>) {
+        let voters = voters(tag).await;
+        let prev = voters.agreed().await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let past = LogId::new(CommittedLeaderId::new(1 << 62, id), prev.index + 1);
+        for (shared, _) in &voters.nodes {
+            let mut told = append(Vote::new_committed(term, id));
+            told.prev_log_id = Some(prev);
+            told.entries = vec![Entry {
+                log_id: past,
+                payload: EntryPayload::Blank,
+            }];
+            shared.raft.append_entries(told).await.unwrap();
+        }
+        (voters, past)
+    }
+
+    /// Has `shared` lead, however many elections that takes.
+    async fn lead(shared: &Arc<Shared>) {
+        let since = Instant::now();
+        loop {
+            let metrics = shared.raft.metrics().borrow().clone();
+            if metrics.current_leader == Some(metrics.id) {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "it does not lead: {metrics:?}"
+            );
+            shared.raft.trigger().elect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn committed(shared: &Arc<Shared>) -> LogId<NodeId> {
+        shared
+            .raft
+            .with_raft_state(|raft| raft.committed)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// It is let through as a position, but it never moves what is committed: a leader of a later term yet may say
+    /// that it is, and openraft would go back to it.
+    #[tokio::test]
+    async fn such_an_entry_does_not_take_back_what_is_committed_after_it() {
+        // (As above: a build with debug assertions stops at such an entry.)
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let (voters, past) = holding("term-back").await;
+        assert!(voters.go_on("after").await);
+        let ends = voters.agreed().await;
+        let (term, id) = ((1 << 62) + 1, voters.id());
+        let at = |term: u64, index: u64| LogId::new(CommittedLeaderId::new(term, id), index);
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            for (what, prev, commit, taken) in [
+                ("it is committed", past, past, true),
+                ("a later one is", past, at(term, ends.index + 5), true),
+                ("one ahead of an earlier leader is", ends, at(1, ends.index + 5), false),
+            ] {
+                let mut beat = append(Vote::new_committed(term, id));
+                (beat.prev_log_id, beat.leader_commit) = (Some(prev), Some(commit));
+                let (code, said) = voters.send(n, "append", json!(beat)).await;
+                assert_eq!(code, if taken { 200 } else { 409 }, "{what}: {said}");
+                assert_eq!((committed(shared).await, applied(shared)), (ends, ends), "{what}");
+                assert_eq!(end(shared).await, ends, "{what}");
+            }
+        }
+        assert!(voters.go_on("later").await);
+    }
+
+    /// One voter was told that the entry is committed, and the other went on after it. The first may lead next: its
+    /// own commit still stands at the entry then. Or the other does, whose commit is out of order for the first.
+    #[tokio::test]
+    async fn a_leader_whose_commit_stands_at_such_an_entry_gets_going() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        for leads in [0, 1] {
+            let (voters, past) = holding(&format!("term-stands-{leads}")).await;
+            let term = voters.term(0).max(voters.term(1)) + 1;
+            let id = voters.id();
+            let after = LogId::new(CommittedLeaderId::new(term, id), past.index + 1);
+            for (n, commit) in [(0, past), (1, after)] {
+                let shared = &voters.nodes[n].0;
+                let mut told = append(Vote::new_committed(term, id));
+                told.prev_log_id = Some(past);
+                // (`y` is not told so before it has what comes after: openraft would commit past its log's end.)
+                told.leader_commit = (commit == past).then_some(past);
+                shared.raft.append_entries(told.clone()).await.unwrap();
+                told.leader_commit = Some(commit);
+                told.entries = vec![Entry {
+                    log_id: after,
+                    payload: EntryPayload::Blank,
+                }];
+                shared.raft.append_entries(told).await.unwrap();
+                assert_eq!((committed(shared).await, end(shared).await), (commit, after));
+            }
+            for n in [0, 1] {
+                let (code, said) = voters.leads(n, (1 << 62) + 5).await;
+                assert_eq!(code, 200, "{said}");
+            }
+            let shared = &voters.nodes[leads].0;
+            lead(shared).await;
+            assert!(voters.go_on(&format!("led-{leads}")).await);
+            assert!(voters.agreed().await > past);
+        }
+    }
+
     /// Both logs hold an entry of a later term than their leader's, not committed, from before this was asked: the
     /// one that leads names it, and is followed.
     #[tokio::test]
@@ -429,18 +542,8 @@ mod tests {
         if cfg!(debug_assertions) {
             return;
         }
-        let voters = voters("term-held").await;
-        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
-        for (shared, _) in &voters.nodes {
-            let prev = shared.local_log.clone().get_log_state().await.unwrap().last_log_id;
-            let mut told = append(Vote::new_committed(term, id));
-            told.prev_log_id = prev;
-            told.entries = vec![Entry {
-                log_id: LogId::new(CommittedLeaderId::new(1 << 62, id), prev.unwrap().index + 1),
-                payload: EntryPayload::Blank,
-            }];
-            shared.raft.append_entries(told).await.unwrap();
-        }
+        let (voters, _) = holding("term-held").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)), voters.id());
         // Named again it is let through, but for as what is committed: nothing would be after it.
         for n in [0, 1] {
             let last = voters.nodes[n]
@@ -483,12 +586,7 @@ mod tests {
             );
         }
         for (n, (shared, _)) in voters.nodes.iter().enumerate() {
-            let since = Instant::now();
-            while shared.raft.metrics().borrow().current_leader != Some(shared.raft.metrics().borrow().id) {
-                assert!(since.elapsed() < Duration::from_secs(60), "{n} does not lead");
-                shared.raft.trigger().elect().await.unwrap();
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+            lead(shared).await;
             assert!(voters.go_on(&format!("led-{n}")).await);
             voters.agreed().await;
         }
