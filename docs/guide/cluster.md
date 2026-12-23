@@ -817,9 +817,10 @@ reach: put `ntp: ADDRESS` in the Cluster's `spec` (`kith get cluster -o yaml` sh
 `kith apply -f` it. Each node then follows that server within a minute, whatever the step.
 
 **Name it before you set `signing: required`.** A signed change is good for five minutes: a node whose
-clock is further than that from your computer's refuses it, and this change too. Then give the server to the
-node itself, `kith.ntp=ADDRESS` on its kernel command line, or `ntp:` at its install. Or, where the nodes agree
-with each other and are all wrong, set your computer's clock to theirs, sign the change, and set it back.
+clock is further than that from your computer's refuses it, and this change too. Then, where the nodes agree
+with each other and are all wrong, set your computer's clock to theirs, sign the change, and set it back. A
+node that is wrong alone is given its own server, `ntp:`, by installing it anew: its boot line is signed, and
+takes nothing by hand.
 
 Do so at the start in a cluster of one or two voters and wherever there are workers: two voters are no
 majority, and a worker asks the control node it uses and no one else. Without a server such a
