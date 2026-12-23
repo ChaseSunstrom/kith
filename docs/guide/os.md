@@ -392,6 +392,74 @@ refused with the other slot untouched. A node whose image holds keys and whose s
 encrypted takes no update from a stick: the handover that may have retired the image's keys is
 in that state, which is not open when the stick is read. Use the cluster's update there.
 
+### Check registry tags before upgrading
+
+Older releases accepted non-ASCII letters in some image tags. Check
+workload images, `oci://` Source tags and versions used as package tags
+in a registry. Use 1 to 128 ASCII letters, digits, underscores, dots or
+hyphens. A tag cannot start with a dot or hyphen. A digest after the tag
+does not change these rules.
+
+An upgrade leaves stored objects and running containers in place. An
+invalid tag can still prevent the next pull or restart. Publish a valid
+tag for the same content and update the references before upgrading.
+For a signed package, sign the new version and check the release selects it.
+
+### Upgrading from a release that reports a version before its slot is good
+
+**While any voter still runs an older release, keep automatic whole-cluster
+updates off across a store format change.** Older builds can report the target
+version as soon as kithd starts. The plan may start the next voter while the
+first can still fall back. A slot trial on every voter at once puts the whole
+cluster at risk. Read the backup limitations below before deciding to proceed.
+
+1. Before touching any voter, rehearse the exact old and new builds on
+   three encrypted guests. Include a fallback and follow this one-voter
+   procedure. Verify that the running builds match the rehearsal. Follow
+   the [backup procedure](#back-up-a-running-voter) for every voter that
+   supports it. Tell the owner which copies cannot be made and that a
+   verified copy still cannot be restored here. Obtain explicit approval
+   for the upgrade. Check that all voters are healthy, clocks agree, you
+   can reach every console and no other update can start. Use one plan.
+   Upgrade the leader last. Avoid long gaps between turns because an old
+   leader can repeatedly write plan status it does not recognize.
+   Check that the
+   [Node labels](cluster.md#where-work-runs) you intend to use have no other
+   effect on scheduling or access.
+2. Set the plan's `spec.selector` to match **exactly one** intended voter,
+   for example `selector: { rollout: first }`. Check all Node labels before
+   applying the plan. A missing selector selects every node.
+3. Wait for the selected voter to reboot and its console to say
+   `kithd: init: slot b is good` (or `slot a is good` for slot a).
+   A kithd-only handover prints no such line. Wait for the new daemon
+   to run for over a minute, then restart that voter once from its
+   console to check the staged slot. Wait for the same confirmation.
+4. Check that encrypted state is open, that the voter answers directly,
+   and that every peer reports the expected version and slot for it.
+   Run these checks before the first turn and after each turn. Use each
+   voter's address for `server`, your admin identity for `identity` and
+   the plan name for `plan`.
+
+   ```sh
+   kith --server "$server" --identity "$identity" node status
+   kith --server "$server" --identity "$identity" get node -o json
+   kith --server "$server" --identity "$identity" get "updateplan/$plan" -o json
+   ```
+
+   Check `status.os` on the Node and the plan's `status.nodes` and
+   `status.reason`. A plan saying `Done` alone is insufficient. To stop,
+   set `paused: true` under `spec` in the plan file and run
+   `kith apply -f plan.yaml` in the same cluster context. Check that it
+   is paused. A voter already told to go can still restart. If any check
+   fails, leave the plan paused.
+5. **Get the owner's approval again before selecting the last voter. The
+   store can advance its format as soon as that voter joins on the new
+   build. This cannot be undone.** An older slot may then fail to open
+   the store. On a single-voter cluster this applies to the first turn.
+   Only after the checks pass, change the selector to match the next
+   voter alone. Repeat until finished. Keep the selector in place until
+   the plan is retired.
+
 ### Back up a running voter
 
 **This release can make and verify a copy. It has no command to restore it
@@ -662,9 +730,19 @@ at any restart of kithd. A staged kithd that fails within a minute is given up f
 running; that end counts toward the ten failures in a minute, a hand-over does not. The root still
 says the old version (it is read-only), so the node says the new one from a note in `/run` that holds
 only for the kithd it names: a reboot starts the slot that was written, which has the new release whole.
-`sh ci/vm.sh --test handover` (it runs at the end of `--test update`) takes a release that differs in
-kithd alone and sees the machine keep its boot id and a pod its process, then takes one with another
-kernel and sees the restart into the other slot. All on disk files.
+
+Once the handover succeeds, the minimum accepted version rises. The
+machine still runs the older slot. **The next update will restart the
+machine**, even if it changes only kithd again. You can let the next plan
+do that restart. To choose the time yourself, wait for the trial to end,
+then boot the staged slot in a maintenance window. Follow the one-voter
+checks above and wait for the console to confirm the slot is good.
+A later kithd-only update can then use a handover again.
+
+`sh ci/vm.sh --test handover` (also run by `--test update`) checks on disk
+files that the machine keeps its boot ID and the pod keeps its process
+through a handover. It checks both reasons for a subsequent restart,
+first the version floor and then a change of kernel.
 
 **Which keys a node takes.** Its own only, whatever key an OSRelease names. Give them before the
 first release:
@@ -761,6 +839,41 @@ status:
   phase: Progressing      # or Draining, Done, Waiting (outside its windows, no such release), Paused
   nodes: { n2: done, n3: updating, n4: draining }
 ```
+
+Once the node has fetched and verified the update, it records the restart
+before leaving. From then until acceptance, `status.os.trialVersion`
+names the new version and
+`status.os.version` carries a marker such as `trial/2`. This keeps older
+leaders counting the voter as busy. After acceptance the marker becomes
+the release version and `trialVersion` disappears. Other voters wait,
+including those in other plans. A fallback pauses the plan even if the
+new system briefly answered requests.
+
+The leader allows fifteen minutes from the first trial report, separately
+from the download. A kithd-only handover remains on trial through the
+keeper's one-minute rollback period. A stalled trial pauses the plan and
+keeps the voter out of scheduling if the plan drained it. A late acceptance alone cannot
+resume that release. Set `paused: true` and repeat the console and voter
+checks above. If the slot was accepted late and every check passes,
+point the plan at a new OSRelease for the verified build or change the
+existing OSRelease spec. If the slot still cannot be accepted, keep every
+other voter running. While the old slot can still read the store, use
+the console to restart only the affected voter until the boot loader
+falls back. Confirm `status.os.failed` and a healthy cluster. Correct the
+cause and prepare a new release. Resume with one voter selected only
+after the checks pass. If the old slot cannot read the store or another
+voter is down, stop and preserve the voter state for recovery.
+
+If a label or selector changes during the download, the node can lose
+its turn. It withdraws the new boot entry and reports the attempt in
+`status.os.failed`. If `status.os.why` warns that the entry may still be
+armed, check the boot entries at the console before any restart. To try
+the same version again, save the plan specs and pause the plans. Wait
+for any updates in progress to settle and the plans to release their
+drains. Check that all voters are healthy and no slot is on trial.
+Remove the plans that still list the node as updating or failed,
+or as done for that version. Wait for `status.os.failed` to clear before
+recreating the plans with the intended selectors, one voter at a time.
 
 `Paused`, with a `reason`, means a node did not take the release: it refused the file, or the
 boot loader gave up after three tries and it is back on its old system (`os.failed` in its
