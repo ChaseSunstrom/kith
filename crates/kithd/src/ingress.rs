@@ -53,6 +53,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 
+mod link;
 mod ports;
 pub use ports::Ports;
 
@@ -131,6 +132,8 @@ pub struct Exposed {
     headers: Vec<(HeaderName, HeaderValue)>,
     /// Is its certificate the cluster CA's (`expose.issuer: cluster`), not an ACME authority's?
     cluster: bool,
+    /// What opens it, and until when, if it is not open to all (`expose.link`).
+    link: Option<link::Link>,
 }
 
 /// Where requests under one path go.
@@ -145,7 +148,7 @@ struct Route {
 impl Exposed {
     /// Is HTTP read on this host's connections, or are their bytes carried as they are?
     fn reads_http(&self) -> bool {
-        !self.routes.is_empty() || !self.headers.is_empty()
+        !self.routes.is_empty() || !self.headers.is_empty() || self.link.is_some()
     }
 
     /// Where a request for `path` goes, if anywhere. The path is matched as the client
@@ -189,7 +192,7 @@ impl Exposed {
 // before the mark, it is the time of the oldest revision kept, as it was: one edited more
 // than `HISTORY_LIMIT` times before the mark looked as new as its oldest kept edit then.
 pub fn exposed(store: &Store, prefix: Ipv6Addr) -> (BTreeMap<String, Exposed>, BTreeMap<String, String>) {
-    exposed_in(store, prefix, false)
+    exposed_in(store, prefix, false, now())
 }
 
 /// The LAN domains the Clusters name (`spec.lanDomains`): the lowest key's that names any, so that
@@ -203,8 +206,13 @@ pub(crate) fn lan_domains(store: &Store) -> Vec<String> {
     said.min().map(|(_, domains)| domains).unwrap_or_default()
 }
 
-/// [`exposed`], of a worker's view (`view`) or of the store.
-fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, Exposed>, BTreeMap<String, String>) {
+/// [`exposed`] as of `at` (seconds since 1970), of a worker's view (`view`) or of the store.
+fn exposed_in(
+    store: &Store,
+    prefix: Ipv6Addr,
+    view: bool,
+    at: u64,
+) -> (BTreeMap<String, Exposed>, BTreeMap<String, String>) {
     let mut hosts: BTreeMap<String, Exposed> = BTreeMap::new();
     let mut refused = BTreeMap::new();
     let domains = lan_domains(store);
@@ -242,6 +250,11 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
         let unreported = |service: &Resource| service.status.as_ref().is_none_or(|status| status["address"].is_null());
         services.retain(|service| !unreported(service) || host(service).is_none_or(|claimed| claims[&claimed] < 2));
     }
+    // (A share that has ended has its host only while no other Service wants it: to say that it ended.)
+    services.sort_by_key(|service| {
+        let until = service.spec["expose"]["link"]["until"].as_u64();
+        until.is_some_and(|until| until <= at)
+    });
     for service in services.iter().copied() {
         let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
             continue;
@@ -321,6 +334,10 @@ fn exposed_in(store: &Store, prefix: Ipv6Addr, view: bool) -> (BTreeMap<String, 
                 routes,
                 headers: headers.collect(),
                 cluster,
+                link: expose.link.as_ref().map(|link| link::Link {
+                    key: link.key.clone(),
+                    until: link.until,
+                }),
             },
         );
     }
@@ -395,6 +412,7 @@ fn lan_hosts(
             headers: Vec::new(),
             // (Its certificate is the LAN CA's, made by `keep_lan`, not the cluster's for `issuer: cluster`.)
             cluster: false,
+            link: None,
         };
         hosts.insert(host, exposed);
     }
@@ -709,8 +727,38 @@ impl ResolvesServerCert for Certificates {
 #[derive(Default)]
 struct Web {
     hosts: Mutex<BTreeMap<String, Exposed>>,
+    /// Told when they change.
+    changed: watch::Sender<()>,
     thumbprint: Mutex<Option<String>>,
     certificates: Arc<Certificates>,
+}
+
+impl Web {
+    fn publish(&self, hosts: BTreeMap<String, Exposed>) {
+        let mut there = self.hosts.lock().expect("nothing panics holding it");
+        if *there != hosts {
+            *there = hosts;
+            drop(there);
+            self.changed.send_replace(());
+        }
+    }
+
+    /// Ends when who is let in at `host` by the link of `of` is not any more: that share is deleted, or
+    /// its link is another, or `left` of its time is over. Never for a host that no link opens.
+    async fn unshared(&self, host: &str, of: &Exposed, left: Duration) {
+        if of.link.is_none() {
+            return std::future::pending().await;
+        }
+        let mut changed = self.changed.subscribe();
+        let same = || {
+            let hosts = self.hosts.lock().expect("nothing panics holding it");
+            hosts
+                .get(host)
+                .is_some_and(|now| now.service == of.service && now.link == of.link)
+        };
+        let gone = async { while same() && changed.changed().await.is_ok() {} };
+        let _ = tokio::time::timeout(left, gone).await;
+    }
 }
 
 /// Port 80: the answer to an ACME challenge, or the way to HTTPS for a host we have.
@@ -1051,13 +1099,18 @@ fn unhop(headers: &mut HeaderMap) {
 /// header, `Transfer-Encoding` that does not end in chunked) is answered 400 and goes
 /// nowhere. One with both `Content-Length` and chunked is read as chunked and the
 /// connection closed after it (RFC 9112 6.3): what follows it is never read as a request.
-async fn serve<C>(client: C, from: SocketAddr, host: String, of: Exposed, turn: Place)
+async fn serve<C>(client: C, from: SocketAddr, host: String, of: Exposed, web: Arc<Web>, turn: Place)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let of = Arc::new((of, host, Kept::default(), turn));
+    // (A shared host's connection ends with its share, whatever is on its way. One that ended already
+    // is still told so.)
+    let left = of.link.as_ref().map_or(Duration::ZERO, |link| link.left(now()));
+    let left = if left.is_zero() { IDLE } else { left };
+    let of = Arc::new((of, host, Kept::default(), web, turn));
+    let connection = of.clone();
     let service = hyper::service::service_fn(move |request| {
-        let of = of.clone();
+        let of = connection.clone();
         async move { Ok::<_, std::convert::Infallible>(pass(request, from, of).await) }
     });
     // ponytail: hyper's limits: 100 headers (431 past that), a request's head within about
@@ -1068,10 +1121,12 @@ where
     http.timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(30))
         .max_buf_size(64 * 1024);
-    let _ = http
-        .serve_connection(TokioIo::new(client), service)
-        .with_upgrades()
-        .await;
+    let served = http.serve_connection(TokioIo::new(client), service).with_upgrades();
+    let (exposed, host, _, web, _) = &*of;
+    tokio::select! {
+        _ = served => {}
+        () = web.unshared(host, exposed, left) => {}
+    }
 }
 
 /// One request: to the Service its path names, as the client sent its path, with the
@@ -1081,9 +1136,16 @@ where
 async fn pass(
     mut request: Request<Incoming>,
     from: SocketAddr,
-    connection: Arc<(Exposed, String, Kept, Place)>,
+    connection: Arc<(Exposed, String, Kept, Arc<Web>, Place)>,
 ) -> Response {
-    let (of, host, kept, _) = &*connection;
+    let (of, host, kept, ..) = &*connection;
+    if let Some(link) = &of.link {
+        let (method, mut uri) = (request.method().clone(), request.uri().clone());
+        if let Some(answer) = link.asks(&method, &mut uri, request.headers_mut(), host, now()) {
+            return answer;
+        }
+        *request.uri_mut() = uri;
+    }
     let to = (request.method() != Method::CONNECT)
         .then(|| of.route(request.uri().path()))
         .flatten();
@@ -1181,10 +1243,15 @@ async fn pass(
     let service = hyper::upgrade::on(&mut response);
     // (hyper is done with the connection once it is upgraded; its place goes with the bytes.)
     let held = connection.clone();
+    let left = of.link.as_ref().map_or(Duration::ZERO, |link| link.left(now()));
     tokio::spawn(async move {
-        let _held = held;
         if let (Ok(client), Ok(service)) = tokio::join!(client, service) {
-            let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(service)).await;
+            let (mut client, mut service) = (TokioIo::new(client), TokioIo::new(service));
+            let (of, host, _, web, _) = &*held;
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut service) => {}
+                () = web.unshared(host, of, left) => {}
+            }
         }
     });
     let headers = response.headers_mut();
@@ -1227,7 +1294,7 @@ async fn secure(mut door: Door, tls: TlsAcceptor, web: Arc<Web>, limits: Limits)
             let of = web.hosts.lock().ok().and_then(|hosts| hosts.get(&host).cloned());
             let Some(of) = of else { return };
             if of.reads_http() {
-                return serve(client, from, host, of, turn).await;
+                return serve(client, from, host, of, web, turn).await;
             }
             let _turn = turn;
             let line = of
@@ -1268,7 +1335,10 @@ fn look(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool) -> Looked {
 
 /// [`look`] as of `at` (seconds since 1970).
 fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> Looked {
-    let hosts = exposed_in(store, prefix, view).0;
+    let mut hosts = exposed_in(store, prefix, view, at).0;
+    // (A shared host that ended a day ago is no host any more: no certificate is asked for it either.)
+    hosts.retain(|_, of| of.link.as_ref().is_none_or(|link| link.served(at)));
+    let hosts = hosts;
     let mdns_root = store.get(LAN_CA).and_then(|map| map.spec["data"]["ca.crt"].as_str());
     let mut certificates = BTreeMap::new();
     let mut wanting = Vec::new();
@@ -1356,7 +1426,7 @@ fn look_at(store: &Store, prefix: Ipv6Addr, web: &Web, view: bool, at: u64) -> L
     let key = secret(store, ACCOUNT).remove("key");
     let key = key.and_then(|key| BASE64.decode(key).ok());
     let account = key.and_then(|key| acme::Account::from_pkcs8(&key).ok());
-    *web.hosts.lock().expect("nothing panics holding it") = hosts;
+    web.publish(hosts);
     *web.certificates.0.lock().expect("nothing panics holding it") = certificates;
     let thumbprint = account.as_ref().map(acme::Account::thumbprint);
     *web.thumbprint.lock().expect("nothing panics holding it") = thumbprint.or_else(|| thumbprint_of(store));
@@ -2689,7 +2759,7 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         }
         let prefix = kith_mesh::prefix(b"ca");
         let served = |store: &Store| {
-            exposed_in(store, prefix, true)
+            exposed_in(store, prefix, true, now())
                 .0
                 .get("shop.example.org")
                 .map(|of| of.service.clone())
@@ -3448,6 +3518,7 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
             routes,
             headers,
             cluster: false,
+            link: None,
         }
     }
 
@@ -3696,6 +3767,118 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
             Some((status, String::from_utf8(body).unwrap()))
         };
         tokio::time::timeout(Duration::from_secs(10), answer).await.unwrap()
+    }
+
+    /// A shared host on the real way in: nothing reaches its Service before the link, everything
+    /// with the cookie does (which the Service is not sent), and the connection ends with the link.
+    #[tokio::test]
+    async fn a_shared_host_lets_through_who_has_its_link_until_it_ends() {
+        let web = backend("web").await;
+        let key = "a-key-as-kith-share-makes-one-of-32-bytes";
+        let hash = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        let mut of = routed(web.at, Vec::new(), &[]);
+        of.link = Some(link::Link {
+            key: crate::pki::hex(hash.as_ref()),
+            until: now() + 3,
+        });
+        let (mut connect, _web) = shop(of).await;
+        let mut client = connect().await;
+        for path in ["/", "/?kith-share=no", &format!("/a?kith-share={key}")] {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: s\r\n\r\n");
+            let (status, _) = ask(&mut client, request.as_bytes()).await.unwrap();
+            assert_eq!(status, if path.contains(key) { 200 } else { 403 }, "{path}");
+        }
+        assert_eq!(web.connections.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let request = format!("GET /a HTTP/1.1\r\nHost: s\r\nCookie: __Host-kith-share={key}\r\n\r\n");
+        let (status, said) = ask(&mut client, request.as_bytes()).await.unwrap();
+        assert!(status == 200 && said.starts_with("web /a "), "{said}");
+        // The link ends: the connection it kept open does too, and a new one is told so.
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            use tokio::io::AsyncReadExt;
+            client.read(&mut [0; 16]).await
+        });
+        assert!(ended.await.expect("the connection ends").map_or(true, |read| read == 0));
+        let mut client = connect().await;
+        assert_eq!(ask(&mut client, request.as_bytes()).await.unwrap().0, 410);
+        assert_eq!(web.connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// `kith delete` of a share ends it for who is in already: a kept connection, and a WebSocket.
+    #[tokio::test]
+    async fn a_shared_host_that_is_deleted_cuts_the_connections_it_let_in() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let web = backend("web").await;
+        let key = "a-key-as-kith-share-makes-one-of-32-bytes";
+        let hash = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        let mut of = routed(web.at, vec![prefix("", web.at), prefix("/ws", web.at)], &[]);
+        of.link = Some(link::Link {
+            key: crate::pki::hex(hash.as_ref()),
+            until: now() + 86_400,
+        });
+        let (mut connect, there) = shop(of).await;
+        let cookie = format!("Cookie: __Host-kith-share={key}\r\n");
+        let (mut kept, mut socket) = (connect().await, connect().await);
+        let request = format!("GET /a HTTP/1.1\r\nHost: s\r\n{cookie}\r\n");
+        assert_eq!(ask(&mut kept, request.as_bytes()).await.unwrap().0, 200);
+        let request =
+            format!("GET /ws HTTP/1.1\r\nHost: s\r\n{cookie}Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        assert_eq!(ask(&mut socket, request.as_bytes()).await, Some((101, String::new())));
+        // (Another host's change leaves them be.)
+        let mut hosts = there.hosts.lock().unwrap().clone();
+        hosts.insert("other.example.org".into(), routed(web.at, Vec::new(), &[]));
+        there.publish(hosts.clone());
+        socket.write_all(b"ping").await.unwrap();
+        socket.read_exact(&mut [0; 4]).await.unwrap();
+        hosts.remove("shop.example.org");
+        there.publish(hosts);
+        for client in [&mut kept, &mut socket] {
+            let ended = tokio::time::timeout(Duration::from_secs(10), client.read(&mut [0; 16])).await;
+            assert!(ended.expect("the connection ends").map_or(true, |read| read == 0));
+        }
+    }
+
+    /// One fixed name shared again: the share that has ended gives the name to the newer one, whose link
+    /// opens it, and has it back only to say that it ended.
+    #[test]
+    fn a_host_is_shared_again_once_its_first_share_has_ended() {
+        let mut store = Store::default();
+        let share = |name: &str, key: &str, until: u64| {
+            json!({ "apiVersion": "kith.dev/v1", "kind": "Service", "metadata": { "name": name, "namespace": "default" },
+                    "spec": { "selector": { "app": "web" }, "ports": [{ "port": 80 }],
+                              "expose": { "host": "demo.example.org", "via": "edge",
+                                          "link": { "key": key.repeat(64), "until": until } } } })
+        };
+        for (entry, resource) in [share("first", "a", 100), share("second", "b", 900)]
+            .into_iter()
+            .enumerate()
+        {
+            store.entry(entry as u64 + 1);
+            store
+                .apply_all(vec![serde_json::from_value(resource).unwrap()])
+                .unwrap();
+        }
+        let prefix = kith_mesh::prefix(b"ca");
+        for (view, at, has, refused) in [
+            (false, 99, "Service/default/first", "Service/default/second"),
+            (false, 100, "Service/default/second", "Service/default/first"),
+            // (Both ended: the newer has it to say so, or the older; either way the host says it.)
+            (false, 900, "Service/default/first", "Service/default/second"),
+        ] {
+            let (hosts, not) = exposed_in(&store, prefix, view, at);
+            assert_eq!(hosts["demo.example.org"].service, has, "at {at}");
+            assert!(not.contains_key(refused) && not.len() == 1, "at {at}: {not:?}");
+        }
+        // And as this node serves it: the link of the second, not a page that says it ended.
+        let web = Web::default();
+        look_at(&store, prefix, &web, false, 100);
+        assert_eq!(
+            web.hosts.lock().unwrap()["demo.example.org"]
+                .link
+                .as_ref()
+                .unwrap()
+                .until,
+            900
+        );
     }
 
     #[tokio::test]

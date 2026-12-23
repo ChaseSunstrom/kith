@@ -1,0 +1,60 @@
+{%- if not values.domains %}{{ required(none, "domains says which names are written: none are without it") }}{%- endif %}
+{%- if values.kind == "unifi" and not values.pin %}{{ required(none, "pin is the SHA-256 of the gateway's certificate: its key can do all its maker may, so it goes to that gateway only") }}{%- endif %}
+{%- if (values.url | lower)[:7] == "http://" and not values.plain %}{{ required(none, "over http:// the server's password can be read by anybody on the way: give an https:// url, or plain: true where that is meant") }}{%- endif %}
+{%- if values.dhcpNetwork and values.kind != "unifi" %}{{ required(none, "dhcpNetwork is for a unifi gateway") }}{%- endif %}
+# What it made, kept on one node: the only record of which names there are its own to remove.
+apiVersion: kith.dev/v1
+kind: VolumeClaim
+metadata:
+  name: {{ name }}-made
+spec:
+  size: 1Mi
+  provision: true
+---
+apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata:
+  name: {{ name }}-script
+spec:
+  data:
+    {%- set script %}{% include "templates/_push.py" %}{% endset %}
+    push.py: {{ script | tojson }}
+---
+# One replica: two would each undo what the other made.
+apiVersion: kith.dev/v1
+kind: Workload
+metadata:
+  name: {{ name }}
+  labels:
+    app: {{ name }}
+spec:
+  replicas: 1
+  identity: {{ values.identity | tojson }}
+  template:
+    containers:
+      - name: push
+        image: {{ values.image | tojson }}
+        command: [python3, -I, -u, /script/push.py]
+        resources: {{ values.reserve | tojson }}
+        volumeMounts:
+          - { configMap: {{ name }}-script, path: /script }
+          - { volume: {{ name }}-made, path: /state }
+        env:
+          - { name: DNS_KIND, value: {{ values.kind | tojson }} }
+          - { name: DNS_URL, value: {{ values.url | tojson }} }
+          - { name: DNS_PIN, value: {{ values.pin | tojson }} }
+          - { name: DNS_PLAIN, value: "{{ values.plain | tojson }}" }
+          - { name: DNS_REMOVE, value: "{{ values.remove | tojson }}" }
+          - { name: DNS_DOMAINS, value: {{ values.domains | join(" ") | tojson }} }
+          - { name: DNS_ZONES, value: {{ values.zones | join(" ") | tojson }} }
+          - { name: DNS_SITE, value: {{ values.site | tojson }} }
+          - { name: DNS_DHCP_NETWORK, value: {{ values.dhcpNetwork | tojson }} }
+          - { name: DNS_TTL, value: "{{ values.ttl }}" }
+          - { name: DNS_EVERY, value: "{{ values.every }}" }
+          - { name: DNS_SHRINK, value: "{{ values.shrink }}" }
+          {%- if values.kind == "adguard" %}
+          - { name: DNS_USER, secret: { name: {{ values.secret | tojson }}, key: user } }
+          - { name: DNS_PASSWORD, secret: { name: {{ values.secret | tojson }}, key: password } }
+          {%- else %}
+          - { name: DNS_TOKEN, secret: { name: {{ values.secret | tojson }}, key: token } }
+          {%- endif %}

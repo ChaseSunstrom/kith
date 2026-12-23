@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "url", "domains"],
+  "properties": {
+    "kind": { "type": "string", "enum": ["adguard", "technitium", "unifi"], "examples": ["adguard"] },
+    "url": { "type": "string", "minLength": 1, "examples": ["https://192.0.2.2"] },
+    "plain": { "type": "boolean" },
+    "remove": { "type": "boolean" },
+    "pin": { "type": "string" },
+    "domains": { "type": "array", "items": { "type": "string", "minLength": 1 }, "examples": [["apps.example.test"]] },
+    "secret": { "type": "string", "minLength": 1 },
+    "zones": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "site": { "type": "string", "minLength": 1 },
+    "dhcpNetwork": { "type": "string" },
+    "ttl": { "type": "integer", "minimum": 0, "maximum": 604800 },
+    "every": { "type": "integer", "minimum": 5, "maximum": 3600 },
+    "shrink": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "identity": { "type": "string", "minLength": 1 },
+    "image": { "type": "string", "minLength": 1 },
+    "reserve": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "cpu": { "type": "string" }, "memory": { "type": "string" } }
+    }
+  }
+}

@@ -5,7 +5,9 @@
 //! A `Backup` names a Volume, how often (`every: 24h`) and how many to keep. The node the
 //! volume is on makes a tar of its directory when one is due and keeps it as a blob (so
 //! other nodes hold it too: [`crate::blobs`]), or sends it to the S3 bucket the Backup
-//! names. `status.backups` lists them, oldest first: `{at, size, blob | object}`.
+//! names. `status.backups` lists them, oldest first: `{at, size, blob | object}`, and `since` for
+//! one that holds only what changed since the whole one made at that time, `encrypted: true` for one
+//! made with a passphrase. What is in those files is `backups/file.rs`'s to say.
 //!
 //! The archive is of the directory as it is while it is read: what a crash at that moment
 //! would have left. (A snapshot first needs a filesystem that has them.)
@@ -27,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+
+mod file;
 
 /// How often a node looks for a backup that is due.
 const ROUND: Duration = Duration::from_secs(10);
@@ -87,10 +91,11 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
             .and_then(|last| last["at"].as_u64());
         // (A newest copy whose Blob is gone is made again, as images are: at once, unless a try
         // failed in the last AGAIN.)
-        let gone = backups
-            .and_then(|entries| entries.last())
-            .and_then(|last| last["blob"].as_str())
-            .is_some_and(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_none());
+        // (Nor can one be restored when the whole copy it was made against is gone.)
+        let gone = backups.is_some_and(|entries| {
+            let last = entries.last();
+            last.is_some_and(|last| !can_restore(store, &namespace, entries, last))
+        });
         let tried = status["tried"].as_u64();
         let oversize = status["oversize"] == true;
         let since = tried.max(last);
@@ -149,14 +154,41 @@ fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
 }
 
 /// `backups` with `new` at its end and no more than `keep` of them: (kept, let go). One let
-/// go whose blob a kept one has too (nothing changed between them) is not in the second.
+/// go whose blob a kept one has too (nothing changed between them) is not in the second. A whole
+/// copy that a kept one was made against stays, however many that makes.
 fn kept(mut backups: Vec<Value>, new: Value, keep: usize) -> (Vec<Value>, Vec<Value>) {
     backups.push(new);
     let over = backups.len().saturating_sub(keep.max(1));
-    let kept = backups.split_off(over);
-    let held = |old: &Value| !old["blob"].is_null() && kept.iter().any(|kept| kept["blob"] == old["blob"]);
-    backups.retain(|old| !held(old));
-    (kept, backups)
+    let last = backups.split_off(over);
+    let wanted = |old: &Value| {
+        let mut since = last.iter().filter_map(made_since);
+        since.any(|at| old["at"].as_u64() == Some(at))
+    };
+    let (mut kept, mut gone): (Vec<_>, Vec<_>) = backups.into_iter().partition(wanted);
+    kept.extend(last);
+    gone.retain(|old| !held(&kept, old));
+    (kept, gone)
+}
+
+/// Whether one of `kept` is the same Blob as `old`.
+fn held(kept: &[Value], old: &Value) -> bool {
+    !old["blob"].is_null() && kept.iter().any(|kept| kept["blob"] == old["blob"])
+}
+
+/// When the whole copy was made that the entry `backup` holds the changes since; none if it is whole.
+fn made_since(backup: &Value) -> Option<u64> {
+    backup["since"].as_u64()
+}
+
+/// Whether what the entry `backup` of `backups` needs for a restore is there, as far as the store
+/// knows: its Blob, and that of the whole copy it was made against. (What is in a bucket is not known.)
+fn can_restore(store: &Store, namespace: &str, backups: &[Value], backup: &Value) -> bool {
+    let there = |entry: &Value| {
+        let blob = entry["blob"].as_str();
+        blob.is_none_or(|blob| store.get(&format!("Blob/{namespace}/{blob}")).is_some())
+    };
+    let whole = |at: u64| backups.iter().find(|entry| entry["at"].as_u64() == Some(at));
+    there(backup) && made_since(backup).is_none_or(|at| whole(at).is_some_and(there))
 }
 
 /// `dir` as a tar in the blob store at `blobs`: the blob's name and size.
@@ -173,14 +205,21 @@ pub(crate) fn archive(dir: &Path, blobs: &Path) -> Result<(String, u64), String>
 }
 
 /// `dir` as a tar written to `out`, as [`archive`] says: what it was written to, once all
-/// of it is.
+/// of it is. Every file is in it at its full length: an image's layer, a download and a
+/// replica's copy are read by others, an older kithd among them.
 pub(crate) fn stream<W: std::io::Write>(dir: &Path, out: W) -> std::io::Result<W> {
+    stream_as(dir, out, false)
+}
+
+/// [`stream`], where `sparse` says that a file with holes goes in as a GNU sparse entry: its
+/// data, and a map of where it goes. The holes are not read, sent or kept.
+fn stream_as<W: std::io::Write>(dir: &Path, out: W, sparse: bool) -> std::io::Result<W> {
     let mut tar = tar::Builder::new(out);
     let root = std::fs::File::open(dir)?;
     let mut header = tar::Header::new_gnu();
     header.set_metadata(&root.metadata()?);
     tar.append_data(&mut header, ".", std::io::empty())?;
-    pack(&mut tar, &root, Path::new("."))?;
+    pack(&mut tar, &root, Path::new("."), sparse)?;
     tar.into_inner()
 }
 
@@ -207,7 +246,12 @@ pub(crate) fn open_in(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::R
 pub(crate) const DEEPEST: usize = 128;
 
 /// Every entry of the directory `dir` is open at into `tar`, under `at`.
-fn pack<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: &std::fs::File, at: &Path) -> std::io::Result<()> {
+fn pack<W: std::io::Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &std::fs::File,
+    at: &Path,
+    sparse: bool,
+) -> std::io::Result<()> {
     // (As an unpack counts: `.` is no directory down, so what a restore takes is packed again.)
     let down = at
         .components()
@@ -224,7 +268,7 @@ fn pack<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: &std::fs::File, at: &
     for name in names {
         // (One that is gone since it was listed is no part of the archive.)
         if let Ok(seen) = std::fs::symlink_metadata(within(dir, &name)) {
-            put(tar, dir, &name, &at.join(&name), &seen)?;
+            put(tar, dir, &name, &at.join(&name), &seen, sparse)?;
         }
     }
     Ok(())
@@ -246,6 +290,7 @@ fn put<W: std::io::Write>(
     name: &std::ffi::OsStr,
     path: &Path,
     seen: &std::fs::Metadata,
+    sparse: bool,
 ) -> std::io::Result<()> {
     let mut header = tar::Header::new_gnu();
     if seen.file_type().is_symlink() {
@@ -265,7 +310,14 @@ fn put<W: std::io::Write>(
         header.set_metadata(&found);
         if found.is_dir() {
             tar.append_data(&mut header, path, std::io::empty())?;
-            pack(tar, &file, path)?;
+            pack(tar, &file, path, sparse)?;
+        } else if found.is_file()
+            && sparse
+            && let Some(runs) = data_runs(&file, &found)
+        {
+            let maps = sparse_header(&mut header, &runs, found.len())?;
+            let data = std::io::Read::chain(&maps[..], Runs::new(file, runs));
+            tar.append_data(&mut header, path, data)?;
         } else if found.is_file() {
             // (As long as it was a moment ago, whether it grows or is cut short meanwhile:
             // an entry of another length than its header says breaks every entry after it.)
@@ -275,6 +327,127 @@ fn put<W: std::io::Write>(
     }
     // (Pipes, sockets and devices are no part of an archive, and are never opened.)
     Ok(())
+}
+
+/// The most runs of data a sparse entry's map lists. The maps are part of the entry's headers,
+/// and [`Metered`] reads no more than [`HEADERS`] of those: 21 runs in 512 bytes.
+const RUNS: usize = 10_000;
+
+/// Where `file` has data, as (offset, length) in order; none when it has no hole. The holes
+/// between more than [`RUNS`] runs are read as data, the smallest first.
+fn data_runs(file: &std::fs::File, found: &std::fs::Metadata) -> Option<Vec<(u64, u64)>> {
+    use rustix::fs::{SeekFrom, seek};
+    use std::os::unix::fs::MetadataExt;
+    let len = found.len();
+    // (Nearly every file: all of it takes room on the disk.)
+    if found.blocks().saturating_mul(512) >= len {
+        return None;
+    }
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let start = match seek(file, SeekFrom::Data(at)) {
+            Ok(start) => start,
+            Err(rustix::io::Errno::NXIO) => break,
+            // (A filesystem that cannot say: read whole.)
+            Err(_) => return None,
+        };
+        let end = seek(file, SeekFrom::Hole(start)).ok()?;
+        if start < at || end <= start {
+            return None;
+        }
+        // (A tar is in blocks of 512 bytes, so each run is, but one that ends where the file does.)
+        let (from, to) = (start / 512 * 512, end.next_multiple_of(512).min(len));
+        match runs.last_mut() {
+            Some(last) if from <= last.0 + last.1 => last.1 = to.max(last.0 + last.1) - last.0,
+            _ if from < to => runs.push((from, to - from)),
+            _ => {}
+        }
+        at = end;
+    }
+    let mut small = BLOCK;
+    while runs.len() > RUNS {
+        small *= 2;
+        runs = runs.into_iter().fold(Vec::new(), |mut kept: Vec<(u64, u64)>, run| {
+            match kept.last_mut() {
+                Some(last) if run.0 - (last.0 + last.1) < small => last.1 = run.0 + run.1 - last.0,
+                _ => kept.push(run),
+            }
+            kept
+        });
+    }
+    (runs.iter().map(|run| run.1).sum::<u64>() < len).then_some(runs)
+}
+
+/// `header` made that of a GNU sparse entry `len` bytes long with data at `runs`: the maps that
+/// go after it, for the runs it has no room for.
+fn sparse_header(header: &mut tar::Header, runs: &[(u64, u64)], len: u64) -> std::io::Result<Vec<u8>> {
+    let mut listed = runs.to_vec();
+    // (A hole at the end is said by an empty run there, as GNU tar says it.)
+    if listed.last().is_none_or(|last| last.0 + last.1 < len) {
+        listed.push((len, 0));
+    }
+    let write = |slots: &mut [tar::GnuSparseHeader], runs: &[(u64, u64)]| {
+        for (slot, run) in slots.iter_mut().zip(runs) {
+            slot.set_offset(run.0);
+            slot.set_length(run.1);
+        }
+    };
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_size(runs.iter().map(|run| run.1).sum());
+    let gnu = header
+        .as_gnu_mut()
+        .ok_or_else(|| std::io::Error::other("no GNU header"))?;
+    gnu.set_real_size(len);
+    let (first, rest) = listed.split_at(listed.len().min(gnu.sparse.len()));
+    write(&mut gnu.sparse, first);
+    gnu.set_is_extended(!rest.is_empty());
+    let (mut maps, last) = (Vec::new(), rest.len().div_ceil(21));
+    for (at, runs) in rest.chunks(21).enumerate() {
+        let mut map = tar::GnuExtSparseHeader::new();
+        write(map.sparse_mut(), runs);
+        map.set_is_extended(at + 1 < last);
+        maps.extend_from_slice(map.as_bytes());
+    }
+    Ok(maps)
+}
+
+/// The data of `file` at `runs`, one after the other. It is as long as the runs say, whatever
+/// becomes of the file meanwhile: what is not there any more reads as zeros.
+struct Runs {
+    file: std::fs::File,
+    runs: std::vec::IntoIter<(u64, u64)>,
+    /// What is left of the run being read.
+    now: (u64, u64),
+}
+
+impl Runs {
+    fn new(file: std::fs::File, runs: Vec<(u64, u64)>) -> Self {
+        Self {
+            file,
+            runs: runs.into_iter(),
+            now: (0, 0),
+        }
+    }
+}
+
+impl std::io::Read for Runs {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.now.1 == 0 {
+            match self.runs.next() {
+                Some(run) => self.now = run,
+                None => return Ok(0),
+            }
+        }
+        let want = usize::try_from(self.now.1).unwrap_or(usize::MAX).min(buf.len());
+        let mut got = std::os::unix::fs::FileExt::read_at(&self.file, &mut buf[..want], self.now.0)?;
+        if got == 0 {
+            buf[..want].fill(0);
+            got = want;
+        }
+        self.now = (self.now.0 + got as u64, self.now.1 - got as u64);
+        Ok(got)
+    }
 }
 
 /// What a Volume that says its size may be sent, as an archive: the size, doubled (a tar
@@ -414,26 +587,84 @@ fn into_place(beside: &Path, dir: &Destination) -> Result<(), String> {
     moved
 }
 
-/// The object `object` of `bucket` restored into `dir` (see [`unpack`]), to at most `cap`
-/// bytes. It is downloaded into `blobs` and unpacked from there, and the download is
-/// removed when the unpack is done or refused: it is not a blob of the store.
-async fn from_bucket(
-    bucket: &Bucket,
-    object: &str,
-    blobs: &Path,
-    dir: Destination,
-    cap: u64,
-    replace: bool,
-) -> Result<(), String> {
+/// Where a backup's file is while it is restored.
+enum Held {
+    /// A blob of this node's.
+    Blob(PathBuf),
+    /// A download, gone once this is dropped: it is not a blob of the store.
+    Download(Box<Incoming>),
+}
+
+impl Held {
+    fn path(&self) -> &Path {
+        match self {
+            Held::Blob(path) => path,
+            Held::Download(file) => file.path(),
+        }
+    }
+
+    /// The file, if it is the one that was made: the one with the hash its entry says. An older copy,
+    /// or another Backup's under the same passphrase, would restore as well as this one.
+    async fn that_was_made(self, entry: &Value) -> Result<Held, String> {
+        let Some(made) = entry["blob"].as_str().or(entry["hash"].as_str()) else {
+            // (An object an older kithd sent: nothing says which bytes it was.)
+            return Ok(self);
+        };
+        let name = match &self {
+            Held::Download(file) => file.name(),
+            Held::Blob(path) => {
+                let path = path.clone();
+                let read = tokio::task::spawn_blocking(move || crate::blobs::name_of(&path)).await;
+                read.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?
+            }
+        };
+        match name == made {
+            true => Ok(self),
+            false => Err(format!(
+                "the file of the backup made at {} is not the one that was made then: it was changed, or another is in \
+                 its place",
+                entry["at"]
+            )),
+        }
+    }
+}
+
+/// The object `object` of `bucket` downloaded into `blobs`: of a volume of at most `cap` bytes.
+async fn download(bucket: &Bucket, object: &str, blobs: &Path, cap: u64) -> Result<Held, String> {
     let mut answer = s3(bucket, reqwest::Method::GET, object, None).await?;
     let mut incoming = Incoming::new(blobs).map_err(|e| e.to_string())?;
     let said = |e: String| format!("the bucket: {e}");
     receive(&mut answer, &mut incoming, QUIET, download_cap(cap))
         .await
         .map_err(said)?;
-    // (`incoming` goes with the closure, when the unpack ends however it ends: its file with it.)
-    let unpacked = tokio::task::spawn_blocking(move || unpack(incoming.path(), &dir, cap, replace)).await;
-    unpacked.map_err(|e| e.to_string())?
+    Ok(Held::Download(Box::new(incoming)))
+}
+
+/// The backup in `file` restored into `dir` (see [`unpack`]), to at most `cap` bytes: `base` is the
+/// whole copy it was made against, if it was; with each, whether it was made encrypted. What is
+/// made on the way is in `blobs`, and it and the downloads are gone when the unpack is done or
+/// refused.
+async fn put_back(
+    (file, base): ((Held, bool), Option<(Held, bool)>),
+    passphrases: Vec<String>,
+    blobs: &Path,
+    dir: Destination,
+    cap: u64,
+    replace: bool,
+) -> Result<(), String> {
+    let blobs = blobs.to_path_buf();
+    let unpacked = tokio::task::spawn_blocking(move || {
+        let base = base.as_ref().map(|(base, encrypted)| (base.path(), *encrypted));
+        file::read(
+            (file.0.path(), file.1),
+            base,
+            &passphrases,
+            &blobs,
+            download_cap(cap),
+            |archive| unpack(archive, &dir, cap, replace),
+        )
+    });
+    unpacked.await.map_err(|e| e.to_string())?
 }
 
 /// What a file, a directory or a link takes of a disk at least, and the unit an unpack counts in.
@@ -447,7 +678,7 @@ const BLOCK: u64 = 4096;
 /// link and an empty file take a block), before it is unpacked, and the one that passes `cap`
 /// is the error. A GNU sparse entry says its whole length (the tar crate gives that as
 /// `size()`, and unpacks it as a hole that takes next to no disk): it counts whole, as
-/// the next archive of the Volume reads it whole.
+/// what runs in the Volume may fill it.
 pub(crate) fn unpack_beside(archive: &Path, dir: &Destination, mask: u32, cap: u64) -> Result<PathBuf, String> {
     let failed = |e: std::io::Error| format!("unpacking for {}: {e}", dir.path.display());
     let beside = beside(&dir.path).ok_or_else(|| failed(std::io::Error::other("a directory with no name")))?;
@@ -553,9 +784,16 @@ impl std::io::Read for Metered {
         // The tar crate adds each map block after a GNU sparse header to where the next entry
         // starts, unchecked, and reads them while it finds the entry (before kithd has the
         // entry): a header of 512 bytes, type `S`, with its is-extended byte (482) set is
-        // refused here. (Kith's own archives have no sparse entry. A long name's data block
-        // that looks so is refused too: a path of over 482 bytes, with an `S` at byte 156.)
-        if self.read.get().is_some() && got == 512 && buf[156] == b'S' && buf[482] != 0 {
+        // refused here when its data is longer than the archive, or that sum could wrap. (The
+        // maps count as headers, so there are no more than HEADERS of them. A long name's data
+        // block that looks so is refused too: a path of over 482 bytes, with an `S` at byte 156.)
+        let stated = |buf: &[u8]| tar::Header::from_byte_slice(buf).entry_size().unwrap_or(u64::MAX);
+        if self.read.get().is_some()
+            && got == 512
+            && buf[156] == b'S'
+            && buf[482] != 0
+            && stated(&buf[..512]) > self.len
+        {
             let name = buf[..100].split(|b| *b == 0).next().unwrap_or_default();
             return Err(std::io::Error::other(format!(
                 "{} is a sparse entry with an extended sparse map, which is not restored",
@@ -745,7 +983,7 @@ fn bucket(shared: &Shared, namespace: &str, s3: &S3) -> Result<Bucket, String> {
             .cluster
             .as_ref()
             .map(|cluster| crate::mesh::prefix(&cluster.me.ca)),
-        anywhere: false,
+        anywhere: cfg!(test),
     })
 }
 
@@ -821,8 +1059,20 @@ fn authorization(
     )
 }
 
-/// One request for `object` in the bucket (path style: `endpoint/bucket/object`).
+/// One request for `object` in the bucket, and its answer where that is no error.
 async fn s3(
+    bucket: &Bucket,
+    method: reqwest::Method,
+    object: &str,
+    body: Option<(reqwest::Body, u64)>,
+) -> Result<reqwest::Response, String> {
+    let said = format!("{} {object} in bucket {}", method.as_str(), bucket.bucket);
+    let answer = s3_answer(bucket, method, object, body).await?;
+    answer.error_for_status().map_err(|e| format!("{said}: {e}"))
+}
+
+/// One request for `object` in the bucket (path style: `endpoint/bucket/object`), whatever is answered.
+async fn s3_answer(
     bucket: &Bucket,
     method: reqwest::Method,
     object: &str,
@@ -888,7 +1138,7 @@ async fn s3(
         )
     };
     let answer = tokio::time::timeout(patience, request.send()).await.map_err(slow)?;
-    answer.and_then(reqwest::Response::error_for_status).map_err(said)
+    answer.map_err(said)
 }
 
 // ---- Making them ----
@@ -1030,7 +1280,7 @@ where
 }
 
 /// Sends the archive `blob` of `size` bytes as `object` in one PUT, unless it is over `limit`:
-/// refused before any PUT is sent.
+/// refused before any PUT is sent. The tag the bucket gave the object, if it gives them.
 async fn upload(
     bucket: &Bucket,
     blobs: &Path,
@@ -1038,26 +1288,98 @@ async fn upload(
     object: &str,
     size: u64,
     limit: Option<u64>,
-) -> Result<(), Refused> {
+) -> Result<Option<String>, Refused> {
     if let Some(why) = too_big_for_one_put(size, limit) {
         return Err(Refused { why, oversize: true });
     }
     let file = std::fs::File::open(blobs.join(blob)).map_err(|e| e.to_string())?;
     let body = reqwest::Body::wrap_stream(crate::blobs::chunks(file));
-    s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
-    Ok(())
+    let answer = s3(bucket, reqwest::Method::PUT, object, Some((body, size))).await?;
+    Ok(tag_of(&answer))
 }
 
-/// `backups` without the entries whose Blob the store no longer has: they cannot be restored,
-/// so they must not take a place from one that can.
-fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> Vec<Value> {
-    backups
-        .into_iter()
-        .filter(|entry| match entry["blob"].as_str() {
-            Some(blob) => store.get(&format!("Blob/{namespace}/{blob}")).is_some(),
-            None => true,
-        })
-        .collect()
+/// The tag of an object: the bucket gives another to other bytes.
+fn tag_of(answer: &reqwest::Response) -> Option<String> {
+    let tag = answer.headers().get(reqwest::header::ETAG)?.to_str().ok()?;
+    (!tag.is_empty() && tag.len() <= 200).then(|| tag.to_string())
+}
+
+/// Whether the file of `entry` is where it was put, with the bytes that were put there. A Blob's are
+/// read: its name is their hash. The bucket is asked how long its object is and for its tag, which
+/// is noted when it is sent; from a bucket that gives no tags the object is read, but where it was
+/// `just_sent`: there its length will do. One with another tag is read too: some buckets answer with
+/// another than they gave at the PUT, and our own hash says which it is. The tag to note then, if
+/// it is what was sent: the next look needs no reading.
+async fn is_there(
+    shared: &Shared,
+    namespace: &str,
+    bucket: Option<&Bucket>,
+    entry: &Value,
+    just_sent: bool,
+) -> Result<Option<String>, Unseen> {
+    let (blobs, size) = (crate::blobs::dir(shared), entry["size"].as_u64().unwrap_or_default());
+    if let Some(blob) = entry["blob"].as_str() {
+        let file = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
+        return Ok(Held::Blob(file).that_was_made(entry).await.map(|_| None)?);
+    }
+    let (Some(bucket), Some(object)) = (bucket, entry["object"].as_str()) else {
+        return Err("it is in no place that is known".to_string().into());
+    };
+    if entry["hash"].is_null() {
+        return Err("it was sent by an older kithd, which noted no hash of it"
+            .to_string()
+            .into());
+    }
+    let seen = s3_answer(bucket, reqwest::Method::HEAD, object, None).await?;
+    let gone = seen.status() == reqwest::StatusCode::NOT_FOUND;
+    let seen = seen.error_for_status().map_err(|e| Unseen {
+        why: format!("HEAD {object} in bucket {}: {e}", bucket.bucket),
+        not_there: gone,
+    })?;
+    let length = seen.headers().get(reqwest::header::CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+    if length != Some(size) {
+        return Err(Unseen {
+            why: format!(
+                "the bucket has {} bytes for {object}, not the {size} it was sent",
+                length.map_or("no number of".to_string(), |length| length.to_string())
+            ),
+            not_there: length.is_some(),
+        });
+    }
+    match (entry["tag"].as_str(), tag_of(&seen)) {
+        (Some(sent), Some(now)) if sent == now => Ok(None),
+        (None, _) | (_, None) if just_sent => Ok(None),
+        (_, now) => {
+            let file = download(bucket, object, &blobs, size).await?;
+            match file.that_was_made(entry).await {
+                Ok(_) => Ok(now),
+                Err(why) => Err(Unseen { why, not_there: true }),
+            }
+        }
+    }
+}
+
+/// Why the file of an entry was not seen where it was put.
+#[derive(Debug, PartialEq)]
+struct Unseen {
+    why: String,
+    /// It is known not to be there: the bucket has no such object, or one of another length or with other
+    /// bytes. Else it could not be told: the bucket lets nobody look, or says too little.
+    not_there: bool,
+}
+
+impl From<String> for Unseen {
+    fn from(why: String) -> Unseen {
+        Unseen { why, not_there: false }
+    }
+}
+
+/// `backups`, and apart from them the entries that cannot be restored, as the store no longer has a
+/// Blob they need: they must not take a place from one that can.
+fn restorable(store: &Store, namespace: &str, backups: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+    let can = |entry: &Value| can_restore(store, namespace, &backups, entry);
+    backups.iter().cloned().partition(can)
 }
 
 /// Why an archive of `size` bytes is not sent to S3 in one PUT of at most `limit`, if it is not.
@@ -1066,6 +1388,89 @@ fn too_big_for_one_put(size: u64, limit: Option<u64>) -> Option<String> {
     (size > limit).then(|| {
         format!("the archive is {size} bytes, and one PUT to S3 takes at most {limit} bytes: a multipart upload is not made yet")
     })
+}
+
+/// The passphrases in the Secret that `encryptedWith` names: `passphrase`, which new backups are
+/// made with, first; then every other key that starts so, which open what was made before it
+/// changed. With them, the Secret and its revision: another one is another passphrase.
+fn passphrases(store: &Store, namespace: &str, spec: &BackupSpec) -> Result<(Vec<String>, String), String> {
+    let Some(name) = &spec.encrypted_with else {
+        return Ok((Vec::new(), String::new()));
+    };
+    let key = format!("Secret/{namespace}/{name}");
+    let there = store.get(&key).ok_or(format!("{key} is not there"))?;
+    let secret: SecretSpec = serde_json::from_value(there.spec.clone()).map_err(|e| e.to_string())?;
+    let first = secret
+        .data
+        .get("passphrase")
+        .ok_or(format!("{key} has no passphrase"))?;
+    if first.chars().count() < crate::age::SHORTEST {
+        return Err(format!(
+            "{key}: a passphrase has {} characters or more: whoever has the archive can try as many as they like",
+            crate::age::SHORTEST
+        ));
+    }
+    if first.chars().any(char::is_control) {
+        return Err(format!(
+            "{key}: the passphrase has a line end or another character nobody can type, so `age -d` could not be given \
+             it: write it on one line, in quotes"
+        ));
+    }
+    let older = secret
+        .data
+        .iter()
+        .filter(|(key, _)| key.starts_with("passphrase") && *key != "passphrase");
+    let all = std::iter::once(first).chain(older.map(|(_, value)| value));
+    let said = format!("{key} {}", there.metadata.revision.unwrap_or_default());
+    Ok((all.cloned().collect(), said))
+}
+
+/// Where this node keeps the pieces of the last whole archive of each incremental Backup.
+const PIECES: &str = "backup-pieces";
+
+/// How long changes are kept against one whole copy: all of them are lost with it.
+const WHOLE_AGAIN: u64 = 30 * 86_400;
+
+/// The archive that the changes of a backup made `now` are kept against: the last whole one, if it
+/// went where this one goes and is not too old. (`backups`: those that can be restored.)
+fn against<'a>(backups: &'a [Value], spec: &BackupSpec, now: u64) -> Option<(u64, &'a Value)> {
+    let whole = backups.iter().rev().find(|entry| made_since(entry).is_none())?;
+    let at = whole["at"].as_u64()?;
+    let fits = whole["object"].is_string() == spec.s3.is_some() && now.saturating_sub(at) < WHOLE_AGAIN;
+    fits.then_some((at, whole))
+}
+
+/// What the list of the pieces of the archive made `at` is kept under: with the Secret it was
+/// encrypted with (`under`), since a restore needs one passphrase for both files or has to have
+/// kept the other; and with the bucket it went to, since a restore looks for both files in one.
+fn pieces_name(at: u64, under: &str, spec: &BackupSpec) -> String {
+    let bucket = spec.s3.as_ref().map(|s3| (&s3.endpoint, &s3.bucket));
+    format!("{at} {under} {bucket:?}")
+}
+
+/// Removes the lists of the Backups that are not incremental here any more.
+fn settle(state: &Path, kept: &std::collections::BTreeSet<PathBuf>) {
+    for namespace in std::fs::read_dir(state.join(PIECES)).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(namespace.path()).into_iter().flatten().flatten() {
+            if !kept.contains(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        // (Only if it is empty now.)
+        let _ = std::fs::remove_dir(namespace.path());
+    }
+}
+
+/// The lists [`settle`] keeps: of the incremental Backups of volumes on `me`.
+fn pieces_kept(store: &Store, state: &Path, me: &str) -> std::collections::BTreeSet<PathBuf> {
+    let path = |backup: &kith_api::Resource| {
+        let namespace = backup.metadata.namespace.as_deref().unwrap_or("default");
+        let volume = backup.spec["volume"].as_str()?;
+        let here = crate::volumes::dir(store, namespace, volume)?.node == me;
+        let wanted = here && backup.spec["incremental"] == true;
+        wanted.then(|| state.join(PIECES).join(namespace).join(&backup.metadata.name))
+    };
+    store.list(Some("Backup")).filter_map(path).collect()
 }
 
 /// One backup of `job`: what `status.backups` says of it.
@@ -1077,11 +1482,62 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         .as_ref()
         .map(|s3| bucket(shared, &job.namespace, s3))
         .transpose()?;
+    let (secrets, under, there) = {
+        let held = shared.store.lock().expect("a handler panicked holding the store");
+        let (secrets, under) = passphrases(&held.store, &job.namespace, &job.spec)?;
+        let (there, _) = restorable(&held.store, &job.namespace, job.backups.clone());
+        (secrets, under, there)
+    };
     let from = crate::root_part::volume(state, &job.dir)?;
     let blobs = crate::blobs::dir(shared);
     let into = blobs.clone();
-    let archived = tokio::task::spawn_blocking(move || archive(from.held(), &into)).await;
-    let (blob, size) = archived.map_err(|e| e.to_string())??;
+    // (Not of an encrypted Volume: the list, hashes of what is in it, is on this node's own disk.)
+    let list = state.join(PIECES).join(&job.namespace).join(&job.name);
+    let incremental = job.spec.incremental == Some(true) && !job.dir.encrypted;
+    let spec = job.spec.clone();
+    let whole = against(&there, &spec, at).filter(|_| incremental);
+    let mut known = whole.and_then(|(at, _)| crate::delta::recall(&list, &pieces_name(at, &under, &spec)));
+    // (What changed is worth nothing without the whole copy, and a bucket's own rules may have
+    // taken that away: it is looked for before anything is made against it.)
+    let mut why_whole = None;
+    if let (Some((at, whole)), Some(_)) = (whole, &known)
+        && let Err(why) = is_there(shared, &job.namespace, bucket.as_ref(), whole, false).await
+    {
+        let why = format!(
+            "made whole, as the last whole copy (made at {at}) cannot be relied on: {}",
+            why.why
+        );
+        eprintln!("kithd: backup {}: {why}", job.key);
+        (known, why_whole) = (None, Some(why));
+    }
+    let archived = tokio::task::spawn_blocking(move || {
+        let since = incremental.then_some(known);
+        let made = file::make(from.held(), &into, secrets.first().map(String::as_str), since)?;
+        // (Before the store lists the archive: one it never lists is no archive to make another against.)
+        if incremental && !made.partial {
+            let kept = std::fs::create_dir_all(list.parent().expect("a namespace's"))
+                .and_then(|()| crate::delta::remember(&list, &pieces_name(at, &under, &spec), &made.pieces));
+            if let Err(e) = kept {
+                eprintln!("kithd: {}: the next backup will be whole: {e}", list.display());
+            }
+        }
+        Ok::<_, String>(made)
+    });
+    let made = archived.await.map_err(|e| e.to_string())??;
+    let (blob, size) = (made.blob, made.size);
+    let since = whole.map(|(at, _)| at).filter(|_| made.partial);
+    let said = |mut entry: Value| {
+        if let Some(since) = since {
+            entry["since"] = since.into();
+        }
+        if job.spec.encrypted_with.is_some() {
+            entry["encrypted"] = true.into();
+        }
+        if let Some(why) = &why_whole {
+            entry["message"] = why.as_str().into();
+        }
+        entry
+    };
     let Some(bucket) = bucket else {
         // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
         // raised to what this Backup asks where this node may raise it.)
@@ -1099,17 +1555,67 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
             Ok(vec![wanted])
         })
         .await?;
-        let mut entry = json!({ "at": at, "size": size, "blob": blob });
+        let mut entry = said(json!({ "at": at, "size": size, "blob": blob }));
         if !refused.is_empty() {
-            entry["message"] = crate::blobs::copies_message(&refused);
+            let copies = crate::blobs::copies_message(&refused);
+            entry["message"] = match (&why_whole, copies.as_str()) {
+                (Some(why), Some(copies)) => format!("{why}; {copies}").into(),
+                _ => copies,
+            };
         }
         return Ok(entry);
     };
     // (The file is no Blob's: the blob store removes it in ten minutes.)
-    let object = format!("{}{}/{}-{}.tar", bucket.prefix, job.namespace, job.name, stamp(at));
+    let object = format!(
+        "{}{}/{}-{}.tar{}{}",
+        bucket.prefix,
+        job.namespace,
+        job.name,
+        stamp(at),
+        if since.is_some() { ".changes" } else { "" },
+        if job.spec.encrypted_with.is_some() { ".age" } else { "" }
+    );
     let limit = single_put_limit(&bucket.endpoint);
-    upload(&bucket, &blobs, &blob, &object, size, limit).await?;
-    Ok(json!({ "at": at, "size": size, "object": object }))
+    let tag = upload(&bucket, &blobs, &blob, &object, size, limit).await?;
+    let mut entry = said(json!({ "at": at, "size": size, "object": object, "hash": blob }));
+    if let Some(tag) = tag {
+        entry["tag"] = tag.into();
+    }
+    // (Before anything older goes: what changed is seen to be there, and so is a new whole copy, for with
+    // the last one goes all that was made against it. A whole one that the bucket will not say anything of
+    // stands on its own, on the word it gave when it took it, as a plain Backup's does.)
+    let seen = match job.spec.incremental == Some(true) {
+        true => is_there(shared, &job.namespace, Some(&bucket), &entry, since.is_none()).await,
+        false => Ok(None),
+    };
+    if let Ok(Some(tag)) = &seen {
+        entry["tag"] = tag.as_str().into();
+    }
+    if let Err(unseen) = seen {
+        if since.is_none() && !unseen.not_there {
+            let why = format!("sent, but not seen in the bucket: {}", unseen.why);
+            entry["message"] = match entry["message"].as_str() {
+                Some(said) => format!("{said}; {why}").into(),
+                None => why.into(),
+            };
+            return Ok(entry);
+        }
+        // (What is there of it is listed nowhere from now on: it does not stay. And where the bucket did not
+        // keep what it took, the next try, which sends as much again, is a long while off, as one too big is.
+        // One that could only not be looked at is tried again as after any failure.)
+        let mut why = format!(
+            "{object} was sent, and is not in the bucket as it was sent: {}",
+            unseen.why
+        );
+        if let Err(e) = s3(&bucket, reqwest::Method::DELETE, &object, None).await {
+            why = format!("{why}; nor was it removed: {e}");
+        }
+        return Err(Refused {
+            why,
+            oversize: unseen.not_there,
+        });
+    }
+    Ok(entry)
 }
 
 /// Does a Backup or an Image of `namespace` other than `but` still list `blob`? (The same
@@ -1172,10 +1678,16 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             _ = stopping.changed() => return,
         }
         let now = kith_api::store::now();
-        let jobs = {
-            let state = shared.store.lock().expect("a handler panicked holding the store");
-            due_after(&state.store, &me, checked, now)
+        let (jobs, lists) = {
+            let held = shared.store.lock().expect("a handler panicked holding the store");
+            let jobs = due_after(&held.store, &me, checked, now);
+            // (Looked at when there is something to do, and at the start.)
+            let look = checked == 0 || !jobs.is_empty();
+            (jobs, look.then(|| pieces_kept(&held.store, &state, &me)))
         };
+        if let Some(lists) = lists {
+            settle(&state, &lists);
+        }
         checked = now;
         let work = parallel(jobs.into_iter().map(|job| async {
             let made = make(&shared, &state, &job, now).await;
@@ -1192,12 +1704,14 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
                 Ok(new) => {
                     let keep = job.spec.keep.map_or(KEEP, |keep| keep as usize);
                     // (An entry whose Blob is gone cannot be restored: it takes no place from one that can.)
-                    let backups = {
+                    let (backups, lost) = {
                         let held = shared.store.lock().expect("a handler panicked holding the store");
                         restorable(&held.store, &job.namespace, std::mem::take(&mut job.backups))
                     };
                     let (kept, gone) = kept(backups, new, keep);
+                    // (What is left of those that cannot be restored goes too: nothing lists it from now on.)
                     remove = gone;
+                    remove.extend(lost.into_iter().filter(|old| !held(&kept, old)));
                     eprintln!("kithd: backup {} made ({} kept)", job.key, kept.len());
                     made_fields(kept, job.oversize)
                 }
@@ -1308,7 +1822,7 @@ pub async fn restore(
     let invalid = |why: String| ApiError::Store(Error::Invalid(why));
     let io = |why: String| ApiError::Store(Error::Io(why));
     let me = shared.members.me();
-    let (spec, dir, entry, address, cap) = {
+    let (spec, dir, entry, whole, secrets, address, cap) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         let backup = state
             .store
@@ -1317,17 +1831,22 @@ pub async fn restore(
         let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).map_err(|e| invalid(e.to_string()))?;
         let (dir, cap) = which.target(&state.store, &namespace, &spec.volume).map_err(invalid)?;
         let backups = backup.status.as_ref().and_then(|status| status["backups"].as_array());
-        let mut backups = backups.into_iter().flatten();
-        let entry = match which.at {
-            Some(at) => backups.find(|entry| entry["at"].as_u64() == Some(at)),
-            None => backups.next_back(),
+        let made = |at: u64| {
+            let mut backups = backups.into_iter().flatten();
+            backups.find(|entry| entry["at"].as_u64() == Some(at)).cloned()
         };
-        let entry = entry
-            .cloned()
-            .ok_or_else(|| invalid(format!("{key} has no such backup")))?;
+        let entry = match which.at {
+            Some(at) => made(at),
+            None => backups.and_then(|backups| backups.last()).cloned(),
+        };
+        let entry = entry.ok_or_else(|| invalid(format!("{key} has no such backup")))?;
+        // (The whole copy it was made against, if it was; an error when that is not listed.)
+        let whole = made_since(&entry)
+            .map(|at| made(at).ok_or_else(|| format!("the whole copy made at {at}, which it needs, is gone")));
+        let secrets = passphrases(&state.store, &namespace, &spec);
         let there = state.store.get(&format!("Node/{}", dir.node));
         let address = there.and_then(crate::view::Upstream::of);
-        (spec, dir, entry, address, cap)
+        (spec, dir, entry, whole, secrets, address, cap)
     };
     let what = vec![format!("{key} at {} into Volume/{namespace}/{}", entry["at"], dir.name)];
     // (Asked by a node, it was sent here as the node that has the volume: never sent on again.)
@@ -1396,18 +1915,38 @@ pub async fn restore(
         let state = shared.logs.parent().ok_or("kithd has no state directory")?;
         let into = crate::root_part::restore(state, &dir)?;
         let into = Destination::for_volume(&into)?;
-        match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
-            (Some(blob), _, _) => {
-                let archive = crate::blobs::here(&shared, &format!("Blob/{namespace}/{blob}")).await?;
-                let unpacked = tokio::task::spawn_blocking(move || unpack(&archive, &into, cap, which.replace)).await;
-                unpacked.map_err(|e| e.to_string())?
+        let blobs = crate::blobs::dir(&shared);
+        let fetch = |entry: Value| {
+            let (shared, namespace, spec, blobs) = (&shared, &namespace, &spec, &blobs);
+            async move {
+                let file: Held = match (entry["blob"].as_str(), entry["object"].as_str(), &spec.s3) {
+                    (Some(blob), _, _) => {
+                        let blob = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
+                        Held::Blob(blob)
+                    }
+                    (None, Some(object), Some(s3_spec)) => {
+                        download(&bucket(shared, namespace, s3_spec)?, object, blobs, cap).await?
+                    }
+                    _ => return Err("the backup says neither which blob nor which object it is".to_string()),
+                };
+                Ok((file.that_was_made(&entry).await?, entry["encrypted"] == true))
             }
-            (None, Some(object), Some(s3_spec)) => {
-                let bucket = bucket(&shared, &namespace, s3_spec)?;
-                from_bucket(&bucket, object, &crate::blobs::dir(&shared), into, cap, which.replace).await
-            }
-            _ => Err("the backup says neither which blob nor which object it is".to_string()),
-        }
+        };
+        let base = match &whole {
+            Some(whole) => Some(fetch(whole.clone()?).await?),
+            None => None,
+        };
+        let files = (fetch(entry.clone()).await?, base);
+        let (secrets, lacking) = match secrets {
+            Ok((secrets, _)) => (secrets, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        put_back(files, secrets, &blobs, into, cap, which.replace)
+            .await
+            .map_err(|e| match lacking {
+                Some(why) => format!("{e} ({why})"),
+                None => e,
+            })
     };
     let restored: Result<(), String> = restored.await;
     shared.audit.record(&caller, "restore", what, restored.clone());
@@ -1427,6 +1966,24 @@ mod tests {
     fn unpack(archive: &Path, dir: &Path, cap: u64) -> Result<(), String> {
         let target = Destination::open(dir).map_err(|e| e.to_string())?;
         super::unpack(archive, &target, cap, false)
+    }
+
+    /// `dir` as a Backup archives it, with no passphrase and nothing to compare it with.
+    fn archive_sparse(dir: &Path, blobs: &Path) -> Result<(String, u64), String> {
+        file::make(dir, blobs, None, None).map(|made| (made.blob, made.size))
+    }
+
+    /// The object `object` of `bucket` restored, as a restore does with one that is whole.
+    async fn from_bucket(
+        bucket: &Bucket,
+        object: &str,
+        blobs: &Path,
+        dir: Destination,
+        cap: u64,
+        replace: bool,
+    ) -> Result<(), String> {
+        let file = download(bucket, object, blobs, cap).await?;
+        put_back(((file, false), None), Vec::new(), blobs, dir, cap, replace).await
     }
 
     fn temp(name: &str) -> crate::scratch::Scratch {
@@ -1604,10 +2161,10 @@ mod tests {
         assert!(open_in(&held, "sub".as_ref()).is_err() && open_in(&held, "file".as_ref()).is_err());
 
         let mut tar = tar::Builder::new(Incoming::new(&blobs).unwrap());
-        put(&mut tar, &held, "sub".as_ref(), Path::new("./sub"), &was_dir).unwrap();
-        put(&mut tar, &held, "file".as_ref(), Path::new("./file"), &was_file).unwrap();
+        put(&mut tar, &held, "sub".as_ref(), Path::new("./sub"), &was_dir, false).unwrap();
+        put(&mut tar, &held, "file".as_ref(), Path::new("./file"), &was_file, false).unwrap();
         // The directory that was walked into is still the volume's, wherever its name points now.
-        pack(&mut tar, &sub, Path::new("./walked")).unwrap();
+        pack(&mut tar, &sub, Path::new("./walked"), false).unwrap();
         let (name, _) = tar.into_inner().unwrap().keep(None).unwrap();
         let mut packed = tar::Archive::new(std::fs::File::open(blobs.join(name)).unwrap());
         let mut found = Vec::new();
@@ -1789,7 +2346,7 @@ mod tests {
             json!({ "at": 1, "blob": "x", "size": 1 }),
             json!({ "at": 2, "blob": "gone", "size": 1 }),
         ];
-        let live = restorable(&store, "default", entries);
+        let (live, _) = restorable(&store, "default", entries);
         let (now_kept, gone) = kept(live, json!({ "at": 3, "blob": "y", "size": 1 }), 2);
         let ats: Vec<u64> = now_kept.iter().map(|e| e["at"].as_u64().unwrap()).collect();
         assert_eq!(ats, [1, 3]);
@@ -2189,21 +2746,63 @@ mod tests {
                     || header("authorization")
                         != authorization(method.as_str(), uri.path(), &signed, &payload, &date, &bucket)
                 {
-                    return (StatusCode::FORBIDDEN, Vec::new());
+                    return (StatusCode::FORBIDDEN, HeaderMap::new(), Vec::new());
                 }
+                // (A bucket gives an object a tag, another to other bytes: this one, but in `untagged`.)
+                let told = |bytes: &[u8]| {
+                    let mut told = HeaderMap::new();
+                    if !uri.path().starts_with("/untagged/") {
+                        told.insert("etag", format!("\"{}\"", blake3::hash(bytes)).parse().unwrap());
+                    }
+                    told
+                };
                 let mut objects = objects.lock().unwrap();
                 match method {
-                    Method::PUT => drop(objects.insert(uri.path().to_string(), body.to_vec())),
+                    // (For a test: one that says yes and keeps nothing, or half of it, or lets nobody look.)
+                    Method::PUT if objects.contains_key("loses") => return (StatusCode::OK, told(&body), Vec::new()),
+                    Method::PUT if objects.contains_key("halves") => {
+                        objects.insert(uri.path().to_string(), body[..body.len() / 2].to_vec());
+                        return (StatusCode::OK, told(&body), Vec::new());
+                    }
+                    // (Or keeps other bytes, as many; or answers with another tag than it gave.)
+                    Method::PUT if objects.contains_key("swaps") => {
+                        let mut other = body.to_vec();
+                        *other.last_mut().unwrap() ^= 1;
+                        objects.insert(uri.path().to_string(), other);
+                        return (StatusCode::OK, told(&body), Vec::new());
+                    }
+                    Method::HEAD if objects.contains_key("busy") && uri.path().contains(".changes") => {
+                        return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new(), Vec::new());
+                    }
+                    Method::HEAD if objects.contains_key("retags") => {
+                        let Some(found) = objects.get(uri.path()) else {
+                            return (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new());
+                        };
+                        let mut told = HeaderMap::new();
+                        told.insert("etag", format!("\"another-{}\"", blake3::hash(found)).parse().unwrap());
+                        told.insert("content-length", found.len().into());
+                        return (StatusCode::OK, told, Vec::new());
+                    }
+                    Method::HEAD if objects.contains_key("shut") => {
+                        return (StatusCode::FORBIDDEN, HeaderMap::new(), Vec::new());
+                    }
+                    Method::PUT => {
+                        objects.insert(uri.path().to_string(), body.to_vec());
+                        return (StatusCode::OK, told(&body), Vec::new());
+                    }
                     Method::DELETE => drop(objects.remove(uri.path())),
                     _ => {
-                        return objects
-                            .get(uri.path())
-                            .map_or((StatusCode::NOT_FOUND, Vec::new()), |found| {
-                                (StatusCode::OK, found.clone())
-                            });
+                        return objects.get(uri.path()).map_or(
+                            (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new()),
+                            |found| {
+                                let mut told = told(found);
+                                told.insert("content-length", found.len().into());
+                                (StatusCode::OK, told, found.clone())
+                            },
+                        );
                     }
                 }
-                (StatusCode::OK, Vec::new())
+                (StatusCode::OK, HeaderMap::new(), Vec::new())
             }
         };
         let app = axum::Router::new()
@@ -2668,6 +3267,75 @@ mod tests {
         assert!(said.to_string().contains("ends inside an entry"), "{said}");
     }
 
+    /// The file `name` in `dir`, `len` bytes long, with `data` at each of `at` and holes between:
+    /// whether this filesystem has holes.
+    fn holey(dir: &Path, name: &str, len: u64, at: &[u64], data: &[u8]) -> bool {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        std::fs::create_dir_all(dir).unwrap();
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_len(len).unwrap();
+        for at in at {
+            file.write_all_at(data, *at).unwrap();
+        }
+        file.metadata().unwrap().blocks() * 512 < len
+    }
+
+    /// A VM's disk is mostly holes. Its backup is as big as its data, and a restore gives the
+    /// same bytes back with the holes still holes.
+    #[test]
+    fn a_backup_of_a_sparse_file_takes_its_data_only_and_restores_the_same() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp("sparse-files");
+        let (from, blobs, into) = (root.join("from"), root.join("blobs"), root.join("into"));
+        std::fs::create_dir_all(&into).unwrap();
+        let mib = 1u64 << 20;
+        // (More runs than a header holds, and than one map after it: four and twenty-one.)
+        let many: Vec<u64> = (0..60).map(|run| run * mib).collect();
+        holey(&from, "many", 64 * mib, &many, &[7; 5000]);
+        holey(&from, "few", 64 * mib, &[mib], &[8; 4096]);
+        holey(&from, "ends-in-data", 16 * mib + 100, &[16 * mib], &[9; 100]);
+        let holes = holey(&from, "none", 64 * mib, &[], &[]);
+        std::fs::write(from.join("plain"), "plain").unwrap();
+        std::fs::write(from.join("z-after"), "after").unwrap();
+        if !holes {
+            return;
+        }
+        let (name, size) = archive_sparse(&from, &blobs).unwrap();
+        assert!(size < 2 * mib, "{size}");
+        unpack(&blobs.join(name), &into, u64::MAX).unwrap();
+        for file in ["many", "few", "none", "ends-in-data", "plain", "z-after"] {
+            let (was, is) = (std::fs::read(from.join(file)), std::fs::read(into.join(file)));
+            assert!(was.unwrap() == is.unwrap(), "{file}");
+        }
+        assert!(std::fs::metadata(into.join("many")).unwrap().blocks() * 512 < 2 * mib);
+        // What others read (a layer, a replica's copy, a download) has every byte.
+        let (_, whole) = archive(&from, &blobs).unwrap();
+        assert!(whole > 200 * mib, "{whole}");
+    }
+
+    /// A file with more holes than a map may list goes in too, its smallest holes as data, and
+    /// what was cut off a file while it is read is zeros, so that the entry is as long as said.
+    #[test]
+    fn a_sparse_entry_keeps_to_its_map_however_many_holes_there_are() {
+        let root = temp("sparse-many");
+        let (from, blobs, into) = (root.join("from"), root.join("blobs"), root.join("into"));
+        std::fs::create_dir_all(&into).unwrap();
+        let at: Vec<u64> = (0..RUNS as u64 + 500).map(|run| run * 16384).collect();
+        if !holey(&from, "disk", at.len() as u64 * 16384, &at, &[5; 4096]) {
+            return;
+        }
+        let file = std::fs::File::open(from.join("disk")).unwrap();
+        let runs = data_runs(&file, &file.metadata().unwrap());
+        assert!(runs.is_none_or(|runs| runs.len() <= RUNS));
+        let (name, _) = archive_sparse(&from, &blobs).unwrap();
+        unpack(&blobs.join(name), &into, u64::MAX).unwrap();
+        assert!(std::fs::read(from.join("disk")).unwrap() == std::fs::read(into.join("disk")).unwrap());
+        let mut read = Vec::new();
+        let mut cut = Runs::new(file, vec![(0, 4096), (1 << 40, 512)]);
+        std::io::Read::read_to_end(&mut cut, &mut read).unwrap();
+        assert_eq!((read.len(), read[0], read[4096]), (4608, 5, 0));
+    }
+
     /// A GNU sparse entry that says it is near 2^64 bytes long, with sparse maps after it
     /// (the tar crate adds 512 to where the next entry starts for each map, unchecked, past
     /// where its length put it): refused by name, as every sparse entry with maps after it is.
@@ -2844,6 +3512,467 @@ mod tests {
         // A tar's own overhead is let through: the size, doubled and a megabyte.
         assert_eq!(download_cap(100), 1_048_776);
         assert_eq!(download_cap(u64::MAX), u64::MAX);
+    }
+
+    /// The whole way, as a node goes it: a whole copy, two of what changed, one after the passphrase
+    /// changed (whole again), each listed in the status, and each restored from what the store lists.
+    #[tokio::test]
+    async fn an_incremental_encrypted_backup_is_made_listed_and_restored() {
+        let (shared, _dir) = crate::blobs::shared_with_blobs("backup-incremental", &[]).await;
+        shared.write_at(Command::MarkFields).await.unwrap();
+        let state = shared.logs.parent().unwrap().to_path_buf();
+        let me = shared.members.me().to_string();
+        let applied = |resources: Value| {
+            let resources = serde_json::from_value(resources).unwrap();
+            shared.submit(Command::Apply { resources, at: 1 })
+        };
+        let resource = |kind: &str, name: &str, spec: Value| {
+            json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                    "metadata": { "name": name, "namespace": "default" }, "spec": spec })
+        };
+        let secret = |data: Value| resource("Secret", "sealed", json!({ "data": data }));
+        applied(json!([
+            resource("Volume", "data", json!({ "node": me, "path": "data" })),
+            resource("Volume", "spare", json!({ "node": me, "path": "spare" })),
+            secret(json!({ "passphrase": "the first passphrase of them" })),
+            resource(
+                "Backup",
+                "nightly",
+                json!({ "volume": "data", "every": "24h", "keep": 2, "incremental": true, "encryptedWith": "sealed" })
+            ),
+        ]))
+        .await
+        .unwrap();
+        let key = "Backup/default/nightly";
+        let listed = || {
+            let held = shared.store.lock().unwrap();
+            let status = held.store.get(key).unwrap().status.clone();
+            status.map_or(vec![], |status| {
+                status["backups"].as_array().cloned().unwrap_or_default()
+            })
+        };
+        let volume = {
+            let held = shared.store.lock().unwrap();
+            crate::volumes::dir(&held.store, "default", "data").unwrap()
+        };
+        let files = crate::root_part::volume(&state, &volume).unwrap();
+        let mut noise = vec![0; 8 << 20];
+        blake3::Hasher::new().finalize_xof().fill(&mut noise);
+        std::fs::write(files.held().join("big"), &noise).unwrap();
+        // One round of `run` at `at`, after `note` was written.
+        let round = async |at: u64| {
+            std::fs::write(files.held().join("note"), at.to_string()).unwrap();
+            let mut jobs = {
+                let held = shared.store.lock().unwrap();
+                due_after(&held.store, &me, 0, at)
+            };
+            let job = jobs.pop().expect("one is due");
+            assert!(jobs.is_empty());
+            let new = make(&shared, &state, &job, at).await.unwrap();
+            let (there, _) = restorable(&shared.store.lock().unwrap().store, "default", job.backups.clone());
+            let (kept, gone) = kept(there, new, job.spec.keep.unwrap() as usize);
+            let fields = made_fields(kept, false).as_object().unwrap().clone();
+            let statuses = vec![(key.to_string(), fields)];
+            shared.submit(Command::Patch { statuses }).await.unwrap();
+            for old in &gone {
+                forget(&shared, &job, old).await.unwrap();
+            }
+        };
+        let day = 86_400;
+        for at in [day, 2 * day, 3 * day] {
+            round(at).await;
+        }
+        let entries = listed();
+        let since: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry["at"].as_u64(), made_since(entry)))
+            .collect();
+        // (Two are kept, and the whole one both of them need.)
+        assert_eq!(
+            since,
+            [
+                (Some(day), None),
+                (Some(2 * day), Some(day)),
+                (Some(3 * day), Some(day))
+            ]
+        );
+        let sizes: Vec<_> = entries.iter().map(|entry| entry["size"].as_u64().unwrap()).collect();
+        assert!(
+            sizes[0] > 8 << 20 && sizes[1] < 5 << 20 && sizes[2] < 5 << 20,
+            "{sizes:?}"
+        );
+        // Another passphrase: a whole one, since a restore of the changes would need both.
+        applied(json!([secret(
+            json!({ "passphrase": "the second passphrase of them" })
+        )]))
+        .await
+        .unwrap();
+        round(4 * day).await;
+        let entries = listed();
+        assert_eq!(made_since(entries.last().unwrap()), None);
+        assert_eq!(entries.len(), 3, "the third day's, the whole one it needs, and today's");
+        let restore = |at: Option<u64>| {
+            let path = RestorePath {
+                namespace: "default".into(),
+                name: "nightly".into(),
+                into: Some("spare".into()),
+            };
+            let which = Restore {
+                at,
+                replace: true,
+                into: None,
+            };
+            super::restore(
+                State(shared.clone()),
+                Extension(Caller::Admin),
+                UrlPath(path),
+                Query(which),
+            )
+        };
+        let spare = {
+            let held = shared.store.lock().unwrap();
+            crate::volumes::dir(&held.store, "default", "spare").unwrap()
+        };
+        let read = |name: &str| {
+            let there = crate::root_part::volume(&state, &spare).unwrap();
+            std::fs::read(there.held().join(name)).unwrap()
+        };
+        assert!(restore(None).await.is_ok());
+        assert!(read("note") == (4 * day).to_string().into_bytes() && read("big") == noise);
+        // What the first passphrase closed opens once it is there under another name.
+        assert!(restore(Some(3 * day)).await.is_err());
+        let both =
+            json!({ "passphrase": "the second passphrase of them", "passphrase-1": "the first passphrase of them" });
+        applied(json!([secret(both)])).await.unwrap();
+        assert!(restore(Some(3 * day)).await.is_ok());
+        assert!(read("note") == (3 * day).to_string().into_bytes() && read("big") == noise);
+        // The whole copy's Blob is gone: neither can be restored, so neither takes a place.
+        let blob = entries[0]["blob"].as_str().unwrap();
+        let key = format!("Blob/default/{blob}");
+        shared.submit_node(Command::Delete { key }).await.unwrap();
+        let (live, lost) = restorable(&shared.store.lock().unwrap().store, "default", entries);
+        // (The Blob of what changed is still there: it is given out to be let go of.)
+        assert_eq!((live.len(), lost.len()), (1, 2));
+        assert!(lost[1]["since"].is_u64() && lost[1]["blob"].is_string());
+        assert!(restore(Some(3 * day)).await.is_err());
+        // The list of pieces is this Backup's, for as long as it is an incremental one here.
+        let lists = pieces_kept(&shared.store.lock().unwrap().store, &state, &me);
+        settle(&state, &lists);
+        assert!(lists.len() == 1 && lists.iter().all(|list| list.is_file()));
+        settle(&state, &Default::default());
+        assert!(!state.join(PIECES).join("default").exists());
+    }
+
+    /// A passphrase short enough to try them all is refused, and so is a Secret with none.
+    #[test]
+    fn a_backups_passphrase_is_long_and_older_ones_come_after_it() {
+        let mut store = store(json!({}));
+        let spec: BackupSpec =
+            serde_json::from_value(json!({ "volume": "data", "every": "1h", "encryptedWith": "sealed" })).unwrap();
+        assert!(
+            passphrases(&store, "default", &spec)
+                .unwrap_err()
+                .contains("is not there")
+        );
+        let mut said = |data: Value| {
+            let secret = json!({ "apiVersion": "kith.dev/v1", "kind": "Secret", "metadata": { "name": "sealed" },
+                                 "spec": { "data": data } });
+            let resources = vec![serde_json::from_value(secret).unwrap()];
+            kith_store::run(&mut store, Command::Apply { resources, at: 0 }).unwrap();
+            passphrases(&store, "default", &spec)
+        };
+        assert!(said(json!({ "key": "x" })).unwrap_err().contains("has no passphrase"));
+        assert!(
+            said(json!({ "passphrase": "short" }))
+                .unwrap_err()
+                .contains("20 characters")
+        );
+        // (What YAML's `|` makes of a line: nobody could give it to `age -d`.)
+        let said_so = said(json!({ "passphrase": "correct horse battery staple\n" })).unwrap_err();
+        assert!(said_so.contains("a line end"), "{said_so}");
+        let long = "correct horse battery staple";
+        let (all, under) = said(json!({ "a": "other", "passphrase-old": "short", "passphrase": long })).unwrap();
+        assert_eq!(all, [long, "short"]);
+        assert_ne!(under, said(json!({ "passphrase": long })).unwrap().1);
+    }
+
+    /// Changes are made against a whole copy a restore finds: under one passphrase, in one bucket.
+    #[test]
+    fn a_backup_sent_to_another_bucket_or_under_another_secret_is_made_whole() {
+        let spec = |s3: Value| -> BackupSpec {
+            serde_json::from_value(json!({ "volume": "data", "every": "1h", "s3": s3 })).unwrap()
+        };
+        let to = |endpoint: &str, bucket: &str, prefix: &str| {
+            spec(json!({ "endpoint": endpoint, "bucket": bucket, "prefix": prefix, "secret": "keys" }))
+        };
+        let first = pieces_name(7, "s 1", &to("https://a.example", "one", "x/"));
+        // (An entry has its object's whole name, so another prefix is no other place.)
+        assert_eq!(first, pieces_name(7, "s 1", &to("https://a.example", "one", "y/")));
+        for other in [
+            pieces_name(8, "s 1", &to("https://a.example", "one", "x/")),
+            pieces_name(7, "s 2", &to("https://a.example", "one", "x/")),
+            pieces_name(7, "s 1", &to("https://b.example", "one", "x/")),
+            pieces_name(7, "s 1", &to("https://a.example", "two", "x/")),
+            pieces_name(7, "s 1", &spec(Value::Null)),
+        ] {
+            assert_ne!(first, other);
+        }
+    }
+
+    /// Changes are not kept against one whole copy for ever: all of them would be lost with it.
+    #[test]
+    fn a_backup_is_whole_again_after_thirty_days() {
+        let spec: BackupSpec = serde_json::from_value(json!({ "volume": "data", "every": "1h" })).unwrap();
+        let there = [
+            json!({ "at": 1000, "blob": "a" }),
+            json!({ "at": 2000, "blob": "b", "since": 1000 }),
+        ];
+        let day = 86_400;
+        assert_eq!(
+            against(&there, &spec, 1000 + 30 * day - 1).map(|(at, _)| at),
+            Some(1000)
+        );
+        assert_eq!(against(&there, &spec, 1000 + 30 * day), None);
+    }
+
+    /// The whole way by a bucket, encrypted: what changed is said to be kept only while the whole copy it
+    /// needs is there as it was sent; and a restore takes the very files that were made, not others that
+    /// open as well.
+    #[tokio::test]
+    async fn an_incremental_backup_in_a_bucket_leans_on_a_whole_copy_that_is_there() {
+        for name in ["examplebucket", "untagged"] {
+            let (bucket, objects) = fake_s3().await;
+            let (shared, _dir) = crate::blobs::shared_with_blobs(&format!("backup-{name}"), &[]).await;
+            let state = shared.logs.parent().unwrap().to_path_buf();
+            let me = shared.members.me().to_string();
+            let resource = |kind: &str, name: &str, spec: Value| -> kith_api::Resource {
+                serde_json::from_value(json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                    "metadata": { "name": name, "namespace": "default" }, "spec": spec }))
+                .unwrap()
+            };
+            let volume = {
+                let mut held = shared.store.lock().unwrap();
+                let s3 = json!({ "endpoint": bucket.endpoint, "bucket": name, "secret": "keys" });
+                for resource in [
+                    resource("Volume", "data", json!({ "node": me, "path": "data" })),
+                    resource("Volume", "spare", json!({ "node": me, "path": "spare" })),
+                    resource(
+                        "Secret",
+                        "sealed",
+                        json!({ "data": { "passphrase": "one passphrase for all of them" } }),
+                    ),
+                    resource(
+                        "Secret",
+                        "keys",
+                        json!({ "data": { "accessKey": bucket.access, "secretKey": bucket.secret } }),
+                    ),
+                    // (Put, not applied: the bucket of a test is on this machine, and speaks plain HTTP.)
+                    resource(
+                        "Backup",
+                        "nightly",
+                        json!({ "volume": "data", "every": "24h", "keep": 9, "s3": s3,
+                                                          "incremental": true, "encryptedWith": "sealed" }),
+                    ),
+                ] {
+                    held.store.put(resource);
+                }
+                crate::volumes::dir(&held.store, "default", "data").unwrap()
+            };
+            let files = crate::root_part::volume(&state, &volume).unwrap();
+            let mut noise = vec![0; 8 << 20];
+            blake3::Hasher::new().finalize_xof().fill(&mut noise);
+            std::fs::write(files.held().join("big"), &noise).unwrap();
+            let key = "Backup/default/nightly";
+            let day = 86_400;
+            let round = async |at: u64| {
+                std::fs::write(files.held().join("note"), at.to_string()).unwrap();
+                let job = due_after(&shared.store.lock().unwrap().store, &me, 0, at)
+                    .pop()
+                    .expect("one is due");
+                let new = make(&shared, &state, &job, at).await.unwrap();
+                let (kept, _) = kept(job.backups.clone(), new.clone(), 9);
+                let statuses = vec![(key.to_string(), made_fields(kept, false).as_object().unwrap().clone())];
+                shared.submit(Command::Patch { statuses }).await.unwrap();
+                new
+            };
+            let restore = async |at: u64| {
+                let path = RestorePath {
+                    namespace: "default".into(),
+                    name: "nightly".into(),
+                    into: Some("spare".into()),
+                };
+                let which = Restore {
+                    at: Some(at),
+                    replace: true,
+                    into: None,
+                };
+                let done = super::restore(
+                    State(shared.clone()),
+                    Extension(Caller::Admin),
+                    UrlPath(path),
+                    Query(which),
+                );
+                let done = done.await.map(drop).map_err(|e| match e {
+                    ApiError::Store(e) => e.to_string(),
+                    _ => "another error".into(),
+                });
+                let spare = crate::volumes::dir(&shared.store.lock().unwrap().store, "default", "spare").unwrap();
+                let there = crate::root_part::volume(&state, &spare).unwrap();
+                done.map(|()| {
+                    assert!(std::fs::read(there.held().join("big")).unwrap() == noise);
+                    std::fs::read_to_string(there.held().join("note")).unwrap()
+                })
+            };
+            let object = |entry: &Value| format!("/{name}/{}", entry["object"].as_str().unwrap());
+            let (first, second, third) = (round(day).await, round(2 * day).await, round(3 * day).await);
+            assert_eq!(
+                (made_since(&first), made_since(&second), made_since(&third)),
+                (None, Some(day), Some(day))
+            );
+            assert!(object(&second).ends_with(".tar.changes.age"), "{second}");
+            assert_eq!(first["tag"].is_string(), name != "untagged");
+            for at in [day, 2 * day, 3 * day] {
+                assert_eq!(restore(at).await, Ok(at.to_string()), "{name}");
+            }
+            // Two copies change places. Each opens with the passphrase, and is refused as the other.
+            let exchange = |a: &str, b: &str| {
+                let mut objects = objects.lock().unwrap();
+                let (one, other) = (objects[a].clone(), objects[b].clone());
+                objects.insert(a.into(), other);
+                objects.insert(b.into(), one);
+            };
+            exchange(&object(&second), &object(&third));
+            let said = restore(3 * day).await.unwrap_err();
+            assert!(said.contains("is not the one that was made then"), "{said}");
+            exchange(&object(&second), &object(&third));
+            assert!(restore(3 * day).await.is_ok());
+            // Another file of the same length in the place of the whole copy, and then none at all, as a
+            // bucket's own rules may do: each time the next backup is whole, says why, and needs no other.
+            let whole = objects.lock().unwrap()[&object(&first)].clone();
+            let mut other = whole.clone();
+            *other.last_mut().unwrap() ^= 1;
+            objects.lock().unwrap().insert(object(&first), other);
+            let fourth = round(4 * day).await;
+            assert_eq!(made_since(&fourth), None);
+            let why = fourth["message"].as_str().unwrap();
+            assert!(
+                why.contains("made whole, as the last whole copy (made at 86400)"),
+                "{why}"
+            );
+            assert_eq!(made_since(&round(5 * day).await), Some(4 * day));
+            objects.lock().unwrap().remove(&object(&fourth));
+            let sixth = round(6 * day).await;
+            assert!(
+                made_since(&sixth).is_none() && sixth["message"].as_str().unwrap().contains("404"),
+                "{sixth}"
+            );
+            assert_eq!(restore(6 * day).await, Ok((6 * day).to_string()));
+            assert!(restore(5 * day).await.is_err());
+            // A bucket that lets nobody look, as with keys that may only write: each copy is whole, once a
+            // day, and says so. Nothing is left there that is not listed.
+            objects.lock().unwrap().insert("shut".into(), Vec::new());
+            for at in [7 * day, 8 * day] {
+                let blind = round(at).await;
+                assert!(made_since(&blind).is_none() && objects.lock().unwrap().contains_key(&object(&blind)));
+                let said = blind["message"].as_str().unwrap();
+                assert!(
+                    said.contains("cannot be relied on") && said.contains("not seen in the bucket"),
+                    "{said}"
+                );
+            }
+            objects.lock().unwrap().remove("shut");
+            // One that takes a new whole copy and does not have it, or only half: that is no backup, nothing
+            // of it stays, what is listed stays listed, and the next try is not ten minutes off.
+            let due_at = |at: u64| due_after(&shared.store.lock().unwrap().store, &me, 0, at).pop();
+            objects
+                .lock()
+                .unwrap()
+                .retain(|name, _| !name.contains(&stamp(8 * day)));
+            let there: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+            // (Of other bytes, as many, a bucket with no tags says nothing: a restore does.)
+            let hows = ["loses", "halves", "swaps"];
+            for (n, how) in hows
+                .into_iter()
+                .take(if name == "untagged" { 2 } else { 3 })
+                .enumerate()
+            {
+                let at = (9 + 2 * n as u64) * day;
+                objects.lock().unwrap().insert(how.into(), Vec::new());
+                let job = due_at(at).expect("one is due");
+                let lost = make(&shared, &state, &job, at).await.err().unwrap();
+                assert!(lost.why.contains("was sent, and is not in the bucket"), "{}", lost.why);
+                objects.lock().unwrap().remove(how);
+                assert!(
+                    there.iter().eq(objects.lock().unwrap().keys()),
+                    "{how}: something was left behind"
+                );
+                let fields = refused_fields(&lost.why, lost.oversize, at, job.oversize);
+                let statuses = vec![(key.to_string(), fields.as_object().unwrap().clone())];
+                shared.submit(Command::Patch { statuses }).await.unwrap();
+                assert!(due_at(at + 601).is_none() && due_at(at + day).is_some(), "{how}");
+            }
+            // One that answers with another tag than it gave when it took them, for the same bytes: good
+            // copies, and the tag it answers with is noted, so what changed can lean on the whole one.
+            if name != "untagged" {
+                objects.lock().unwrap().insert("retags".into(), Vec::new());
+                let whole = round(20 * day).await;
+                assert!(
+                    made_since(&whole).is_none() && !whole["message"].to_string().contains("not seen"),
+                    "{whole}"
+                );
+                assert!(whole["tag"].as_str().unwrap().contains("another-"), "{whole}");
+                let changed = round(21 * day).await;
+                assert_eq!(
+                    (made_since(&changed), changed["message"].is_null()),
+                    (Some(20 * day), true)
+                );
+                assert_eq!(restore(21 * day).await, Ok((21 * day).to_string()));
+                // What changed is sent, and the bucket is too busy to say that it has it: it is removed, and
+                // tried again soon, not a day later.
+                let there: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+                objects.lock().unwrap().insert("busy".into(), Vec::new());
+                let job = due_at(22 * day).expect("one is due");
+                let busy = make(&shared, &state, &job, 22 * day).await.err().unwrap();
+                assert!(busy.why.contains("503") && !busy.oversize, "{}", busy.why);
+                objects.lock().unwrap().remove("busy");
+                assert!(
+                    there.iter().eq(objects.lock().unwrap().keys()),
+                    "something was left behind"
+                );
+            }
+        }
+    }
+
+    /// The cluster's own store: a whole copy whose bytes rotted on the disk is not leaned on either.
+    #[tokio::test]
+    async fn an_incremental_backup_reads_the_whole_copy_it_leans_on() {
+        let bytes = blake3::hash(b"whole").to_hex()[..62].to_string();
+        let (shared, _dir) = crate::blobs::shared_with_blobs("backup-rot", &[(&bytes, crate::blobs::BACKUP)]).await;
+        let file = crate::blobs::dir(&shared).join(&bytes);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let entry = json!({ "at": 1, "size": 5, "blob": bytes });
+        std::fs::write(&file, "whole").unwrap();
+        assert_eq!(is_there(&shared, "default", None, &entry, false).await, Ok(None));
+        std::fs::write(&file, "whol?").unwrap();
+        let said = is_there(&shared, "default", None, &entry, false).await.unwrap_err().why;
+        assert!(said.contains("is not the one that was made then"), "{said}");
+    }
+
+    /// A whole copy goes once no kept one was made against it, and not before.
+    #[test]
+    fn a_whole_copy_stays_as_long_as_a_kept_one_needs_it() {
+        let entry = |at: u64, since: Option<u64>| json!({ "at": at, "blob": format!("b{at}"), "since": since });
+        let ats = |entries: &[Value]| entries.iter().map(|e| e["at"].as_u64().unwrap()).collect::<Vec<_>>();
+        let there = vec![entry(1, None), entry(2, Some(1)), entry(3, Some(1))];
+        let (now, gone) = kept(there, entry(4, None), 2);
+        assert_eq!((ats(&now), ats(&gone)), (vec![1, 3, 4], vec![2]));
+        let (now, gone) = kept(now, entry(5, Some(4)), 2);
+        assert_eq!((ats(&now), ats(&gone)), (vec![4, 5], vec![1, 3]));
+        // And one is due at once when the newest needs a whole copy that is gone.
+        let status = json!({ "backups": [{ "at": 100, "blob": "gone" }, { "at": 200, "blob": "x", "since": 100 }] });
+        assert_eq!(due(&store(status), "a", 300).len(), 1);
+        let status = json!({ "backups": [{ "at": 100, "blob": "x" }, { "at": 200, "blob": "x", "since": 100 }] });
+        assert_eq!(due(&store(status), "a", 300).len(), 0);
     }
 
     #[tokio::test]

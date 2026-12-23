@@ -661,6 +661,33 @@ and drops what a client claims about its origin (`Forwarded`, other `X-Forwarded
 `X-Real-IP`, headers with `_`). Ambiguous framing gets 400; a head is at most 100 headers, ~64
 KiB, 30 seconds. WebSocket is the only upgrade; no HTTP/2, and no `proxyProtocol`.
 
+### A link to one Service, for a while
+
+To show somebody what runs in the cluster, make a link that opens one Service, through a node of
+yours that serves ingress at a public address:
+
+```sh
+kith share web --host '*.share.example.org' --for 4h
+# https://3f0c9a51d2.share.example.org/?kith-share=…
+```
+
+- **Before the first one:** a DNS record `*.share.example.org` that names that node, its ports 80 and
+  443 open, and an ACME authority set up, as for any exposed host. `--host demo.example.org` takes one
+  name instead of a new one each time.
+- **The link is the key.** Whoever has it is first shown a page that says whose site this is and until
+  when, and goes on with a click; a cookie then opens the host in that browser. Without the link every
+  request is answered 403, whatever its path. The host's name is no secret (certificates are published),
+  the key is: it is printed once, and the store has its hash only. An app or a `curl` sends the cookie
+  itself: `Cookie: __Host-kith-share=KEY`.
+- **It ends** at its time (`--for`: 4 hours unless said, 30 days at most) for everyone, open
+  connections included, and says so for a day; then the host is served no more. `kith share` makes a
+  Service of its own beside the one it shares, `web-share-3f0c9a51d2`: `kith delete` it to end the
+  link sooner, for who is in already too, or to clear it away after (the next `kith share` names those
+  that ended). A name of your own can be shared again once its last link has ended or is deleted.
+- The Service behind it sees HTTP/1.1 requests, with the visitor's address in `X-Forwarded-For`, and
+  asks for its own password if it has one: a link lets in whoever it is passed on to. It is
+  refused until every node is updated (store format 11).
+
 ### A name on the LAN with `NAME.kith.local`
 
 Give a Service a name that devices on your network can find with mDNS. Start the ingress
@@ -1192,6 +1219,78 @@ documentation, not a device: check your version.
 kithd then sees the resolver, not each device, as the client: include it in the zone's `clients`
 (`[192.0.2.1/32]`). `dig @<house resolver> www.apps.example.test` should give kithd's answer,
 and other names the same answer as before.
+
+### Writing the names into the server
+
+Forwarding needs no password and is the better way. For a server that cannot forward a zone, or a
+house where nothing should depend on a node to answer, the package
+[`packages/home-dns`](../../packages/home-dns) writes the names into it, and removes them when they
+go: into AdGuard Home (its DNS rewrites), Technitium (records of a primary zone it has) or a UniFi
+gateway (DNS records of its local API). It can also tell the UniFi gateway's DHCP to hand out the
+cluster's DNS nodes. First give it an Identity that may list four kinds and nothing more, and the
+server's password. (Where the server has no `https://`, add `--set plain=true`: the password then
+crosses your network in the clear every 30 seconds, for anybody on it to read.)
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Namespace
+metadata: { name: home-dns }
+---
+apiVersion: kith.dev/v1
+kind: Identity
+metadata: { name: home-dns }
+spec:
+  workloads: [{ namespace: home-dns, names: [home-dns] }]
+---
+apiVersion: kith.dev/v1
+kind: Role
+metadata: { name: home-dns }
+spec:
+  rules:
+    - { kinds: [Node, Service, DNSZone, DNSRecord], verbs: [list] }
+---
+apiVersion: kith.dev/v1
+kind: RoleBinding
+metadata: { name: home-dns }
+spec: { role: home-dns, subjects: [home-dns] }
+---
+apiVersion: kith.dev/v1
+kind: Secret
+metadata: { name: home-dns, namespace: home-dns }
+spec:
+  data: { user: admin, password: "..." }   # AdGuard Home; `token: "..."` for the other two
+```
+
+```sh
+kith package render packages/home-dns --name home-dns -n home-dns \
+  --set kind=adguard --set url=https://192.0.2.2 --set 'domains=[apps.example.test]' | kith apply -f -
+kith logs Workload/home-dns -n home-dns     # what it added and removed, or why it is not in step
+```
+
+- **Which names:** the hosts Services expose, at the LAN address of each node that serves ingress,
+  and the A, AAAA and CNAME `DNSRecord`s of zones with no `clients`. Only those under `domains`:
+  whoever may apply a Service chooses its host, so name a domain that holds nothing else of yours.
+- **It changes only what it made.** The list is in a small Volume the package claims. A name that
+  has another record in the server is left as it is, and the log says so. If that Volume is lost,
+  what it made before counts as yours: remove by hand what should go.
+- **To stop using it**, render it once more with `--set remove=true` and apply that: it takes back all it
+  made, and what the DHCP handed out before. Then delete it. Deleted without that, its names stay, and
+  one day point at an address another device has.
+- **Nothing is removed** when the cluster cannot be read, when no node that serves ingress has a LAN
+  address, or when more than three names and more than half of what it made (`shrink: 50`) would go
+  at once. If that is meant, set `shrink=100` until they are gone.
+- **UniFi:** `url` is the gateway's `https://` address, and `pin` the SHA-256 of its certificate
+  (`openssl s_client -connect 192.0.2.1:443 </dev/null | openssl x509 -outform der | sha256sum`, once,
+  from a network you trust): the key can do all that its maker may, so it is sent to that certificate
+  only. A gateway takes no wildcard names. `dhcpNetwork=Home` sets the DNS servers of that network's
+  DHCP to the nodes that answer DNS on port 53, three at most, and the gateway last. The nodes get that
+  list too: each leaves the other DNS nodes out of whom it asks while the list names anybody else,
+  and so asks the gateway. A name one DNS node asks another for is not passed on to a third. Tell them
+  `--dns-upstream` where the gateway is not to be asked.
+- **What the password can do** is on you: AdGuard Home's is its admin's. Whoever may apply a Workload in
+  the package's namespace, or is root on the node it runs on, can read it. Give nobody a grant there.
+- Written from the servers' published API descriptions (UniFi Network 10.1) and tried against
+  stand-ins of them, not yet against a device.
 
 ### This machine's own programs: `--resolver`
 

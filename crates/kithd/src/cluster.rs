@@ -1082,7 +1082,13 @@ pub fn node_router(shared: Arc<Shared>) -> Router {
                 .put(crate::blobs::take)
                 .layer(DefaultBodyLimit::max(8 << 20)),
         )
-        .route("/v1/volume-copy/{namespace}/{name}", get(crate::replicas::copy))
+        // (A list of 32 bytes a piece: see `delta::PIECES`.)
+        .route(
+            "/v1/volume-copy/{namespace}/{name}",
+            get(crate::replicas::copy)
+                .post(crate::replicas::changes)
+                .layer(DefaultBodyLimit::max(crate::delta::PIECES * 32)),
+        )
         .route(
             "/v1/volume-key/{namespace}/{name}",
             get(crate::encrypted::get).put(crate::encrypted::put),

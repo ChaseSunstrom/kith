@@ -81,8 +81,10 @@ fn other_names(store: &Store, node: &str) -> BTreeSet<String> {
     let backups = store.list(Some("Backup"));
     for backup in backups.filter(|backup| crate::worker::of_its_volume(store, backup, node)) {
         named.insert(backup.key());
-        let secret = backup.spec["s3"]["secret"].as_str();
-        named.extend(secret.map(|secret| format!("Secret/{}/{secret}", namespace(backup))));
+        // (The keys of its bucket, and the passphrase of its archives.)
+        let secrets = [&backup.spec["s3"]["secret"], &backup.spec["encryptedWith"]];
+        let secrets = secrets.into_iter().filter_map(serde_json::Value::as_str);
+        named.extend(secrets.map(|secret| format!("Secret/{}/{secret}", namespace(backup))));
     }
     // The node an Exit names holds its tunnel: it alone is sent the Exit and the Secret of its key.
     for exit in store.list(Some("Exit")).filter(|exit| exit.spec["node"] == node) {
@@ -1160,6 +1162,12 @@ spec: {}
                 .count()
         };
         assert_eq!((secrets("w"), secrets("nobody")), (2, 0));
+        // The passphrase its Backups are encrypted with is named here too.
+        let mut sealed = store.get("Backup/default/nightly").unwrap().clone();
+        sealed.spec["encryptedWith"] = "other".into();
+        let mut with = self::store();
+        with.put(sealed);
+        assert!(named(&with, "w").contains("Secret/default/other"));
 
         // The store is where it was: nothing is sent.
         assert_eq!(round_of(&store, 7, |_| Some(BTreeSet::new()), "w", &mut last), None);

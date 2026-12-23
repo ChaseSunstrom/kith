@@ -7,9 +7,11 @@ builder: registry.example/tools:1
 # to set file owners under /out. The node must support id-mapped mounts.
 pod: false
 # The steps: a shell script, run in the builder with /out mounted. Whatever it leaves under
-# /out is the whole root of the image (no base image is put under it): programs with their
+# /out is the whole root of the image, unless `from` puts another under it: programs with their
 # libraries, or static ones.
 script: ""
+# An Image of this namespace that /out goes on: only what is new or changed is left there then.
+from: ""
 # The image is served as localhost:5000/NAMESPACE/RELEASE:TAG. A node keeps a tag it has
 # pulled: give each build that should roll out a new tag.
 tag: "1"
