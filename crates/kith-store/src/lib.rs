@@ -1063,7 +1063,8 @@ pub fn reported(old: Option<serde_json::Value>, node: &str, said: Option<serde_j
     // Stable: the units of one replica stay in the order its node gave them.
     containers.sort_by_key(place);
     let mut status = said.unwrap_or_else(|| old.clone());
-    // (`migrations` and `off` are there from format 11 on only ([`FIELDS`]): no member still runs a build that drops them.)
+    // (`migrations` and `off` are there from format 11 on only ([`FIELDS`]), and no build that takes its mark drops
+    // them: batches C3 and C5 are both on main before an image is built.)
     for kept in ["nodes", "unschedulable", "asleep", "migrations", "off"] {
         match old.get(kept) {
             Some(value) => status.insert(kept.into(), value.clone()),

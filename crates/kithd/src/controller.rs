@@ -2803,6 +2803,13 @@ impl Controller {
             let pid = handle.map(Handle::pid);
             crate::vm_migrate::tend(shared, &slot.owner, slot.replica, slot.moving, pid, over);
         }
+        for resource in resources.iter().filter(|resource| resource.kind == "Workload") {
+            let Some(me) = me else { break };
+            let mine = |slot: &&Slot| matches!(slot.run, Run::Exec(_)) && slot.owner == resource.key();
+            crate::vm_migrate::turn_down(shared, resource, me, |replica| {
+                self.slots.values().filter(mine).any(|slot| slot.replica == replica)
+            });
+        }
         // What a replica mounted of its own goes with it.
         let replicas = self
             .slots
@@ -5117,6 +5124,40 @@ mod tests {
         );
         controller.reconcile(&shared, &stopping).await;
         assert!(controller.slots.is_empty());
+    }
+
+    /// A target that has no machine for the move says so, for it would hold the replica with nothing running: the
+    /// template is a container's by now, or this node's policy refuses it, or it cannot be read here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_that_has_no_machine_for_the_move_says_that_it_failed() {
+        let key = "Workload/default/vm";
+        for case in ["container", "policy", "unread"] {
+            let (shared, _dir, mut controller) = leading(&format!("no-{case}"), &vm("vm", "always", "")).await;
+            match case {
+                "container" => {
+                    let mut state = shared.store.lock().unwrap();
+                    let mut other = state.store.get(key).unwrap().clone();
+                    other.spec["template"] = json!({ "containers": [{ "name": "c", "image": "example.org/c" }] });
+                    state.store.apply(other).unwrap();
+                }
+                "policy" => controller.policy = "no-vms".parse().unwrap(),
+                _ => newer_field(&mut shared.store.lock().unwrap().store, key, "graceful"),
+            }
+            let record = json!({ "to": "a", "from": "b", "phase": "starting", "at": 1, "spec": 1 });
+            says_of(&shared, key, json!({ "nodes": { "0": "a" }, "migrations": { "0": record } }));
+            let (_stop, stopping) = watch::channel(false);
+            let mut said = Value::Null;
+            for _ in 0..50 {
+                controller.reconcile(&shared, &stopping).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                said = status_of(&shared, key)["migrations"]["0"].clone();
+                if said["phase"] != "starting" {
+                    break;
+                }
+            }
+            assert_eq!((&said["phase"], &said["from"]), (&json!("failed"), &json!("b")), "{case}: {said}");
+            assert!(said["reason"].as_str().unwrap().contains("node a does not run it"), "{case}: {said}");
+        }
     }
 
     /// A port of the node that something has: the machine is not started into it, and says whose it is.

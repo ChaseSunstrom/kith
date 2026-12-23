@@ -242,9 +242,15 @@ pub(crate) fn tend(shared: &Arc<Shared>, key: &str, replica: u32, part: Option<P
     let dir = own_dir(shared.logs.parent().unwrap_or(&shared.logs), &key, replica);
     let waits = |marker| pid.is_some() && dir.join(marker).exists();
     match part {
-        // (Each pass till the record has it: a word with no leader to take it is lost.)
+        // (Each pass till the record has it: a word with no leader to take it is lost. Not before QEMU answers that
+        // it waits: the source comes at once, and one that finds no socket fails the move.)
         Some(Part::Asked) if pid.is_some() => {
-            tokio::spawn(async move { say_phase(&shared, &key, replica, "listening", None).await });
+            tokio::spawn(async move {
+                let status = ask(&dir.join(crate::vm::CONTROL), |qmp| qmp.status()).await;
+                if status.is_ok_and(|status| status.state == "inmigrate") {
+                    say_phase(&shared, &key, replica, "listening", None).await;
+                }
+            });
         }
         Some(_) if over => {
             // (A source's machine that ended with all of it at the target is the target's to run.)
@@ -260,6 +266,21 @@ pub(crate) fn tend(shared: &Arc<Shared>, key: &str, replica: u32, part: Option<P
             tokio::spawn(settle(shared, key, replica, dir));
         }
         _ => {}
+    }
+}
+
+/// The target's word where it has no machine for a move the record names it for (`has`, by replica): its template
+/// is no machine's any more, or not this node's to run. Unsaid, the replica would be held here with nothing running.
+pub(crate) fn turn_down(shared: &Arc<Shared>, resource: &kith_api::Resource, me: &str, has: impl Fn(u32) -> bool) {
+    let status = resource.status.as_ref().unwrap_or(&Value::Null);
+    let records = status[RECORDS].as_object().into_iter().flatten();
+    for replica in records.filter_map(|(replica, _)| replica.parse::<u32>().ok()) {
+        let target = part(status, replica, me).is_some_and(|part| part != Part::Source);
+        if target && !has(replica) {
+            let (shared, key) = (shared.clone(), resource.key());
+            let why = Some(format!("node {me} does not run it as a machine"));
+            tokio::spawn(async move { say_phase(&shared, &key, replica, "failed", why).await });
+        }
     }
 }
 
@@ -1236,6 +1257,11 @@ pub(crate) fn recheck(
         other => return other,
     };
     for (replica, record) in records.iter_mut() {
+        // (A template that is another now: there is no machine to give back. The replica is the target's, to be
+        // started there as it is asked for, and the record is over.)
+        if record["phase"] == "starting" && record["spec"]["template"] != spec["template"] {
+            record["phase"] = "running".into();
+        }
         // (Once the replica is the target's, that node's word ends the move, or its loss: `switch`.)
         let over = |phase| record["phase"] == phase;
         if !record.is_object() || ["failed", "starting", "running"].into_iter().any(over) {
@@ -2281,6 +2307,31 @@ mod moves {
         assert_eq!(mv.phase(&mv.world.b), "starting", "it said nothing of running");
         mv.pass(&mv.world.b, "failed").await;
         mv.a_goes_on(&[], "ended while it moved").await;
+    }
+
+    /// The Workload is changed while its machine is about to run on the target: another template leaves nothing to
+    /// give back, so the record is over and the replica the target's; more replicas of the same change nothing.
+    #[tokio::test]
+    async fn move_of_a_template_that_changed_at_its_end_is_over_at_the_target() {
+        let mut mv = Move::new("mv-changed", Role::Target { expect: LEN }).await;
+        mv.arrived().await;
+        let change = |mv: &Move, change: &dyn Fn(&mut Value)| {
+            for shared in [&mv.world.a, &mv.world.b] {
+                let mut state = shared.store.lock().unwrap();
+                let mut vm = state.store.get(VM).unwrap().clone();
+                change(&mut vm.spec);
+                state.store.apply(vm).unwrap();
+            }
+        };
+        change(&mv, &|spec| spec["replicas"] = 2.into());
+        let status = mv.lead(&[]);
+        assert_eq!(status[RECORDS]["0"]["phase"], "starting", "{status}");
+        change(&mv, &|spec| {
+            spec["template"] = json!({ "containers": [{ "name": "c", "image": "example.org/c" }] });
+        });
+        let status = mv.lead(&[]);
+        assert_eq!((&status["nodes"]["0"], &status[RECORDS]), (&json!("b"), &json!({})), "{status}");
+        assert_eq!((part(&status, 0, "a"), part(&status, 0, "b")), (None, None));
     }
 
     /// The target's node is lost with the machine not said to run: the source has it again. The source's is
