@@ -351,6 +351,33 @@ impl Device {
         // (At once: a mesh with traffic shakes hands within a millisecond of it, and then not for two minutes.
         // After it, not before: one that ended in between may be the old key's, and is not taken for this one's.)
         self.keyed = Some(since_1970());
+        self.greet()
+    }
+
+    /// Have every peer that is kept alive shaken hands with now, where there is no session with it. A new key
+    /// sends nothing by itself, and with no traffic it could be that nothing ever is sent: what a peer goes on
+    /// sending by the old session puts this end's own keepalive off each time. (The kernel sends one at once
+    /// when the interval goes from none to some.)
+    fn greet(&mut self) -> Result<()> {
+        let kept = self.had.iter().flatten().filter(|(_, peer)| peer.keepalive > 0);
+        let kept: Vec<(Key, u16)> = kept.map(|(key, peer)| (*key, peer.keepalive)).collect();
+        let every = |some: &[(Key, u16)], on: bool| {
+            let peer = |(key, seconds): &(Key, u16)| {
+                WireguardPeer(vec![
+                    WireguardPeerAttribute::PublicKey(*key),
+                    WireguardPeerAttribute::Flags(WireguardPeerFlags::UpdateOnly),
+                    WireguardPeerAttribute::PersistentKeepalive(if on { *seconds } else { 0 }),
+                ])
+            };
+            vec![WireguardAttribute::Peers(some.iter().map(peer).collect())]
+        };
+        for some in kept.chunks(16) {
+            if let Err(e) = self.set(every(some, false)).and_then(|()| self.set(every(some, true))) {
+                // (What the peers have now is not known: all of it is set again next time.)
+                self.had = None;
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -863,6 +890,7 @@ mod tests {
             return crate::netns::skip(name, LO_ONLY_HOW);
         }
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        up(1).unwrap(); // (the two call each other over the loopback)
         let at = |net: u128, host: u128| Ipv6Addr::from((0xfd00 + net) << 112 | host);
         let (old, new, strange) = ([7; 32], [9; 32], [11; 32]);
         let mut a = Device::ensure("wg-shake-a", &old, 33331, at(0, 1)).unwrap();
@@ -919,6 +947,54 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         let seen = a.peers().unwrap().remove(0);
         assert!(seen.handshake.is_some() && !on_this(&seen), "{seen:?}");
+        a.remove().unwrap();
+        b.remove().unwrap();
+    }
+
+    /// With no traffic at all: the other end goes on sending its keepalives by the old session, more often than
+    /// this end's are due, so these never are. The new key is shaken hands on all the same.
+    #[test]
+    fn lo_only_a_new_key_is_shaken_hands_on_in_a_quiet_mesh() {
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_a_new_key_is_shaken_hands_on_in_a_quiet_mesh", LO_ONLY_HOW);
+        }
+        up(1).unwrap(); // (the two call each other over the loopback)
+        let at = |net: u128| Ipv6Addr::from((0xfd00 + net) << 112 | 1);
+        let (old, new) = ([7; 32], [9; 32]);
+        let mut a = Device::ensure("wg-quiet-a", &old, 33341, at(0)).unwrap();
+        let mut b = Device::ensure("wg-quiet-b", &[8; 32], 33342, at(1)).unwrap();
+        let peer = |key: Key, port: Option<u16>, keepalive: u16| Peer {
+            key,
+            endpoint: port.map(|port| (Ipv4Addr::LOCALHOST, port).into()),
+            allowed: Vec::new(),
+            keepalive,
+        };
+        b.set_peers(&[
+            peer(public_of(&old).unwrap(), Some(33341), 1),
+            peer(public_of(&new).unwrap(), None, 0),
+        ])
+        .unwrap();
+        a.set_peers(&[peer(b.public_key().unwrap(), Some(33342), 3)]).unwrap();
+        let within = |a: &mut Device, seconds: u64, is: &dyn Fn(&Seen) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(seconds);
+            while std::time::Instant::now() < until {
+                if is(&a.peers().unwrap()[0]) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(within(&mut a, 20, &|seen| seen.handshake.is_some()), "no handshake");
+        // (Long enough for the other end's keepalives to be under way.)
+        std::thread::sleep(Duration::from_millis(1500));
+        a.set_private_key(&new).unwrap();
+        let on_this = |seen: &Seen| matches!((seen.handshake, seen.on_key), (Some(ago), Some(key)) if ago < key);
+        assert!(
+            within(&mut a, 12, &on_this),
+            "nobody began a handshake: {:?}",
+            a.peers()
+        );
         a.remove().unwrap();
         b.remove().unwrap();
     }
