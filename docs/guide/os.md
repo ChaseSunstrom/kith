@@ -73,13 +73,13 @@ As process 1, kithd:
   step, and nothing outweighs it. Before the clock was ever set (it reads before 2026) the first
   answer is enough. After that only that server, or a strict majority of all voters (three at
   least), moves it by any step; the leader and a server the network names move it by ten seconds in
-  all, together, and more is left and said in the status and the log, with what you can do
+  all, together, which come back at 8.6 s a day, and more is left and said in the status and the log, with what you can do
   ([the time](cluster.md#one-time-for-the-cluster)). A node that runs alone for long, one of two voters and a
   worker should have a server named. A node whose clock is not yet set answers its peers' time
   question with a 503. Each Node's status says its `clock`: the server, the offset and whether it
   stepped it. A step is written to the hardware clock (the RTC, in UTC) too, so a restarted node
-  boots with the time it had (not the first answer of a network alone, before the clock was ever
-  set: only the server you name, the leader, or a server the leader agrees with); a write that
+  boots with the time it had (not a first answer to a clock that was not set, from the network or the
+  leader, unless it is the server you name); a write that
   fails is in the status as `rtcError` and in the log, and the step still counts. A node under the `hardened` policy does not set its clock, either of them: its
   status says the offset and the refusal;
 - reads its own arguments after ` -- ` on the command line: `console=ttyS0 kith.hostname=alpha

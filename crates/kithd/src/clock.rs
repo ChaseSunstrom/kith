@@ -11,13 +11,15 @@
 //! not asked while the operator's is); and the cluster's leader (`GET /v1/clock` on the
 //! cluster port, a node asking another over mutual TLS: a closed network with one clock in
 //! it still has one time). Before the clock was ever set (it reads before `FLOOR_US`) the first answer
-//! is enough. After, only two move it by any step: the operator's server, which is followed alone and
+//! is enough, and is no more than that ([`Stands`]). After, only two move it by any step: the operator's server, which is followed alone and
 //! never outweighed, and a strict majority of all voters, three at least, that agree with each other
-//! within two seconds (`agreed_by_voters`: a voter asks the others at each check, the leader too).
+//! within two seconds and are set themselves (`agreed_by_voters`: a voter asks the others at each
+//! check, the leader too).
 //! Every other is one source, alone or two together: the leader, marked or not, and a server the
-//! network names. They move it by ten seconds in all (`ONE_SOURCE_US`). So one machine that was taken
+//! network names. They move it by ten seconds in all, which come back at 8.6 s a day (`ONE_SOURCE_US`). So one machine that was taken
 //! and leads cannot take the others' clocks along, and with them the certificates' dates and the
-//! bound on Raft's terms (`terms.rs`).
+//! bound on Raft's terms (`terms.rs`). It can where it answers in the place of the operator's server:
+//! SNTP is not signed, and that server is followed by any step.
 //!
 //! `/v1/clock` says `kith-clock: server` beside the time when the operator's time server (`kith.ntp`
 //! or `spec.ntp`; a network's, plain UDP that anyone on the wire can answer, never) or a leader that
@@ -43,6 +45,7 @@
 
 use nix::time::{ClockId, clock_settime};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -58,15 +61,71 @@ use std::sync::Arc;
 const STEP_OVER_US: i64 = 2_000_000;
 /// Two sources say the same time when their offsets are this near (see `ask`).
 const AGREE_US: i64 = 1_000_000;
-/// What one source that is not the operator's may step a set clock by, all steps together, until
-/// the leader agrees (a clock without a battery drifts by seconds in days; a spoofed
-/// server must not walk it by sub-hour steps, repeated).
+/// What one source that is not the operator's may step a set clock by, all steps together; and how fast that comes
+/// back, in millionths of the time since: 8.6 s a day, more than a clock without a battery drifts. (So one source
+/// alone, which may have been taken, moves a clock by 53 minutes in a year at the most.)
 const ONE_SOURCE_US: i64 = 10_000_000;
+const BACK_PPM: i64 = 100;
 /// 2026-01-01: a clock before it was never set (a machine that starts in 1970), one after it
 /// was, and a network's word alone does not move it by years. Stale in time, never wrong.
 pub(crate) const FLOOR_US: i64 = 1_767_225_600_000_000;
 /// Servers of a DHCP lease asked (a lease names few; more is a flood).
 const NETWORK_SERVERS: usize = 4;
+
+/// What this node's clock stands on. A first answer to a clock that was not set is somebody's word, taken for want of
+/// a better one: it steps the clock, and that is all. Such a clock is no voice in another's majority, or one leader
+/// that was taken would have two of three as soon as one voter starts with a flat battery. It is not written to
+/// the hardware clock, where the next boot would take it for one that was set; and [`Kept`] says it over a restart of
+/// kithd alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Stands {
+    /// It reads before `FLOOR_US`.
+    Unset,
+    /// On the first answer of a server the network named: plain UDP. The leader corrects it, once, by any step.
+    Network,
+    /// On the leader's.
+    Leader,
+    /// It was set before this boot's first check, or most voters that are set say the same.
+    Set,
+    /// The operator's server said it, in this boot. No voters outweigh that while it is silent.
+    Operator,
+}
+
+impl Stands {
+    fn is_set(self) -> bool {
+        matches!(self, Stands::Set | Stands::Operator)
+    }
+}
+
+impl From<bool> for Stands {
+    fn from(synced: bool) -> Stands {
+        if synced { Stands::Set } else { Stands::Unset }
+    }
+}
+
+/// What is known of the clock, for a kithd that starts again in the same boot (`clock.json` in the state directory).
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    format: u32,
+    boot: String,
+    stands: Stands,
+    spent_us: i64,
+}
+
+impl Kept {
+    /// What is kept of the boot `boot`. (Of another, or not to be read: nothing.)
+    fn read(state: &Path, boot: &str) -> Option<Kept> {
+        let kept: Kept = serde_json::from_slice(&std::fs::read(state.join("clock.json")).ok()?).ok()?;
+        (kept.format == 1 && kept.boot == boot).then_some(kept)
+    }
+
+    fn write(&self, state: &Path) {
+        let bytes = serde_json::to_vec(self).expect("a few fields");
+        if let Err(e) = crate::pki::write_whole(&state.join("clock.json"), &bytes) {
+            eprintln!("kithd: clock: clock.json is not saved: {e}");
+        }
+    }
+}
 
 /// Set while this node keeps its clock and has not found the time yet: `serve` says nothing then
 /// (a leader whose clock reads 1970 must not be the time the others set theirs to).
@@ -74,6 +133,8 @@ static UNSET: AtomicBool = AtomicBool::new(false);
 /// Set while the operator's time server's answer (or a marked leader's) is the time this clock was
 /// set to or kept at: `serve` marks its answer so (`VOUCH`; what that counts for: see `ask`).
 static VOUCHED: AtomicBool = AtomicBool::new(false);
+/// Set while this clock stands on one first answer ([`Stands`]).
+static FIRST: AtomicBool = AtomicBool::new(false);
 /// Whether this node's clock is confirmed: set, and kept at the time the operator's server (or a marked
 /// leader) gave. A LAN root is replaced only while it is (`pki::lan`).
 pub fn confirmed() -> bool {
@@ -83,7 +144,7 @@ pub fn confirmed() -> bool {
 /// [`confirmed`], given whether kithd is the machine's first process (the one that keeps the clock).
 /// Where it is not, something else keeps the machine's clock, which counts as confirmed.
 fn confirmed_when(first: bool) -> bool {
-    !first || (!UNSET.load(Ordering::Relaxed) && VOUCHED.load(Ordering::Relaxed))
+    !first || (!UNSET.load(Ordering::Relaxed) && !FIRST.load(Ordering::Relaxed) && VOUCHED.load(Ordering::Relaxed))
 }
 
 /// What the operator does where a step was not taken and should have been.
@@ -91,7 +152,7 @@ const WAY_OUT: &str = "If it is right, name a time server that the nodes reach: 
                        with `kith apply -f` (`kith get cluster -o yaml` shows it now). Each node then follows that \
                        server, whatever the step";
 
-/// The header `/v1/clock` says `server` in beside the time, while `VOUCHED`. (Left out, the time is
+/// The header `/v1/clock` says `first` in beside the time while `FIRST`, else `server` while `VOUCHED`. (Left out, the time is
 /// taken as no server's: a node of the version before the mark says none.)
 const VOUCH: &str = "kith-clock";
 /// Between asks: after an answer, and after none (never under a minute).
@@ -331,11 +392,13 @@ async fn exchange(server: SocketAddr, wait: Duration) -> Result<Sample, String> 
 struct Said {
     sample: Sample,
     vouched: bool,
+    /// Its clock stands on one first answer: no voice in a majority ([`Stands`]).
+    first: bool,
 }
 
 /// What the cluster says: its leader (or, for a worker, the control node it follows), and the
-/// offsets of the other voters that answered (not this node, not the leader; none asked on a
-/// worker, a learner or the leader).
+/// offsets of the other voters that answered and are set (not this node, not the leader; none asked
+/// on a worker or a learner).
 struct Heard {
     leader: Result<Said, String>,
     others: Vec<i64>,
@@ -349,7 +412,7 @@ async fn time_of(address: &str, client: &reqwest::Client) -> Result<Said, String
     let asked = client.get(format!("https://{address}/v1/clock")).timeout(WAIT);
     let said = asked.send().await.map_err(|e| format!("asking {address}: {e}"))?;
     let said = said.error_for_status().map_err(|e| format!("{address}: {e}"))?;
-    let vouched = vouched_by(said.headers());
+    let (vouched, first) = (marked(said.headers(), "server"), marked(said.headers(), "first"));
     let said = said.json::<i64>().await.map_err(|e| format!("{address}: {e}"))?;
     let t4 = now_us();
     // (The time said was read half way: one network trip each way, as with the server's own. It may be any
@@ -359,7 +422,7 @@ async fn time_of(address: &str, client: &reqwest::Client) -> Result<Said, String
         offset_us: said.saturating_sub(t1 + (t4 - t1) / 2).clamp(-far, far),
         delay_us: t4 - t1,
     };
-    Ok(Said { sample, vouched })
+    Ok(Said { sample, vouched, first })
 }
 
 /// What the cluster says the time is: its leader, and the other voters, asked at once.
@@ -405,7 +468,7 @@ async fn heard(shared: &Shared) -> Heard {
         async move {
             let address = &membership.get_node(&id)?.addr;
             let (client, _) = crate::raft::to_voter(shared, id).ok()?;
-            time_of(address, &client).await.ok().map(|said| said.sample.offset_us)
+            time_of(address, &client).await.ok().and_then(voice)
         }
     });
     let (leader, others) = tokio::join!(leader, futures_util::future::join_all(others));
@@ -416,9 +479,14 @@ async fn heard(shared: &Shared) -> Heard {
     }
 }
 
-/// Whether an answer of `/v1/clock` is marked as a time server's (`kith-clock: server`).
-fn vouched_by(headers: &axum::http::HeaderMap) -> bool {
-    headers.get(VOUCH).is_some_and(|mark| mark == "server")
+/// Whether an answer of `/v1/clock` says `mark` of its clock (`kith-clock: server`, `kith-clock: first`).
+fn marked(headers: &axum::http::HeaderMap, mark: &str) -> bool {
+    headers.get(VOUCH).is_some_and(|said| said == mark)
+}
+
+/// What a voter that `said` its time counts for in a majority: nothing where its clock stands on one first answer.
+fn voice(said: Said) -> Option<i64> {
+    (!said.first).then_some(said.sample.offset_us)
 }
 
 /// The offset the other voters agree on, when they are a strict majority of all `voters` (this node
@@ -472,6 +540,9 @@ pub async fn serve() -> axum::response::Response {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let now = axum::Json(now_us());
+    if FIRST.load(Ordering::Relaxed) {
+        return ([(VOUCH, "first")], now).into_response();
+    }
     if VOUCHED.load(Ordering::Relaxed) {
         return ([(VOUCH, "server")], now).into_response();
     }
@@ -560,24 +631,25 @@ fn nothing(why: &str, at: i64) -> Value {
 /// One check: ask each server, then the leader; step the clock with `set_to` when the time found
 /// is over two seconds from it; and the status that says so. Whose time, when they differ:
 /// - the operator's server's (`told`), when it answers: alone, by any step, on a clock not yet set too;
-/// - else, once the clock was set (`synced`: by a check, or before kithd started), what a strict
-///   majority of all voters agrees on (`agreed_by_voters`), by any step. Not while the operator's
-///   server is silent on a node it (or a marked leader) set: no one outweighs it;
+/// - else what a strict majority of all voters agrees on, by any step, each of them set
+///   (`agreed_by_voters`, [`Stands`]). Not while the operator's server is silent on a node it set: no one
+///   outweighs it;
 /// - else the leader's (a member's, over the cluster's mutual TLS) when no server answered, or when
 ///   the network's is over two seconds from it and the leader is not `demoted`: one no time server
 ///   set, on a node one did set, or that most voters that answered speak against;
 /// - else the first server's.
 ///
-/// The last two are one source each, and so are both together (a network names its server itself):
-/// they step a clock that was set only within a budget (`ONE_SOURCE_US`, all steps together, `spent`
-/// of it used since the operator's server stepped it). Past that it is said in the status, with what
-/// the operator can do, and not followed. A step the voters made uses the budget up: else a leader
-/// could walk two voters on in turns, each a second voice for the other. Before the clock was ever
-/// set, the first answer steps it.
+/// The last two are one source each, and so are both together (a network names its server itself).
+/// A clock that is not set takes the first of them, by any step, and one that stands on the
+/// network's alone takes the leader's once. From then on they step it only within a budget
+/// (`ONE_SOURCE_US`, all steps together, `spent` of it used since the operator's server stepped it or
+/// it came back, [`refill`]). Past that it is said in the status, with what the operator can do, and
+/// not followed. A step the voters made uses the budget up: else a leader could walk two voters on in
+/// turns, each a second voice for the other. No one's time before `FLOOR_US` is taken.
 ///
 /// `vouched` is kept: true once the operator's server's answer (or a marked leader's) is the time
-/// stepped to or kept, false when no one answered, the voters stepped it, or the step failed; a
-/// network's server never sets it.
+/// stepped to or kept, false when no one answered, the voters stepped it, the step failed, or a marked
+/// leader's time was refused where no server is told; a network's server never sets it.
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     servers: &[SocketAddr],
@@ -585,11 +657,15 @@ async fn ask(
     heard: impl Future<Output = Heard>,
     set_to: impl Fn(i64) -> std::io::Result<()>,
     set_rtc: impl Fn(i64) -> std::io::Result<()>,
-    synced: bool,
+    stands: &mut Stands,
     told: bool,
     spent: &mut i64,
     vouched: &mut bool,
 ) -> Value {
+    if !told && *stands == Stands::Operator {
+        *stands = Stands::Set;
+    }
+    let (was, synced) = (*stands, *stands != Stands::Unset);
     let (mut found, mut why) = (Vec::new(), Vec::new());
     for server in servers {
         match exchange(*server, wait).await {
@@ -635,17 +711,11 @@ async fn ask(
         _ => {}
     }
     // Where a strict majority of all voters, the leader among them, agree with each other and differ from this
-    // node, that is the time. (On a clock not yet set the first answer is enough, and they are asked last.)
-    let may = if synced {
-        !told_now && !(told && *vouched)
-    } else {
-        chosen.is_none() && !*vouched
-    };
-    let voices: Vec<i64> = leader
-        .iter()
-        .map(|said| said.sample.offset_us)
-        .chain(heard.others)
-        .collect();
+    // node, that is the time.
+    let may = !told_now && !(told && was == Stands::Operator) && (synced || !*vouched);
+    let voices: Vec<i64> = leader.iter().copied().filter_map(voice).chain(heard.others).collect();
+    let near = voices.iter().filter(|o| o.abs() <= STEP_OVER_US).count();
+    let borne_out = heard.voters >= 3 && near > heard.voters / 2;
     if may && let Some(offset_us) = agreed_by_voters(&voices, heard.voters) {
         chosen = Some(("the cluster's voters".to_string(), Sample { offset_us, delay_us: 0 }));
         (from_voters, from_leader) = (true, None);
@@ -668,17 +738,22 @@ async fn ask(
     // is plain UDP, anyone's on the wire: its time is taken, never vouched for).
     let a_servers = from_leader.map_or(operators, |said| said.vouched);
     let off = sample.offset_us.abs();
-    let any_step = !synced || operators || from_voters;
+    let first = !synced || was == Stands::Network && from_leader.is_some();
+    let any_step = first || operators || from_voters;
+    let dated = now_us() + sample.offset_us;
     let mut rtc_error = None;
-    let step = if off <= STEP_OVER_US {
+    let step = if dated < FLOOR_US {
+        Some(Err(format!(
+            "{server} gives a time before 2026: it has lost its own. {WAY_OUT}"
+        )))
+    } else if off <= STEP_OVER_US {
         *vouched |= a_servers;
         None
     } else if !any_step && spent.saturating_add(off) > ONE_SOURCE_US {
         let seconds = sample.offset_us as f64 / 1e6;
         let why = match &demoted {
             Some(whose) => format!(", and no time server set its clock: {whose}"),
-            None if from_leader.is_none() && !agrees => " and no second source agrees".into(),
-            None => ", and that moves a clock that is set by 10 s in all".into(),
+            None => ", and one source moves a clock that is set by 10 s in all (8.6 s more a day)".into(),
         };
         Some(Err(format!(
             "{server} says the clock is {seconds:+.1} s off{why}. {WAY_OUT}"
@@ -689,7 +764,7 @@ async fn ask(
         if done.is_ok() {
             *vouched |= a_servers;
             *vouched &= !from_voters;
-            *spent = if !synced || operators {
+            *spent = if first || operators {
                 0
             } else {
                 spent.saturating_add(off)
@@ -698,10 +773,10 @@ async fn ask(
             // it: the operator's server, a marked leader, or a server the leader agrees with. The
             // first answer of an unsynced clock may be a plain-UDP network's alone, and a reboot
             // would take what was written for a clock that was set: that one is kept off the
-            // hardware clock. An unmarked leader's step is written only to a clock that was unset.
+            // hardware clock, and so is a leader's first word: see `Stands`.
             // A failed write is said beside the step, which counts.)
-            let leaders = from_leader.is_some_and(|said| said.vouched || !synced);
-            if leaders || operators || agrees {
+            let leaders = from_leader.is_some_and(|said| said.vouched) || agrees;
+            if operators || leaders && was.is_set() {
                 rtc_error = set_rtc(to).err().map(|e| e.to_string());
             }
         } else {
@@ -709,7 +784,46 @@ async fn ask(
         }
         Some(done)
     };
+    if matches!(step, Some(Err(_))) {
+        // (The leader that vouched for this clock says another time now. A told server's own word stays.)
+        *vouched &= told || !a_servers;
+    } else {
+        *stands = match was {
+            _ if operators => Stands::Operator,
+            Stands::Operator => was,
+            _ if from_voters || borne_out => Stands::Set,
+            Stands::Unset | Stands::Network if from_leader.is_some() || agrees => Stands::Leader,
+            Stands::Unset => Stands::Network,
+            _ => was,
+        };
+    }
     render(&server, sample, step.as_ref(), rtc_error.as_deref(), now_us())
+}
+
+/// What is left of `spent` after `passed` microseconds.
+fn refill(spent: i64, passed: i64) -> i64 {
+    let back = passed.max(0) / (1_000_000 / BACK_PPM);
+    spent.min(ONE_SOURCE_US).saturating_sub(back).max(0)
+}
+
+/// Microseconds since the boot, of a clock that is never stepped and counts suspend.
+fn since_boot() -> i64 {
+    let since = nix::time::clock_gettime(ClockId::CLOCK_BOOTTIME).map(Duration::from);
+    since.map_or(0, |since| since.as_micros() as i64)
+}
+
+/// How long until the next check, after `now` was said, and `refused` was waited after the last one whose step was
+/// not taken (none: zero). One of those is asked again in a minute, then in two, to an hour: often what is missing
+/// is a voter that is still starting.
+fn next_check(now: &Value, refused: Duration) -> (Duration, Duration) {
+    match (now["server"].is_string(), now["error"].is_string()) {
+        (true, true) => {
+            let again = (2 * refused).clamp(RETRY, EVERY);
+            (again, again)
+        }
+        (true, false) => (EVERY, Duration::ZERO),
+        (false, _) => (RETRY, Duration::ZERO),
+    }
 }
 
 /// What `ask` found, for this Node's status: null before the first check (and always on a node
@@ -765,34 +879,53 @@ async fn rest(again: Duration, changed: impl Future<Output = ()>) {
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let kept = async {
         // (Decided before the wait: a 1970 clock is not served for ten seconds.)
-        let mut synced = begin_at(now_us());
+        let mut stands = Stands::from(begin_at(now_us()));
+        let mut spent = 0;
+        let (state, boot) = (shared.logs.parent().unwrap_or(&shared.logs), crate::split::boot());
+        if let Some(kept) = Kept::read(state, &boot).filter(|_| stands.is_set()) {
+            (stands, spent) = (kept.stands, kept.spent_us);
+        }
+        FIRST.store(!stands.is_set(), Ordering::Relaxed);
         let _ = tokio::time::timeout(Duration::from_secs(10), LEARNED.notified()).await;
         let mut said = String::new();
-        let mut spent = 0;
+        let (mut asked, mut refused) = (since_boot(), Duration::ZERO);
         let mut vouched = false;
         let mut generation = shared.generation.subscribe();
         loop {
             let ntp = cluster_ntp(&shared.store.lock().expect("nothing panics holding the store").store);
             let (servers, told) = whose(&SOURCES.lock().expect("nothing panics holding the sources"), ntp);
+            let at = since_boot();
+            spent = refill(spent, at - asked);
+            asked = at;
+            let before = (stands, spent);
             let now = ask(
                 &servers,
                 WAIT,
                 heard(&shared),
                 |to| shared.recovery.step_clock(|| set(to)),
                 set_rtc,
-                synced,
+                &mut stands,
                 told,
                 &mut spent,
                 &mut vouched,
             )
             .await;
             VOUCHED.store(vouched, Ordering::Relaxed);
-            if now["error"].is_null() && now["server"].is_string() {
-                synced = true;
-                UNSET.store(false, Ordering::Relaxed);
+            UNSET.store(stands == Stands::Unset, Ordering::Relaxed);
+            FIRST.store(!stands.is_set(), Ordering::Relaxed);
+            if (stands, spent) != before {
+                let boot = boot.clone();
+                let spent_us = spent;
+                Kept {
+                    format: 1,
+                    boot,
+                    stands,
+                    spent_us,
+                }
+                .write(state);
             }
-            // (A server that answered and was not followed is asked again in an hour, not a minute.)
-            let again = if now["server"].is_string() { EVERY } else { RETRY };
+            let again;
+            (again, refused) = next_check(&now, refused);
             // (Said in the log when it changes, so an hour of the same does not fill it.)
             let line = log_line(&now, said.is_empty());
             if !line.is_empty() && line != said {
@@ -825,6 +958,9 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by a test that sets what the process says of its clock.
+    pub(super) static PROCESS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// What the network cards' part learned of time servers is all known to the part that keeps the clock.
     #[test]
@@ -911,7 +1047,7 @@ mod tests {
             alone(leader),
             set_to,
             |_| Ok(()),
-            synced,
+            &mut Stands::from(synced),
             told,
             &mut 0,
             mark,
@@ -923,7 +1059,11 @@ mod tests {
     /// did), and this node asks no other member (a worker, or a node no member answers).
     async fn alone(leader: impl Future<Output = Result<Sample, String>>) -> Heard {
         Heard {
-            leader: leader.await.map(|sample| Said { sample, vouched: false }),
+            leader: leader.await.map(|sample| Said {
+                sample,
+                vouched: false,
+                first: false,
+            }),
             others: Vec::new(),
             voters: 0,
         }
@@ -1195,7 +1335,7 @@ mod tests {
             alone(leader),
             record,
             |_| Ok(()),
-            true,
+            &mut Stands::from(true),
             told,
             spent,
             &mut false,
@@ -1210,10 +1350,7 @@ mod tests {
         let (to, said) = after_first_sync(&[28_800_000_000], None).await;
         assert_eq!(to, None);
         assert_eq!(said["stepped"], false);
-        assert!(
-            said["error"].as_str().unwrap().contains("no second source agrees"),
-            "{said}"
-        );
+        assert!(said["error"].as_str().unwrap().contains("10 s in all"), "{said}");
         assert!((said["offsetMs"].as_i64().unwrap() - 28_800_000).abs() < 200);
         // Two that disagree (a second at another time): refused.
         let (to, _) = after_first_sync(&[28_800_000_000, -3_600_000_000], None).await;
@@ -1261,10 +1398,7 @@ mod tests {
         assert!(to.is_some());
         let (to, said) = after_sync(&[2 * HOUR], None, false, &mut 0).await;
         assert_eq!(to, None);
-        assert!(
-            said["error"].as_str().unwrap().contains("no second source agrees"),
-            "{said}"
-        );
+        assert!(said["error"].as_str().unwrap().contains("10 s in all"), "{said}");
     }
 
     #[tokio::test]
@@ -1276,10 +1410,7 @@ mod tests {
         for _ in 0..3 {
             let (to, said) = after_sync(&[HALF_HOUR], None, false, &mut spent).await;
             assert_eq!(to, None);
-            assert!(
-                said["error"].as_str().unwrap().contains("no second source agrees"),
-                "{said}"
-            );
+            assert!(said["error"].as_str().unwrap().contains("10 s in all"), "{said}");
         }
         // Steps inside the budget are followed until it is spent: 4 s, 4 s, then 4 s is refused.
         let mut spent = 0;
@@ -1351,7 +1482,7 @@ mod tests {
             alone(leader),
             set_to,
             set_rtc,
-            false,
+            &mut Stands::from(false),
             told,
             &mut 0,
             &mut false,
@@ -1371,15 +1502,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clock_a_step_the_leader_told_writes_the_hardware_clock() {
-        // The leader alone (no server answers a leader this far off the server's time) ...
-        let (system, rtc, said) = written(4_000_000, false, false, false, Some(28_800_000_000)).await;
-        assert!(system.is_some(), "{said}");
-        assert_eq!(rtc, system, "{said}");
-        // ... or agreeing with the network's server.
-        let (system, rtc, said) = written(28_800_000_000, false, false, false, Some(28_800_100_000)).await;
-        assert!(system.is_some(), "{said}");
-        assert_eq!(rtc, system, "{said}");
+    async fn clock_a_leaders_first_word_is_not_written_to_the_hardware_clock() {
+        // Outweighing a network's server, or agreeing with it: the next boot would take it for a clock that was set.
+        for (skew, leader) in [(4_000_000, 28_800_000_000), (28_800_000_000, 28_800_100_000)] {
+            let (system, rtc, said) = written(skew, false, false, false, Some(leader)).await;
+            assert!(system.is_some(), "{said}");
+            assert_eq!(rtc, None, "{said}");
+        }
     }
 
     #[test]
@@ -1445,6 +1574,7 @@ mod tests {
 
     #[tokio::test]
     async fn clock_serves_no_time_until_it_has_been_set() {
+        let _alone = PROCESS.lock().await;
         // Decided at the start of `run`, before it waits for the network: a clock in 1970 is
         // not served, one after the floor is.
         let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
@@ -1462,13 +1592,19 @@ mod tests {
         for vouched in [false, true] {
             VOUCHED.store(vouched, Ordering::Relaxed);
             let answer = serve().await;
-            assert_eq!(vouched_by(answer.headers()), vouched);
+            assert_eq!(marked(answer.headers(), "server"), vouched);
             let mark = answer.headers().get(VOUCH).map(|v| v.to_str().unwrap().to_string());
             assert_eq!(mark, vouched.then(|| "server".to_string()));
             let body = axum::body::to_bytes(answer.into_body(), 64).await.unwrap();
             let said: i64 = serde_json::from_slice(&body).unwrap();
             assert!((said - now_us()).abs() < 5_000_000, "{said}");
         }
+        // One first answer is no more than that, whoever gave it.
+        FIRST.store(true, Ordering::Relaxed);
+        let answer = serve().await;
+        assert!(marked(answer.headers(), "first") && !marked(answer.headers(), "server"));
+        assert!(!confirmed_when(true));
+        FIRST.store(false, Ordering::Relaxed);
         VOUCHED.store(false, Ordering::Relaxed);
     }
 
@@ -1476,11 +1612,11 @@ mod tests {
     fn clock_a_leaders_answer_with_no_mark_is_read_as_unvouched() {
         // A leader of the version before says no mark: its clock is taken as one no server set.
         let mut headers = axum::http::HeaderMap::new();
-        assert!(!vouched_by(&headers));
+        assert!(!marked(&headers, "server"));
         headers.insert(VOUCH, "maybe".parse().unwrap());
-        assert!(!vouched_by(&headers));
+        assert!(!marked(&headers, "server"));
         headers.insert(VOUCH, "server".parse().unwrap());
-        assert!(vouched_by(&headers));
+        assert!(marked(&headers, "server"));
     }
 
     const EIGHT_HOURS: i64 = 28_800_000_000;
@@ -1509,6 +1645,7 @@ mod tests {
                     delay_us: 1_000,
                 },
                 vouched,
+                first: false,
             }),
             others: others.to_vec(),
             voters: 0,
@@ -1521,7 +1658,7 @@ mod tests {
             async { heard },
             record,
             |_| Ok(()),
-            synced,
+            &mut Stands::from(synced),
             false,
             spent,
             &mut mark,
@@ -1593,7 +1730,7 @@ mod tests {
         );
     }
 
-    /// A leader that no server answered for (`leads`, with `voters` in all), and the other voters that
+    /// A leader that no server answered for (of `voters` in all), and the other voters that
     /// answered with `others`: what `ask` says, the offset it set (from now), and its mark.
     async fn led(
         others: &[i64],
@@ -1620,7 +1757,7 @@ mod tests {
             async { heard },
             record,
             |_| Ok(()),
-            synced,
+            &mut Stands::from(synced),
             false,
             spent,
             &mut mark,
@@ -1692,7 +1829,7 @@ mod tests {
     #[tokio::test]
     async fn clock_a_voters_step_does_not_happen_without_a_majority_or_when_vouched() {
         let mut spent = 0;
-        // One voter of three agrees: the leader is followed as before, and nothing is stepped.
+        // One voter of three is no majority, and nothing is stepped.
         let (to, said, _) = led(&[EIGHT_HOURS], 3, false, false, &mut spent).await;
         assert_eq!(to, None, "{said}");
         // Two voters: this leader and one other, which agrees.
@@ -1724,6 +1861,7 @@ mod tests {
                     delay_us: 1_000,
                 },
                 vouched: false,
+                first: false,
             }),
             others: vec![0],
             voters: 0,
@@ -1734,7 +1872,7 @@ mod tests {
             async { heard },
             record,
             |_| Ok(()),
-            true,
+            &mut Stands::from(true),
             false,
             &mut 0,
             &mut false,
@@ -1771,7 +1909,7 @@ mod tests {
         ] {
             for mine in [false, true] {
                 let (to, said, mark) = from_cluster(ahead, true, &[0], mine, true, &mut 4_000_000).await;
-                assert_eq!((to, mark), (None, mine), "{said}");
+                assert_eq!((to, mark), (None, false), "{mine}: {said}");
                 assert!(said["error"].as_str().unwrap().contains("kith apply -f"), "{said}");
             }
         }
@@ -1799,7 +1937,7 @@ mod tests {
                 heard,
                 |_| Ok(()),
                 |_| Ok(()),
-                true,
+                &mut Stands::from(true),
                 told,
                 &mut 0,
                 &mut mark,
@@ -1828,7 +1966,18 @@ mod tests {
         let refuse = |_| Err(std::io::Error::from_raw_os_error(1));
         let heard = alone(async { Err("none".to_string()) });
         let servers = [fake(EIGHT_HOURS, |_| {}).await];
-        super::ask(&servers, SOON, heard, refuse, |_| Ok(()), true, true, &mut 0, &mut mark).await;
+        super::ask(
+            &servers,
+            SOON,
+            heard,
+            refuse,
+            |_| Ok(()),
+            &mut Stands::from(true),
+            true,
+            &mut 0,
+            &mut mark,
+        )
+        .await;
         assert!(!mark);
     }
 
@@ -1841,6 +1990,7 @@ mod tests {
                     delay_us: 1_000,
                 },
                 vouched: false,
+                first: false,
             }),
             others: Vec::new(),
             voters: 0,
@@ -1856,7 +2006,7 @@ mod tests {
             heard,
             |_| Ok(()),
             |_| Ok(()),
-            true,
+            &mut Stands::from(true),
             false,
             &mut 0,
             &mut mark,
@@ -1878,7 +2028,7 @@ mod tests {
             heard,
             record,
             |_| Ok(()),
-            true,
+            &mut Stands::from(true),
             true,
             &mut 0,
             &mut mark,
@@ -1906,6 +2056,7 @@ mod tests {
                     delay_us: 1_000,
                 },
                 vouched: marked,
+                first: false,
             }),
             others: others.to_vec(),
             voters: 0,
@@ -1922,7 +2073,7 @@ mod tests {
                 rtc.set(Some(us));
                 Ok(())
             },
-            synced,
+            &mut Stands::from(synced),
             told,
             &mut 0,
             &mut false,
@@ -1971,6 +2122,7 @@ mod tests {
         clocks: Vec<i64>,
         spent: Vec<i64>,
         marks: Vec<bool>,
+        stands: Vec<Stands>,
     }
 
     impl Told {
@@ -1979,12 +2131,25 @@ mod tests {
                 clocks: clocks.to_vec(),
                 spent: vec![0; clocks.len()],
                 marks: vec![false; clocks.len()],
+                stands: vec![Stands::Set; clocks.len()],
             }
         }
 
         async fn check(&mut self, n: usize, says: i64) -> Value {
             let mine = self.clocks[n];
-            let others = (1..self.clocks.len()).filter(|other| *other != n);
+            let others = (1..self.clocks.len()).filter(|other| *other != n).filter_map(|other| {
+                let offset_us = self.clocks[other] - mine;
+                let sample = Sample {
+                    offset_us,
+                    delay_us: 1_000,
+                };
+                let first = !self.stands[other].is_set();
+                voice(Said {
+                    sample,
+                    vouched: false,
+                    first,
+                })
+            });
             let heard = Heard {
                 leader: Ok(Said {
                     sample: Sample {
@@ -1992,8 +2157,9 @@ mod tests {
                         delay_us: 1_000,
                     },
                     vouched: true,
+                    first: false,
                 }),
-                others: others.map(|other| self.clocks[other] - mine).collect(),
+                others: others.collect(),
                 voters: self.clocks.len(),
             };
             let to = std::cell::Cell::new(None);
@@ -2002,8 +2168,19 @@ mod tests {
                 to.set(Some(us - before));
                 Ok(())
             };
-            let (spent, mark) = (&mut self.spent[n], &mut self.marks[n]);
-            let said = super::ask(&[], SOON, async { heard }, set_to, |_| Ok(()), true, false, spent, mark).await;
+            let (spent, mark, stands) = (&mut self.spent[n], &mut self.marks[n], &mut self.stands[n]);
+            let said = super::ask(
+                &[],
+                SOON,
+                async { heard },
+                set_to,
+                |_| Ok(()),
+                stands,
+                false,
+                spent,
+                mark,
+            )
+            .await;
             self.clocks[n] += to.get().unwrap_or_default();
             said
         }
@@ -2030,9 +2207,220 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_a_voter_that_was_not_set_is_no_voice_for_a_taken_leader() {
+        // The leader was taken. The third voter starts with a flat battery and takes the leader's word, ten years on
+        // or a quarter back: two of three then say the same.
+        for says in [10 * 1_095 * EIGHT_HOURS, -270 * EIGHT_HOURS] {
+            let mut told = Told::new(&[0, 0, says / 2]);
+            told.stands[2] = Stands::Unset;
+            told.check(2, says).await;
+            assert!((told.clocks[2] - says).abs() < 500_000);
+            assert_eq!(told.stands[2], Stands::Leader);
+            for _ in 0..3 {
+                let said = told.check(1, says).await;
+                assert_eq!(told.clocks[1], 0, "{said}");
+                // Nor does it walk the third on from there.
+                told.check(2, says + EIGHT_HOURS).await;
+                assert!((told.clocks[2] - says).abs() < 500_000);
+            }
+        }
+        // Two that are set and agree step it, before the leader's word is asked: it is set then.
+        let mut told = Told::new(&[0, 0, 0, 0, EIGHT_HOURS]);
+        told.stands[4] = Stands::Unset;
+        let said = told.check(4, 10 * EIGHT_HOURS).await;
+        assert_eq!(told.stands[4], Stands::Set, "{said}");
+        assert!(told.clocks[4].abs() < 500_000);
+        // And one that took the leader's word is set once most say the same.
+        let mut told = Told::new(&[0, 0, EIGHT_HOURS]);
+        told.stands[2] = Stands::Unset;
+        told.check(2, 100_000).await;
+        assert_eq!(told.stands[2], Stands::Set, "the leader and the other voter");
+    }
+
+    #[tokio::test]
+    async fn clock_drift_is_followed_for_a_year_and_a_taken_leader_gets_no_more() {
+        const DAY: i64 = 86_400_000_000;
+        // A worker or one of two voters: nobody but the leader. It is 2.1 s off once a day.
+        let mut told = Told::new(&[0, 0]);
+        for day in 1..=365 {
+            told.spent[1] = refill(told.spent[1], DAY);
+            told.check(1, day * 2_100_000).await;
+            assert!(
+                (told.clocks[1] - day * 2_100_000).abs() < 500_000,
+                "day {day}: {:?}",
+                told.clocks
+            );
+        }
+        // One that asks for all it can get, a hundred times a day.
+        let mut told = Told::new(&[0, 0]);
+        for _ in 0..36_500 {
+            told.spent[1] = refill(told.spent[1], DAY / 100);
+            let left = ONE_SOURCE_US - told.spent[1];
+            if left > STEP_OVER_US {
+                told.check(1, told.clocks[1] + left).await;
+            }
+        }
+        let most = ONE_SOURCE_US + 365 * DAY / 1_000_000 * BACK_PPM;
+        assert!(
+            told.clocks[1] > most / 2 && told.clocks[1] < most + 1_000_000,
+            "{:?} of {most}",
+            told.clocks
+        );
+        assert_eq!(
+            (refill(i64::MAX, 0), refill(5, -DAY), refill(5, i64::MAX)),
+            (ONE_SOURCE_US, 5, 0)
+        );
+    }
+
+    /// `super::ask` where nobody else is asked: `server` (`told`: the operator's), the leader.
+    async fn next(
+        stands: &mut Stands,
+        server: Option<SocketAddr>,
+        told: bool,
+        leader: Option<i64>,
+        mark: &mut bool,
+    ) -> (bool, Value) {
+        let leader = leader
+            .map(|offset_us| Sample {
+                offset_us,
+                delay_us: 1_000,
+            })
+            .ok_or("none".to_string());
+        let servers: Vec<_> = server.into_iter().collect();
+        let heard = alone(async { leader });
+        let said = super::ask(
+            &servers,
+            SOON,
+            heard,
+            |_| Ok(()),
+            |_| Ok(()),
+            stands,
+            told,
+            &mut 0,
+            mark,
+        )
+        .await;
+        (said["stepped"] == true, said)
+    }
+
+    #[tokio::test]
+    async fn clock_the_leader_corrects_a_networks_first_answer_once() {
+        let wrong = fake(1_095 * EIGHT_HOURS, |_| {}).await;
+        let (mut stands, mark) = (Stands::Unset, &mut false);
+        let (stepped, said) = next(&mut stands, Some(wrong), false, None, mark).await;
+        assert!(stepped && stands == Stands::Network, "{said}");
+        let (stepped, said) = next(&mut stands, None, false, Some(-1_095 * EIGHT_HOURS / 4), mark).await;
+        assert!(stepped && stands == Stands::Leader, "{said}");
+        let (stepped, said) = next(&mut stands, None, false, Some(EIGHT_HOURS), mark).await;
+        assert!(!stepped && stands == Stands::Leader, "{said}");
+        // The operator's server does by any step, at any time. No more than that is needed.
+        let right = fake(EIGHT_HOURS, |_| {}).await;
+        let (stepped, said) = next(&mut stands, Some(right), true, None, mark).await;
+        assert!(stepped && stands == Stands::Operator, "{said}");
+    }
+
+    #[tokio::test]
+    async fn clock_a_time_before_2026_is_nobodys() {
+        // A router that lost its own time says 1970, and a leader that was taken a date before the certificates'.
+        let past = FLOOR_US - now_us() - EIGHT_HOURS;
+        for was in [Stands::Unset, Stands::Network, Stands::Set] {
+            let (mut stands, mark) = (was, &mut false);
+            let router = fake(past, |_| {}).await;
+            let (stepped, said) = next(&mut stands, Some(router), false, None, mark).await;
+            assert!(!stepped && stands == was, "{said}");
+            let (stepped, said) = next(&mut stands, None, false, Some(past), mark).await;
+            assert!(!stepped && stands == was, "{said}");
+            assert!(said["error"].as_str().unwrap().contains("before 2026"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn clock_the_voters_do_not_move_what_the_operators_server_set_however_long_it_is_silent() {
+        let (mut stands, mark) = (Stands::Set, &mut false);
+        let server = fake(0, |_| {}).await;
+        next(&mut stands, Some(server), true, None, mark).await;
+        assert!(stands == Stands::Operator && *mark);
+        // It is silent, and the leader answers with an error, as one that was taken may.
+        let gone = nobody().await;
+        next(&mut stands, Some(gone), true, None, mark).await;
+        assert!(stands == Stands::Operator && !*mark);
+        let far = || Heard {
+            leader: Err("none".into()),
+            others: vec![EIGHT_HOURS; 3],
+            voters: 4,
+        };
+        let refuse = |_| -> std::io::Result<()> { panic!("stepped") };
+        super::ask(
+            &[gone],
+            SOON,
+            async { far() },
+            refuse,
+            |_| Ok(()),
+            &mut stands,
+            true,
+            &mut 0,
+            mark,
+        )
+        .await;
+        assert_eq!(stands, Stands::Operator);
+        // The server is told no more: the voters count again.
+        let said = super::ask(
+            &[],
+            SOON,
+            async { far() },
+            |_| Ok(()),
+            |_| Ok(()),
+            &mut stands,
+            false,
+            &mut 0,
+            mark,
+        )
+        .await;
+        assert!(said["stepped"] == true && stands == Stands::Set, "{said}");
+    }
+
+    #[test]
+    fn clock_a_step_not_taken_is_asked_again_soon_and_then_less_often() {
+        let (refused, kept, none) = (
+            json!({ "server": "a", "error": "b" }),
+            json!({ "server": "a" }),
+            json!({ "error": "b" }),
+        );
+        let mut waits = Vec::new();
+        let mut last = Duration::ZERO;
+        for _ in 0..8 {
+            let again;
+            (again, last) = next_check(&refused, last);
+            waits.push(again.as_secs() / 60);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        assert_eq!(next_check(&kept, last), (EVERY, Duration::ZERO));
+        assert_eq!(next_check(&none, last), (RETRY, Duration::ZERO));
+    }
+
+    #[test]
+    fn clock_what_it_stands_on_is_kept_in_the_same_boot() {
+        let dir = std::env::temp_dir().join(format!("kith-clock-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Kept::read(&dir, "a"), None);
+        let kept = || Kept {
+            format: 1,
+            boot: "a".into(),
+            stands: Stands::Leader,
+            spent_us: 5,
+        };
+        kept().write(&dir);
+        assert_eq!(Kept::read(&dir, "a"), Some(kept()));
+        assert_eq!(Kept::read(&dir, "b"), None, "of another boot");
+        std::fs::write(dir.join("clock.json"), "{").unwrap();
+        assert_eq!(Kept::read(&dir, "a"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn clock_three_voters_that_agree_step_the_fourth() {
-        // The leader is one of the three; this one's clock was set, wrong by a year.
-        let year = 1_095 * EIGHT_HOURS;
+        // The leader is one of the three; this one's clock was set, wrong by 200 days.
+        let year = 600 * EIGHT_HOURS;
         let mut told = Told::new(&[0, 0, 300_000, year]);
         let said = told.check(3, 0).await;
         assert_eq!(said["server"], "the cluster's voters", "{said}");
@@ -2055,7 +2443,7 @@ mod tests {
             async { heard },
             refuse,
             |_| Ok(()),
-            true,
+            &mut Stands::Operator,
             true,
             &mut 0,
             mark,
@@ -2070,9 +2458,12 @@ mod tests {
         let (system, rtc, said) = fresh(&[], false, 5_000_000, false, &[], true).await;
         assert!(system.is_some(), "{said}");
         assert_eq!(rtc, None, "{said}");
-        // An unset clock (1970) takes it, the hardware clock too, as before.
-        let (system, rtc, said) = fresh(&[], false, EIGHT_HOURS, false, &[], false).await;
-        assert!(system.is_some() && rtc == system, "{said}");
+        // An unset clock (1970) takes it by any step, and the hardware clock does not: see above. Marked or not.
+        for marked in [false, true] {
+            let (system, rtc, said) = fresh(&[], false, EIGHT_HOURS, marked, &[], false).await;
+            assert!(system.is_some(), "{said}");
+            assert_eq!(rtc, None, "{said}");
+        }
         // A marked leader's step is written, as the operator's server's is.
         let (system, rtc, said) = fresh(&[], false, 5_000_000, true, &[], true).await;
         assert!(system.is_some() && rtc == system, "{said}");
@@ -2263,6 +2654,7 @@ mod status {
     /// (audit: a LAN root was never renewed on a machine whose time came from its own system).
     #[test]
     fn the_clock_of_a_machine_kithd_does_not_keep_is_confirmed() {
+        let _alone = super::tests::PROCESS.blocking_lock();
         UNSET.store(true, Ordering::Relaxed);
         VOUCHED.store(false, Ordering::Relaxed);
         assert!(confirmed_when(false), "something else keeps the clock");

@@ -473,9 +473,16 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed
   past what the others take, for as long as their clocks are behind. Setting its clock right does not help: the
   term it took stays. On kith OS a taken leader could bring this about, as a node followed its time by any step.
-  Since T-1838 one leader's word, marked as a time server's or not, moves a set clock by ten seconds in all until
-  that node starts again (crates/kithd/src/clock.rs); more takes the operator's server or a strict majority of
-  the voters. Two taken voters of three are that majority. A clock that is not set yet takes the first answer.
+  Since T-1838 one leader's word, marked as a time server's or not, moves a set clock by ten seconds in all, which
+  come back at 8.6 s a day (crates/kithd/src/clock.rs), so that ordinary drift is followed: 53 minutes in a year.
+  That is below what a certificate lives (a workload's 2 hours, a host's 30 days and more, a node's 10 years), so none
+  ends early or lasts longer by much. It is not below every margin: a new workload's certificate is good from 60 s
+  before it is made. A taken leader that pulls two nodes apart, 20 s at once and 17 s a day after that, gets past
+  this in two to three days. New certificates of the one are not good yet at the other then, until a time server is
+  named: a nuisance, and no way in. More takes the operator's server or a
+  strict majority of the voters that are set. Two taken voters of three are that majority. A clock that is not set
+  yet takes the first answer, and is no voice for the others then. The operator's server is asked by plain SNTP: a taken
+  node on its network that answers in its place moves every node that asks, by any step.
 - A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
   near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
   the time. Set its clock or name a server (`kith.ntp`). One that starts in 1970 cannot join any cluster before

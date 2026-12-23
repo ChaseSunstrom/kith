@@ -790,13 +790,23 @@ Two things move a clock that is set by any step:
 
 - **the time server you name**, `kith.ntp` or `spec.ntp`. It is followed alone, and nothing
   outweighs it. While it is silent, the voters do not move a node that it set;
-- **a strict majority of all voters**, three at least, that agree with each other within two
-  seconds: their median. Each voter asks the others at each check, the leader too.
+- **a strict majority of all voters**, three at least, whose clocks are set and agree with each
+  other within two seconds: their median. Each voter asks the others at each check, the leader too.
 
 Anything else moves it by **ten seconds in all**: the leader, a server the network names (DHCP's,
-the gateway), or the two together. A clock that is not set yet, which reads before 2026, takes the
-first answer. So a control node that was taken cannot take the other nodes' clocks along, not even
-when it says that a time server set its own (`kith-clock: server` in its answer to `/v1/clock`).
+the gateway), or the two together. The ten seconds come back at 8.6 s a day, more than a clock without
+a battery drifts. So a control node that was taken moves the others' clocks by some seconds a day at
+the most, 53 minutes in a year, also when it says that a time server set its own (`kith-clock: server`
+in its answer to `/v1/clock`).
+
+A clock that is not set yet, which reads before 2026, takes the first answer. That is all it is: the
+leader corrects one that the network gave, the node is no voice in the others' majority until most
+voters or your time server say the same, and the hardware clock is left alone. No time before 2026
+is taken from anyone.
+
+**Your time server is asked by SNTP, which is not signed.** A machine on the same network that answers in
+its place, one of your nodes that was taken for example, moves every node that asks it by any step. Name one
+on a network that you trust, best the node's own router or a server beside it.
 
 **When a node says that its clock is not set**, in its log and in its status
 (`kith get node/NAME -o yaml`), it has found another time and not taken it: by how much, whose,
@@ -805,8 +815,8 @@ reach: put `ntp: ADDRESS` in the Cluster's `spec` (`kith get cluster -o yaml` sh
 `kith apply -f` it. Each node then follows that server within a minute, whatever the step. Do so
 at the start in a cluster of one or two voters and wherever there are workers: two voters are no
 majority, and a worker asks the control node it uses and no one else. Without a server such a
-node follows its leader for ten seconds in all, then keeps its own time and says so. The ten
-seconds start again when the node does.
+node follows its leader within the ten seconds and what comes back of them, and past that keeps its own
+time and says so. A step that was not taken is asked about again after a minute, then less often, to an hour.
 
 A step that the voters made is not a time server's word: it does not confirm the clock, and is not
 written to the hardware clock.
