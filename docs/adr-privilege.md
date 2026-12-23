@@ -46,7 +46,8 @@ the node today:
   typed at the console (a passphrase among it), `/dev/bus/usb` is a plugged-in disk;
 - a Volume in `kith-system`: its path is any directory of the node, mounted writable
   into a container (`crates/kithd/src/volumes.rs`, `host_dir`): `/etc`, or the state
-  itself, to whoever runs as the files' owner (found by Step A's review);
+  itself until T-1847 ([kithd's own state](#kithds-own-state-t-1847)), to whoever runs as the files' owner
+  (found by Step A's review);
 - a VM: its `disks[].path`, `kernel`, `initrd` and `firmware` are paths on the node,
   given to QEMU, which runs as root (`crates/kithd/src/vm.rs`); a disk path of the
   node's own disk is the node's disk. Its program is a field too;
@@ -519,6 +520,40 @@ loopback, was not taken: the app would see the node's address as its caller wher
 sees `127.0.0.1` today, IPv6 has no such rule for `::1`, and each pod would hold a
 rewrite rule that a neighbour forging the node's address could aim at.
 
+## kithd's own state (T-1847)
+
+The state directory holds the cluster's keys and every Secret, so whoever reads it is the cluster. kithd gives it
+to no workload, whoever signed for it: not as the directory of a `kith-system` Volume, a mount, or a VM's kernel,
+initrd, firmware or disk. The same for its directory in memory (pods' keys) and the admin socket (`own_state.rs`).
+
+- **By what is opened, not by its name.** The thing is opened once, judged by that descriptor, and mounted or handed
+  to the VM by it. Its place is its mount and its path inside that file system (`fdinfo`, `mountinfo`), so a link, a
+  `..`, a bind mount of a part of the state and a second mount of its disk are all the state. A directory is made
+  only beneath what was judged.
+- **Both ways.** Refused is what it is, what is in it, and what contains it, through the mounts beneath as well.
+- **Disks.** A block device is refused if it is the one the state is on, under it or made of it (`/sys`: partitions,
+  mapper, RAID, loop and the loop's file, all of a btrfs), if it shares a volume of LVM's with it (a snapshot, a
+  thin pool), or if the node itself uses it (`O_EXCL`: a mounted file system, swap). On kith OS every partition of
+  the state's disk is refused, for one holds the policy. A USB or PCI device that carries the disk is handed out to
+  nobody. Another partition or another plain logical volume may be given.
+- **What cannot be told is refused**: a mount that is not listed, a disk under a file system that does not name it.
+- **Not asked**: what kithd itself makes in the state for a workload (its Volumes, scratch, map files, a VM's image
+  link). `check_mount` lists those places.
+- **Lifted by the node's own policy alone**: `own-state`, or `own-state=NAME` for a directory right in the state
+  directory that is the owner's and not kithd's. Unlike the other keys it is off where nothing is said, and
+  `hardened` keeps it off.
+
+This closes handing the state over directly, and no more. **A workload that is root on the node still has it**: an
+exec unit and `POST /v1/run` read it without a mount, and a writable `/etc`, `/usr` or kithd's own program by a
+`kith-system` Volume is root one step later. All of them are allowed on a default node; `--node-policy hardened` is
+what refuses them. Also not seen: a file system stacked on the state (overlay, FUSE, an NFS export mounted back), a hard link
+root made to a file of it, and copies of it elsewhere (a snapshot of the file system, a backup). A unit that runs as kithd is
+updated keeps what it has until it is started again.
+
+A VM's files reach the hypervisor open (`/proc/self/fd/N`). Its disks are said to be raw: QEMU always was, and
+Cloud Hypervisor is given a disk only if it has `image_type`, for one that guesses could be led to another file of
+the node by what the machine wrote on its own disk.
+
 ## The node's own policy
 
 Words given to kithd where it is started, `--node-policy`: on kith OS among kithd's
@@ -556,6 +591,8 @@ Where `devices` names classes, a Device is what the node's own look at its hardw
 finds: the store says what class a Device is and what its path is, so a node that went
 by the store's word would hand out its disk to whoever wrote "gpu" beside it. A Device
 written by hand is then not handed out on that node.
+
+`own-state` is no key of this list: it is off unless said (see [kithd's own state](#kithds-own-state-t-1847)).
 
 `--node-policy hardened` is all of them off (`devices=gpu`). The list has one key for every
 item of "What the split does not change"; a new way for the store to be root on a node

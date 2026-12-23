@@ -388,9 +388,21 @@ firmware or disks as node paths, or a hypervisor other than qemu; `vms` alone ru
 `run` (`kith run`); `wipe` (the cluster erasing this node's key or setting duress codes);
 `devices=gpu+input` (the Device classes a DeviceClaim hands out: `all`, or none after the `=`;
 with classes named, only Devices the node listed itself); `low-ports=25+123` (the ports below 1024 a
-pod may publish: none unless listed, none under `hardened`). `no-` before a word turns it off; they
+pod may publish: none unless listed, none under `hardened`); `own-state` (below). `no-` before a word turns it off; they
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
+
+**kithd's own state is given to no workload.** Its state directory holds the cluster's keys and every
+Secret, so a `kith-system` Volume or a VM's kernel, firmware or disk that is that directory, is in it or
+contains it (`/`, `/var/lib`) is refused, by any name, and so is the disk it is on. Whoever signed makes
+no difference; the unit's status says why. A Volume kithd makes there for a workload is as it was.
+
+- To keep a machine's kernel or firmware on a kith OS node, whose only disk this is, make a directory of your own in the state
+  directory and name it where kithd is started: `--node-policy own-state=machines` gives
+  `/var/lib/kith/machines` and nothing of kithd's. `own-state` alone gives everything there, the keys too.
+- This is not a wall around a workload that is root on the node: an exec unit, `kith run` and a writable
+  `/etc` reach the state another way. `hardened` is what refuses those.
+- After an update, look for units that say `own-state` when they start again.
 
 `kithd --split` runs the part that reads the network without root: see [kithd as two processes](#kithd-as-two-processes).
 

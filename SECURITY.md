@@ -742,6 +742,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   needs the right. Do not give them to someone you would not give a shell on
   the node.
 
+  **kithd gives its own state to no workload, whoever signs** (T-1847): the state
+  directory, a part of it, what contains it and the disk it is on are no Volume, no mount and no VM's file or
+  disk, unless the node's own policy says `own-state`. That is no boundary against the rights above: an `exec`
+  unit, `POST /v1/run` and a writable `/etc` or `/usr` are the node's root on a default node, and root reads
+  the state itself. What it does not see is in docs/adr-privilege.md ("kithd's own state").
+
   **A node's owner can refuse them for that node, whatever the cluster says.** The
   cluster's store is what tells a node what to run, so whoever holds an admin's
   credential, a control node, or a hole in what serves the store, has every node's root
@@ -757,7 +763,7 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   (`no-node-network`); VMs (`no-vms`), a VM's kernel, firmware or disks as paths on the
   node or another hypervisor than qemu (`no-vm-paths`), PCI devices handed to a VM
   (`no-passthrough`); a Volume of `kith-system`, which is a directory anywhere on the
-  node (`no-host-paths`); `POST /v1/run` (`no-run`); the cluster wiping this node or
+  node but kithd's own state (`no-host-paths`); `POST /v1/run` (`no-run`); the cluster wiping this node or
   setting its duress codes (`no-wipe`: a wipe from the cluster then leaves its lock
   record, and it opens next with its recovery key alone); and the classes of Device a
   DeviceClaim hands out (`devices=gpu+input`). Where the classes are named, a Device is

@@ -60,6 +60,7 @@ mod metrics;
 mod modules;
 mod netboot;
 mod os;
+mod own_state;
 mod own_writes;
 mod people;
 mod pki;
@@ -1295,6 +1296,7 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .map_err(|e| fail("resolving the state directory", &e))?;
     // The root part's own word for where a mount may be (`root_part::check_create`).
     root_part::set_state(state.clone());
+    own_state::keep_socket(socket.clone());
     // What a serving part of before left is looked through before anything here is read or made: a link
     // it put where a directory was is not one of the node's. Where that cannot be done, nothing here goes
     // on: the machine's first process says why, waits and tries again, and any other ends.

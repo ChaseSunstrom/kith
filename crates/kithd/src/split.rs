@@ -406,6 +406,13 @@ const ROOTS: [&str; 12] = [
     "os",
 ];
 
+/// Whether `name`, right under the state directory, is one kithd keeps something of its own by.
+pub fn kithds(name: &str) -> bool {
+    let whole = ["runtime", "image-keys"];
+    let begins = ["os-release-", "volume-gone", "store.", "view."];
+    serving_owns(name) || ROOTS.contains(&name) || whole.contains(&name) || begins.iter().any(|b| name.starts_with(b))
+}
+
 /// The files right under the state directory that root's part reads and trusts, and may have none of
 /// (`update.rs`): each with what says as much as none. They are made too, so that the names are taken.
 const SAY_NOTHING: [(&str, &str); 2] = [("os-release-keys", "# none kept yet\n"), ("os-release-floor", "0\n")];

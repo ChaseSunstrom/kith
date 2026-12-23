@@ -14,7 +14,7 @@ use kith_api::{Resource, store::Store};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 /// The one namespace whose volumes may be anywhere on the host: the system's own.
@@ -876,16 +876,32 @@ pub(crate) fn host_dir_under(state: &Path, dir: &Dir, policy: &crate::policy::Po
             return Err(why);
         }
         let path = PathBuf::from(&dir.path);
-        std::fs::create_dir_all(&path).map_err(|e| made(&path, e))?;
-        // (A directory, and not a link: a FIFO or a link put there since is refused, not opened.)
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
-        let fd: OwnedFd = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits())
-            .open(&path)
-            .map_err(|e| made(&path, e))?
-            .into();
+        // (Never kithd's own state, by whatever name: judged before anything is made there, and again by
+        // what was opened.)
+        let own = crate::own_state::Own::of(state);
+        let (found, rest) = crate::own_state::nearest(&path).map_err(|e| made(&path, e))?;
+        if let Some(why) = own.refusal_to_make(policy, &path, found.as_fd()) {
+            return Err(why);
+        }
+        let fd = if rest.as_os_str().is_empty() {
+            // (A directory, and not a link: a FIFO or a link put there since is refused, not opened.)
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+            let there = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags.bits())
+                .open(&path);
+            OwnedFd::from(there.map_err(|e| made(&path, e))?)
+        } else {
+            // (What is missing is made beneath what was judged, and no link is followed there. Each part is
+            // its parent's owner's, with its parent's mode.)
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}", found.as_raw_fd()));
+            let rest = rest.to_str().ok_or("a path that is no text")?;
+            kith_dm_sys::beneath(&anchor, rest).map_err(|e| made(&path, e))?
+        };
+        if let Some(why) = own.refusal(policy, &path, fd.as_fd()) {
+            return Err(why);
+        }
         return Ok(VolumeDir::from_parts(fd, path));
     }
     let state = state.canonicalize().map_err(|e| made(state, e))?;
@@ -1946,7 +1962,8 @@ spec: { node: a, path: tiny, size: 1Gi }
     #[test]
     fn a_kith_system_volume_is_the_path_as_written() {
         let state = state("system");
-        let at = state.join("somewhere/else");
+        let outside = crate::scratch::Scratch::canonical("kithd-volumes-outside");
+        let at = outside.join("somewhere/else");
         let made = host_dir(&state, &dir(SYSTEM, at.to_str().unwrap())).unwrap();
         assert_eq!(made.real(), at);
         assert!(at.is_dir());
@@ -1958,10 +1975,40 @@ spec: { node: a, path: tiny, size: 1Gi }
         // A node whose owner turned that off makes none, and says which word did; a Volume
         // under the state directory is made as before.
         let hardened = crate::policy::Policy::hardened();
-        let never = state.join("never");
+        let never = outside.join("never");
         let why = host_dir_under(&state, &dir(SYSTEM, never.to_str().unwrap()), &hardened).unwrap_err();
         assert!(why.contains("hostPaths is off") && !never.exists(), "{why}");
         assert!(host_dir_under(&state, &dir("shop", "kept"), &hardened).is_ok());
+    }
+
+    /// It is never kithd's own state, a part of it or what holds it, by whatever name (T-1847): nothing is
+    /// made there either. The node's policy alone lifts it.
+    #[test]
+    fn a_kith_system_volume_is_never_kithds_own_state() {
+        let outside = crate::scratch::Scratch::canonical("kithd-volumes-own");
+        let state = outside.join("lib/kith");
+        std::fs::create_dir_all(state.join("pki")).unwrap();
+        host_dir(&state, &dir("shop", "db")).unwrap();
+        std::os::unix::fs::symlink(outside.join("lib"), outside.join("link")).unwrap();
+        let asked = |at: &str, policy: &str| {
+            let at = outside.join(at);
+            host_dir_under(&state, &dir(SYSTEM, at.to_str().unwrap()), &policy.parse().unwrap())
+        };
+        for at in [
+            "lib/kith",
+            "lib/kith/pki",
+            "lib/kith/volumes/shop/db",
+            "lib",
+            "link/kith",
+            "link/kith/pki",
+            "lib/kith/made",
+        ] {
+            let why = asked(at, "").map(|made| made.real().to_path_buf()).unwrap_err();
+            assert!(why.contains("own-state"), "{at}: {why}");
+        }
+        assert!(!state.join("made").exists(), "nothing is made in it");
+        assert!(asked("srv/data", "").is_ok() && asked("lib/other", "").is_ok());
+        assert!(asked("lib/kith/pki", "own-state").is_ok() && asked("lib", "own-state").is_ok());
     }
 
     /// A workload whose volumes are all shared goes on any node, and every node may mount them;

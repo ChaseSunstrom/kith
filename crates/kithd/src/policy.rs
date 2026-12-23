@@ -223,6 +223,12 @@ pub struct Policy {
     devices: Option<BTreeSet<&'static str>>,
     /// The ports below 1024 a pod may publish here (`low-ports=25+53`): none by default.
     low_ports: BTreeSet<u16>,
+    /// Whether a workload may be given kithd's own state, or what holds it (`own-state`). Off where
+    /// nothing is said, unlike the keys: it is the cluster's keys ([`crate::own_state`]).
+    own_state: bool,
+    /// The directories right under the state directory that hold nothing of kithd's, and that a workload may
+    /// be given (`own-state=tools+firmware`): none by default.
+    own_dirs: BTreeSet<String>,
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -258,7 +264,19 @@ impl Policy {
             off: KEYS.iter().map(|(_, key, _)| *key).collect(),
             devices: Some(BTreeSet::from(["gpu"])),
             low_ports: BTreeSet::new(),
+            own_state: false,
+            own_dirs: BTreeSet::new(),
         }
+    }
+
+    /// The directories of the node's owner in kithd's state directory, which are not kithd's own.
+    pub fn own_dirs(&self) -> &BTreeSet<String> {
+        &self.own_dirs
+    }
+
+    /// Whether a workload may be given kithd's own state on this node.
+    pub fn own_state(&self) -> bool {
+        self.own_state
     }
 
     /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
@@ -316,6 +334,14 @@ impl Policy {
         };
         said.insert("devices".into(), devices.into());
         said.insert("capabilities".into(), held().into());
+        if self.own_state {
+            said.insert("ownState".into(), true.into());
+        } else if !self.own_dirs.is_empty() {
+            said.insert(
+                "ownState".into(),
+                self.own_dirs.iter().cloned().collect::<Vec<_>>().into(),
+            );
+        }
         said.into()
     }
 
@@ -336,6 +362,8 @@ impl Policy {
             off: off.filter(|key| status[key] == false).collect(),
             devices: None,
             low_ports: BTreeSet::new(),
+            own_state: false,
+            own_dirs: BTreeSet::new(),
         }
     }
 }
@@ -391,7 +419,9 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
 /// key off and leaves a GPU the only Device handed out; `no-KEY` turns one off and `KEY`
 /// turns it on again; `devices=gpu+input` names the classes of Device a claim may hand out
 /// (`devices=all`, or `devices=` for none); `low-ports=25+53` names the ports below 1024 a pod
-/// may publish (none by default, and none under `hardened`). An unknown word is an error: a
+/// may publish (none by default, and none under `hardened`); `own-state` lets a workload be given kithd's
+/// own state, and `own-state=tools` a directory of the owner's in it (neither by default, nor under
+/// `hardened`). An unknown word is an error: a
 /// policy that was half read would allow what its owner meant to refuse.
 impl std::str::FromStr for Policy {
     type Err = String;
@@ -402,6 +432,23 @@ impl std::str::FromStr for Policy {
             let key = |word: &str| KEYS.iter().find(|(known, _, _)| *known == word).map(|(_, key, _)| *key);
             if word == "hardened" {
                 policy = Policy::hardened();
+            } else if let Some(on) = match word {
+                "own-state" => Some(true),
+                "no-own-state" => Some(false),
+                _ => None,
+            } {
+                policy.own_state = on;
+                policy.own_dirs = BTreeSet::new();
+            } else if let Some(names) = word.strip_prefix("own-state=") {
+                let names = names.split('+').filter(|name| !name.is_empty());
+                policy.own_dirs = names
+                    .map(|name| match name.contains('/') || matches!(name, "." | "..") || crate::split::kithds(name) {
+                        true => Err(format!(
+                            "--node-policy: '{name}' is no directory of yours right under the state directory (own-state=NAME+NAME)"
+                        )),
+                        false => Ok(name.to_string()),
+                    })
+                    .collect::<Result<_, _>>()?;
             } else if let Some(ports) = word.strip_prefix("low-ports=") {
                 policy.low_ports = ports
                     .split('+')
@@ -469,6 +516,40 @@ mod tests {
                 .contains(&53)
         );
         assert!(!"low-ports=".parse::<Policy>().unwrap().low_ports().contains(&53));
+        // kithd's own state is given to no workload unless the node's owner says so, and `hardened` takes it
+        // back; it is said in the status only where it is on.
+        let own = |text: &str| text.parse::<Policy>().unwrap().own_state();
+        assert!(!own("") && !own("hardened") && !own("own-state,hardened") && !own("own-state,no-own-state"));
+        assert!(own("own-state") && own("hardened,own-state"));
+        assert_eq!("own-state".parse::<Policy>().unwrap().status()["ownState"], true);
+        assert!(Policy::hardened().status().get("ownState").is_none());
+        let dirs = |text: &str| {
+            text.parse::<Policy>()
+                .unwrap()
+                .own_dirs()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dirs("own-state=tools+firmware"), ["firmware", "tools"]);
+        assert!(!own("own-state=tools") && dirs("own-state=tools,hardened").is_empty());
+        assert!(dirs("own-state=tools,no-own-state").is_empty());
+        for kithds in [
+            "pki",
+            "raft",
+            "volumes",
+            "runtime",
+            "store.json",
+            "os",
+            "os-release-keys",
+            "..",
+            "a/b",
+        ] {
+            assert!(
+                format!("own-state=tools+{kithds}").parse::<Policy>().is_err(),
+                "{kithds}"
+            );
+        }
         for wrong in ["low-ports=0", "low-ports=53+x", "low-ports=65536", "low-ports"] {
             assert!(wrong.parse::<Policy>().is_err(), "{wrong}");
         }

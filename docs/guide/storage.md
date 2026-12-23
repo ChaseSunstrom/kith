@@ -48,7 +48,8 @@ spec:
   yourself is never deleted with a claim, nor is its data: it is free again for another claim.
 - The container sees a bind mount (`readOnly: true` for read-only) of
   `<state>/volumes/<namespace>/<name>/<path>`. `path` must be relative, with no `..` or symbolic
-  link in it (in `kith-system`, an absolute host path). A container path that is relative, has
+  link in it (in `kith-system`, an absolute host path, which is never kithd's own state directory, a
+  part of it, or a directory that contains it). A container path that is relative, has
   `..`, or is `/`, `/proc`, `/sys` or `/dev` (or under them) stops the unit. A mount at `/etc`
   stops it too, since it would hide the `resolv.conf` kith binds there: mount under `/etc`, or
   add a mount at `/etc/resolv.conf` (mounts go on parents first, whatever order they are listed in).

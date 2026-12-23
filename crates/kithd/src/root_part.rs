@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -695,7 +695,19 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
         (Some(Source::Pod), false) => refused("the pod's own file, mounted read-only or not at all"),
         // (Where the node's policy lets the store name a path, it does: a directory of the host's
         // that an admin named is theirs, and given to no one.)
-        (None, false) if hostpaths => Ok(()),
+        // (Not what holds kithd's own state, or is in it: judged by what is mounted, held or opened here.)
+        (None, false) if hostpaths => match &ground.state {
+            None => Ok(()),
+            Some(state) => {
+                let opened = match &mount.held {
+                    Some(held) => held.fd().try_clone_to_owned(),
+                    None => crate::own_state::open(&real),
+                };
+                let opened = opened.map_err(|e| format!("mount of {}: {e}", host.display()))?;
+                let own = crate::own_state::Own::of(state);
+                own.refusal(&ground.policy, host, opened.as_fd()).map_or(Ok(()), Err)
+            }
+        },
         (Some(Source::Pod), true) => refused(given),
         (None, true) if hostpaths => refused(given),
         (None, _) => refused("not a directory a unit's mounts are made from"),
@@ -736,6 +748,11 @@ pub fn check_unit(id: &str, unit: &Unit, ground: &Ground, owns: &dyn Fn(&Path) -
                 "{}: no claim of this node's granted this device",
                 device.display()
             ));
+        }
+        if let Some(state) = &ground.state
+            && let Some(why) = crate::own_state::Own::of(state).refuses_node(policy, device)
+        {
+            return Err(why);
         }
     }
     match &unit.netns {
