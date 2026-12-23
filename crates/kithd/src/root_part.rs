@@ -41,6 +41,7 @@ mod socket;
 mod unit;
 
 use more::{More, Rest, Said};
+pub(crate) use socket::late;
 use socket::{Facts, Limits, SPLIT, Socket};
 pub use unit::{Engine, Made};
 

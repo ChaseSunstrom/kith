@@ -34,6 +34,20 @@ use std::time::{Duration, Instant};
 /// How long the serving part waits for the root part's answer to one call (an unpack: ten times).
 pub const DEADLINE: Duration = Duration::from_secs(30);
 
+/// A call that was not sent: the one before it took all of its time, or nearly.
+const BUSY: &str = "the root part's call in flight did not end in time";
+const UNSENT: &str = "the root part's call in flight ended too late to send this one";
+/// A call whose answer was not waited for longer: it may be done all the same.
+const UNANSWERED: &str = "the root part did not answer in time";
+/// A call that the root part has not begun.
+const FULL: &str = "the root part is busy: its queue is full";
+const PAST: &str = "past its deadline";
+
+/// Whether `why` is of the time a call took, and not of what it asked.
+pub fn late(why: &str) -> bool {
+    [BUSY, UNSENT, UNANSWERED, FULL].contains(&why) || why.ends_with(PAST)
+}
+
 /// How long a unit's volumes may take to be given to its user, as a request of its own: what the runtime
 /// lets one walk take (`GiveLimit`), and the wait for its descriptors.
 const GIVE: Duration = Duration::from_secs(960);
@@ -93,6 +107,11 @@ pub enum Lane {
 }
 
 impl Lane {
+    /// Whether what is asked of the node's system writes an image, or reads one.
+    pub fn is_long(ask: &System) -> bool {
+        matches!(ask, System::Take { .. } | System::Stage | System::Withdraw)
+    }
+
     fn of(call: &Call) -> Lane {
         match call {
             Call::Create { .. } | Call::Exec { .. } | Call::Adopt | Call::Start { .. } => Lane::Units,
@@ -110,8 +129,8 @@ impl Lane {
                     | More::Aside { sweep: true, .. }
                     | More::Count { .. }
                     | More::Unused { .. }
-                    | More::System(System::Take { .. } | System::Stage | System::Withdraw)
                     | More::Render => Lane::Bulk,
+                    More::System(ref ask) if Lane::is_long(ask) => Lane::Bulk,
                     _ => Lane::Quick,
                 },
                 _ => Lane::Quick,
@@ -499,7 +518,7 @@ impl Socket {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err("the root part's call in flight did not end in time".into());
+                    return Err(BUSY.into());
                 }
             }
         };
@@ -507,7 +526,7 @@ impl Socket {
         // now is done at the root part while this one gives up, and the unit is left unheld.)
         // The floor is no more than half of `wait`, so a short wait is not refused always.
         if until.saturating_duration_since(Instant::now()) < self.floor.min(wait / 2) {
-            return Err("the root part's call in flight ended too late to send this one".into());
+            return Err(UNSENT.into());
         }
         *count += 1;
         let seq = *count;
@@ -521,7 +540,7 @@ impl Socket {
             let left = until
                 .checked_duration_since(Instant::now())
                 .filter(|left| !left.is_zero())
-                .ok_or("the root part did not answer in time")?;
+                .ok_or(UNANSWERED)?;
             self.end
                 .set_read_timeout(Some(left))
                 .map_err(|e| format!("the root part's socket: {e}"))?;
@@ -534,7 +553,7 @@ impl Socket {
                     Err(e) => return Err(format!("the root part's answer: {e}")),
                 },
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    return Err("the root part did not answer in time".into());
+                    return Err(UNANSWERED.into());
                 }
                 Err(e) => return Err(format!("the root part's answer: {e}")),
             }
@@ -880,7 +899,7 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
                     }) {
                         Ok(()) => continue,
                         Err(TrySendError::Full(job)) => {
-                            let said = Err("the root part is busy: its queue is full".into());
+                            let said = Err(FULL.into());
                             let back = Back {
                                 seq: job.ask.seq,
                                 kept: job.ask.call.left_undone(),
@@ -1469,7 +1488,7 @@ pub fn serve_units<H: Hands>(root: &Direct<H>, end: OwnedFd, limits: &Limits, he
                 // (Not done: the unit of a delete is still here, and its handle is not to be let go.)
                 true => Out {
                     kept: ask.call.left_undone(),
-                    ..Out::err(format!("waited {} s in the queue: past its deadline", waited.as_secs()))
+                    ..Out::err(format!("waited {} s in the queue: {PAST}", waited.as_secs()))
                 },
                 false => handle(root, held, limits.confined, ask.call, fds),
             };

@@ -379,8 +379,10 @@ impl Rest {
     pub fn again(&self) {
         self.before.fetch_add(1, Ordering::Relaxed);
         self.stopping.store(false, Ordering::Relaxed);
-        // (It said it handed over to a kithd that is staged, and ended otherwise.)
-        crate::init::HANDING_OVER.store(false, Ordering::Relaxed);
+        // (What it took an update for, a restart or a hand-over, it did not come to.)
+        if let Some(system) = &self.system {
+            system.lock().unwrap_or_else(|e| e.into_inner()).asker_ended();
+        }
         *self.beat.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // (Programs run for somebody who was on the other end: nobody is.)
         let entered = std::mem::take(&mut *self.entered.lock().unwrap_or_else(|e| e.into_inner()));
@@ -673,11 +675,19 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         }
         More::System(ask) => {
             let system = rest.system.as_ref().ok_or("this node does not run kith OS")?;
-            // (One asks at a time: the lane of what is done at once does not wait for an update that is written.)
-            let mut system = match system.try_lock() {
-                Ok(system) => system,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return Err("an update is being written".into()),
+            // (One asks at a time: the lane of what is done at once does not wait for an update that is written,
+            // but a moment for this part's own look at it.)
+            let long = super::socket::Lane::is_long(&ask);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut system = loop {
+                match system.try_lock() {
+                    Ok(system) => break system,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) if long || std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => return Err("an update is being written".into()),
+                }
             };
             let (release, back) = match ask {
                 crate::update::system::Ask::Take { release, back } => (release, back),

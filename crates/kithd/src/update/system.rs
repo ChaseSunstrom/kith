@@ -186,7 +186,7 @@ impl System {
             }
             Ask::May { release } => self.may(&release).map(|_| Told::Done),
             Ask::Take { .. } => Err("an update is taken from a file".into()),
-            Ask::Withdraw => self.withdraw().map(|()| Told::Done),
+            Ask::Withdraw => self.withdraw("its turn ended before the restart").map(|()| Told::Done),
             Ask::Stage => self.stage().map(|()| Told::Done),
             Ask::HandOver => match &self.armed {
                 Some(armed) if armed.staged => {
@@ -232,6 +232,7 @@ impl System {
         })?;
         let version = release["version"].as_str().unwrap_or_default().to_string();
         let first = self.may(release)?;
+        self.stay();
         self.armed = None;
         let mut trying = Tried {
             version: version.clone(),
@@ -319,7 +320,27 @@ impl System {
         }
     }
 
-    fn withdraw(&mut self) -> Result<(), String> {
+    /// This kithd's end is no hand-over, whatever was said before.
+    fn stay(&self) {
+        crate::init::HANDING_OVER.store(false, std::sync::atomic::Ordering::Relaxed);
+        if self.armed.as_ref().is_some_and(|armed| armed.staged) {
+            // (The note is of a kithd that ran: the next start would say that this one failed.)
+            let _ = std::fs::remove_file(HANDED_OVER);
+        }
+    }
+
+    /// The part that asked for an update ended before the restart or the hand-over it was taken for, and what
+    /// runs goes on under this one: it is called off, not left to start with the machine some other day.
+    pub fn asker_ended(&mut self) {
+        if self.armed.is_some()
+            && let Err(e) = self.withdraw("kithd's serving part ended before the restart into it")
+        {
+            eprintln!("kithd: update: {e}");
+        }
+    }
+
+    fn withdraw(&mut self, why: &str) -> Result<(), String> {
+        self.stay();
         let armed = self
             .armed
             .take()
@@ -331,7 +352,7 @@ impl System {
             why: String::new(),
             fetching: false,
         };
-        let kept = tried.cancel(&self.state, disarmed);
+        let kept = tried.call_off(&self.state, why, disarmed);
         eprintln!("kithd: no restart into kith OS {}: {}", tried.version, tried.why);
         kept.map_err(|e| format!("recording the cancelled update: {e}"))
     }
@@ -416,19 +437,43 @@ fn held(system: &Mutex<System>) -> std::sync::MutexGuard<'_, System> {
     system.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The update in `file` taken by the root part. One that is asked for a moment too early is asked again with
-/// the same file: it was long to fetch.
+/// How long an update that is fetched is offered to the root part: it unpacks images and counts files by the
+/// same lane, one after the other.
+const OFFERED: Duration = Duration::from_secs(1800);
+
+/// The update in `file` taken by the root part. One that is asked for too early, that the root part has no time
+/// for now, or whose answer is late is asked again with the same file: it was long to fetch, none of these is
+/// a release that failed, and one that is written twice is the same. If none is answered in all that time, what
+/// may have been taken is called off: it is not to start outside of its plan.
 async fn given(file: std::fs::File, release: Value, back: bool) -> Result<Told, String> {
-    for _ in 0..24 {
-        let (file, release) = (file.try_clone().map_err(|e| e.to_string())?, release.clone());
-        let take = Ask::Take { release, back };
-        let done = tokio::task::spawn_blocking(move || crate::root_part::more::system(take, Some(file)));
-        match done.await.unwrap_or_else(|e| Err(e.to_string())) {
-            Err(why) if why == crate::os::TOO_EARLY => tokio::time::sleep(Duration::from_secs(5)).await,
+    let take = Ask::Take { release, back };
+    let ask = |ask: Ask, file: Option<std::fs::File>| async move {
+        let done = tokio::task::spawn_blocking(move || crate::root_part::more::system(ask, file));
+        done.await.unwrap_or_else(|e| Err(e.to_string()))
+    };
+    offered(OFFERED, ask, take, file).await
+}
+
+/// [`given`], for as long as `most`, by `ask`.
+async fn offered<F: std::future::Future<Output = Result<Told, String>>>(
+    most: Duration,
+    ask: impl Fn(Ask, Option<std::fs::File>) -> F,
+    take: Ask,
+    file: std::fs::File,
+) -> Result<Told, String> {
+    let begun = tokio::time::Instant::now();
+    loop {
+        let again = file.try_clone().map_err(|e| e.to_string())?;
+        let why = match ask(take.clone(), Some(again)).await {
+            Err(why) if why == crate::os::TOO_EARLY || crate::root_part::late(&why) => why,
             done => return done,
+        };
+        if begun.elapsed() > most {
+            let _ = ask(Ask::Withdraw, None).await;
+            return Err(why);
         }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    Err(crate::os::TOO_EARLY.into())
 }
 
 /// All of the update that arrives by `from`, in a file with no name on the disk of `state`. Nothing is kept of
@@ -633,8 +678,15 @@ mod tests {
         std::fs::write(&keys.kept, "aa11\n").unwrap();
         // (One others may write stands for one that is another user's: only root can make that.)
         put(&next, &theirs, 0o666);
-        assert_eq!(keys.taken("1"), Ok(false));
-        assert!(!next.exists() && keys.mine().unwrap().0 == ["aa11"]);
+        assert!(keys.taken("1").is_err());
+        assert_eq!(keys.mine().unwrap().0, ["aa11"]);
+        // Nor what a link at that name leads to, a file of root's own too.
+        std::fs::remove_file(&next).unwrap();
+        put(&state.join("roots"), &theirs, 0o600);
+        std::os::unix::fs::symlink(state.join("roots"), &next).unwrap();
+        assert!(keys.taken("1").is_err());
+        assert_eq!(keys.mine().unwrap().0, ["aa11"]);
+        std::fs::remove_file(&next).unwrap();
         put(&tried(&state), r#"{"version":"2","why":"planted"}"#, 0o666);
         assert!(noted(&state).is_none());
         // What the keys were is kept in a file of its own, not through a link at that name.
@@ -646,7 +698,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&away).unwrap(), "as it was");
         assert_eq!(std::fs::read_to_string(&before).unwrap(), "aa11\n");
         assert_eq!(keys.mine().unwrap().0, ["ee".repeat(32)]);
+        // And the names are not free after it, for the serving part to take: they say nothing.
+        assert!(next.is_file());
+        assert_eq!(keys.taken("1"), Ok(false));
+        put(&tried(&state), r#"{"version":"2"}"#, 0o600);
+        forget(&state).unwrap();
+        assert!(tried(&state).is_file() && noted(&state).is_none());
         others(0o700);
+        forget(&state).unwrap();
+        assert!(!tried(&state).exists());
     }
 
     /// What the serving part hands to root is the whole of the update its release names, and nothing it can tell
@@ -686,6 +746,75 @@ mod tests {
         let (_, stranger) = pair();
         let theirs = json!({ "version": "2", "publicKey": stranger, "signature": signature });
         assert!(took(&update, &theirs).is_err());
+    }
+
+    /// While nobody can put a file at a name of root's, the one that swaps what is there wins nothing: however
+    /// often the keys that wait are asked for, only root's own are taken.
+    #[test]
+    fn keys_that_wait_are_roots_own_however_often_what_is_there_is_swapped() {
+        let state = scratch("swapped");
+        std::fs::set_permissions(&*state, PermissionsExt::from_mode(0o1770)).unwrap();
+        let keys = Keys::new(Vec::new(), &state);
+        std::fs::write(&keys.kept, "aa11\n").unwrap();
+        let (next, theirs) = (keys.next(), state.join("theirs"));
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::create_dir(&next);
+                    let _ = std::fs::remove_dir(&next);
+                    let _ = std::fs::write(&theirs, format!("# since 1\n{}\n", "ee".repeat(32)));
+                    let _ = std::fs::set_permissions(&theirs, PermissionsExt::from_mode(0o666));
+                    let _ = std::fs::rename(&theirs, &next);
+                    let _ = std::fs::remove_file(&next);
+                }
+            });
+            for _ in 0..20_000 {
+                assert_ne!(keys.taken("1"), Ok(true));
+            }
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(keys.mine().unwrap().0, ["aa11"]);
+        std::fs::set_permissions(&*state, PermissionsExt::from_mode(0o700)).unwrap();
+    }
+
+    /// The root part being busy, or late, is no release that failed; and what it may have taken after nobody
+    /// waited any more is called off.
+    #[tokio::test(start_paused = true)]
+    async fn an_update_the_root_part_has_no_time_for_is_offered_again_and_then_called_off() {
+        const LATE: &str = "the root part did not answer in time";
+        let dir = scratch("offered");
+        std::fs::write(dir.join("update"), "x").unwrap();
+        let file = || std::fs::File::open(dir.join("update")).unwrap();
+        let take = || Ask::Take {
+            release: json!({ "version": "2" }),
+            back: false,
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answers = std::cell::RefCell::new(vec![
+            Ok(Told::Taken { alone: false }),
+            Err(LATE.to_string()),
+            Err(crate::os::TOO_EARLY.to_string()),
+            Err("waited 31 s in the queue: past its deadline".to_string()),
+        ]);
+        let ask = |ask: Ask, file: Option<std::fs::File>| {
+            asked.borrow_mut().push((ask, file.is_some()));
+            let answer = answers.borrow_mut().pop();
+            std::future::ready(answer.unwrap_or_else(|| Err(LATE.into())))
+        };
+        let most = Duration::from_secs(60);
+        let took = offered(most, &ask, take(), file()).await;
+        assert_eq!(took, Ok(Told::Taken { alone: false }));
+        assert_eq!(*asked.borrow(), vec![(take(), true); 4]);
+        // Never answered: called off.
+        asked.borrow_mut().clear();
+        assert!(offered(most, &ask, take(), file()).await.is_err());
+        assert_eq!(asked.borrow().last(), Some(&(Ask::Withdraw, false)));
+        // Refused is refused, once.
+        asked.borrow_mut().clear();
+        answers.borrow_mut().push(Err("the signature is not".into()));
+        assert!(offered(most, &ask, take(), file()).await.is_err());
+        assert_eq!(asked.borrow().len(), 1);
     }
 
     /// A hand-over, and calling an update off, are of one that was taken and vouched for here.
