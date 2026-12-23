@@ -361,6 +361,37 @@ for r in found:
                 done
             done
             leased=''
+            # People on a node of two processes (T-1092): the root part makes the device, and takes who is on
+            # it from the serving part; what it could not do of that is in the Node's status.
+            again '--mesh --split --people' people
+            cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"AccessLevel","metadata":{"name":"guest"},"spec":{"services":["*"],"api":true,"internet":true}},
+ {"apiVersion":"kith.dev/v1","kind":"RemotePeer","metadata":{"name":"phone"},"spec":{"node":"n1","level":"guest","publicKey":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}}]
+EOF
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "a person's device was not applied"
+            people() { # what the store has of the people: the device's key, the phone's address, what n1 left out
+                any GET /v1/resources 2>/dev/null | python3 -c '
+import json, sys
+try:
+    found = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+found = found if isinstance(found, list) else found.get("resources", found.get("items", []))
+of = lambda kind, name: next((r.get("status") or {} for r in found if r["kind"] == kind and r["metadata"]["name"] == name), {})
+node, phone = of("Node", "n1"), of("RemotePeer", "phone")
+print((node.get("people") or {}).get("publicKey") or "-", (phone.get("addresses") or {}).get("ipv4") or "-", node.get("peopleNotes") or "nothing-left-out")
+'
+            }
+            waited=0
+            until people | grep -q '^[^-].* 100\.89\.[0-9.]* '; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "n1 has no people's device, or the phone no address: $(people) $(grep -a 'people' "$work/n1.log" | tail -n 5)"
+                sleep 1
+            done
+            sleep 15 # (a pass is made each ten seconds, and says what it could not do)
+            people | grep -q ' nothing-left-out$' || fail "the root part did not do all of what was asked for the people: $(people)"
+            ! grep -a 'kithd: people: ' "$work/n1.log" || fail "the people's device was not made whole"
+            echo "vm.sh: people of two processes: $(people)" >&2
             # The mesh's key replaced, with a peer that is two processes too.
             again '--mesh --split' fixed
             join=$(api 1 POST /v1/tokens | field token) || fail "no join token for a second node"
@@ -389,5 +420,5 @@ print(json.dumps([{k: node[k] for k in ("apiVersion", "kind", "metadata", "spec"
             done
             [ "$(node_says n1 key)" != "$before" ] || fail "n1 says it replaced its mesh key, and has the one from before"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; kithd's own state, its keys, what holds it and another Volume by its path given to no pod of kith-system, and another directory of the node given; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; with a second node it replaced its mesh key" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; kithd's own state, its keys, what holds it and another Volume by its path given to no pod of kith-system, and another directory of the node given; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; started with --people its root part made the device and put a phone on it; with a second node it replaced its mesh key" >&2
             exit 0

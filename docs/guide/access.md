@@ -473,7 +473,7 @@ A node started with `--split` does not do these yet:
 
 | What | What you see |
 |---|---|
-| `--people`, `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
+| `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
 | exits, seats, VMs, a Workload's Identity, a Volume another node shares | the Workload says so |
 | a Volume's files read or written by `kith`, `kith run`, netboot, encrypting a node that runs, adding a FIDO2 key | the command says so |
 | giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |

@@ -933,6 +933,25 @@ fn a_pods_network_on_the_mesh_is_this_nodes_own_and_told_once() {
     assert!(rest.own_pod(Some(ours), true).unwrap_err().contains("--split"));
 }
 
+#[test]
+fn a_node_started_without_people_makes_no_device_for_them() {
+    let (book, _state) = book("no-people");
+    let held = Held3::default();
+    let root = held.root(&book);
+    let up = More::PeopleUp {
+        mesh: "fd12:3456:789a::".parse().unwrap(),
+        people: "fd98:7654:3210::".parse().unwrap(),
+        name: "desk".into(),
+    };
+    assert!(root.request(more(up)).unwrap_err().contains("without --people"));
+    assert!(
+        root.request(more(More::PeopleGone))
+            .unwrap_err()
+            .contains("without --people")
+    );
+    assert!(root.request(more(More::People)).is_err(), "it comes with what is asked");
+}
+
 /// The keeper of the lock record behind the socket: every answer it has, as the bytes that cross.
 #[test]
 fn no_reply_of_the_root_part_carries_the_states_key_or_the_records_secret() {

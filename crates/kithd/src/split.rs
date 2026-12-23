@@ -53,7 +53,7 @@ const GUARD: Duration = Duration::from_secs(60);
 
 /// What this kithd does not do with `--split`: each needs root in the part that reads the network
 /// still. Said at the start and where one of them is asked for.
-pub const NOT_YET: &str = "--people, --mdns, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up, copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity, `kith run`, joining with --roaming, encrypting a node that runs, adding a FIDO2 key, and updates of kith OS";
+pub const NOT_YET: &str = "--mdns, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up, copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity, `kith run`, joining with --roaming, encrypting a node that runs, adding a FIDO2 key, and updates of kith OS";
 
 /// What a serving part says of a thing the root part does not do for it.
 pub fn lacks(what: &str) -> String {
@@ -2246,10 +2246,10 @@ mod tests {
     #[test]
     fn a_node_whose_state_or_flags_ask_for_more_is_not_split() {
         let dir = state("unsplittable");
-        assert_eq!(unsplittable(&[("--people", false)], &dir), None);
-        let why = unsplittable(&[("--people", true), ("--mdns", true), ("--dns", false)], &dir).unwrap();
+        assert_eq!(unsplittable(&[("--mdns", false)], &dir), None);
+        let why = unsplittable(&[("--roaming", true), ("--mdns", true), ("--dns", false)], &dir).unwrap();
         assert!(
-            why.contains("--people, --mdns") && !why.contains("--dns,") && why.contains("--split"),
+            why.contains("--roaming, --mdns") && !why.contains("--dns,") && why.contains("--split"),
             "{why}"
         );
         // (Empty, as a start with --split makes it, it says nothing.)

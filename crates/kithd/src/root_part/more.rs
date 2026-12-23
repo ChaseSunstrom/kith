@@ -100,6 +100,17 @@ pub enum More {
     Entered { token: u64, how: Leave },
     /// A package's templates rendered: the job comes beside the request with where to write the answer.
     Render,
+    /// The people's device up, for the cluster whose mesh is `mesh` and whose people are `people`; this node is
+    /// `name` in it. The port, the key, the table and the rules are the root part's own.
+    PeopleUp {
+        mesh: Ipv6Addr,
+        people: Ipv6Addr,
+        name: String,
+    },
+    /// The people on that device and what each reaches (`levels::Asked`, which comes beside the request).
+    People,
+    /// The people's device, its table and its rules taken away.
+    PeopleGone,
     /// What the lock record of the encrypted state is asked (`crypt::Keeper`): the state's key and the
     /// record's secret are the root part's, and in no answer.
     Lock(crate::crypt::Lock),
@@ -183,6 +194,10 @@ pub enum Said {
     Rendered {
         ended: Option<i32>,
     },
+    /// The people's device's public key.
+    Key(kith_mesh::Key),
+    /// What could not be done of what was asked.
+    Notes(Vec<String>),
     /// What the keeper of the lock record says.
     Locked(crate::crypt::Locked),
 }
@@ -206,7 +221,10 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
         false => Err(format!("{n} {what}: at most {MOST_NAMES}")),
     };
     match more {
-        More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) => kith_api::check_name(name),
+        More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) | More::PeopleUp { name, .. } => {
+            kith_api::check_name(name)
+        }
+        More::People | More::PeopleGone => Ok(()),
         More::Tell(Tell::Claim(devices)) => few("devices", devices.len()),
         More::Tell(_) | More::RemoveGone | More::Address | More::Leases | More::Beat | More::Render | More::Lock(_) => {
             Ok(())
@@ -273,7 +291,7 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
 /// How many files come beside a [`More`].
 pub fn files_of(more: &More) -> usize {
     match more {
-        More::Files { .. } => 1,
+        More::Files { .. } | More::People => 1,
         More::Render => 2,
         _ => 0,
     }
@@ -320,6 +338,8 @@ pub struct Rest {
     node: Mutex<Option<(Ipv6Addr, String)>>,
     /// The lock record and the key of an encrypted state.
     pub lock: Option<Mutex<crate::crypt::Keeper>>,
+    /// The people's device, on a node started with `--people`.
+    pub people: Option<Mutex<crate::levels::Part>>,
     /// When the serving part last said that it runs.
     pub beat: Mutex<Option<std::time::Instant>>,
     /// kithd stops: what takes as long as a tree is big ends where it is.
@@ -578,6 +598,30 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             let ended = crate::releases::render_here(job, to)?;
             Ok((Said::Rendered { ended }, Vec::new()))
         }
+        More::PeopleUp { mesh, people, name } => {
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            rest.told(mesh, name)?;
+            let key = part
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .up(&state, (mesh, people));
+            // (Up or not: the tables of the pods are of a node with the people's table, or without.)
+            pods()?.served_again();
+            Ok((Said::Key(key?), Vec::new()))
+        }
+        More::People => {
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            let asked: crate::levels::Asked = read_whole(files.remove(0), MOST_FILES)?;
+            let mesh_key = device(|device| device.public_key()).ok();
+            let notes = part.lock().unwrap_or_else(|e| e.into_inner()).pass(asked, mesh_key)?;
+            Ok((Said::Notes(notes), Vec::new()))
+        }
+        More::PeopleGone => {
+            rest.people.as_ref().ok_or("this node was started without --people")?;
+            crate::people::take_away();
+            pods()?.served_again();
+            done(Ok(()))
+        }
         More::Lock(lock) => {
             let keeper = rest.lock.as_ref().ok_or("the state of this node is not encrypted")?;
             let locked = keeper.lock().unwrap_or_else(|e| e.into_inner()).act(lock);
@@ -760,6 +804,22 @@ pub fn nvidia(address: &str) -> Result<Option<u32>, String> {
     let address = address.into();
     said(More::Nvidia { address }, Vec::new(), |said| match said {
         Said::Minor(minor) => Some(minor),
+        _ => None,
+    })
+}
+
+/// The people's device up, as the root part makes it: its public key.
+pub fn people_up(mesh: Ipv6Addr, people: Ipv6Addr, name: String) -> Result<kith_mesh::Key, String> {
+    said(More::PeopleUp { mesh, people, name }, Vec::new(), |said| match said {
+        Said::Key(key) => Some(key),
+        _ => None,
+    })
+}
+
+/// The people `asked` for put on the device: what could not be done.
+pub fn people(asked: &crate::levels::Asked) -> Result<Vec<String>, String> {
+    said(More::People, vec![carried(asked)?], |said| match said {
+        Said::Notes(notes) => Some(notes),
         _ => None,
     })
 }

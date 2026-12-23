@@ -939,6 +939,13 @@ impl Pods {
             }
         };
     }
+
+    /// Made again for the people's table, which was made or taken away.
+    pub fn served_again(&mut self) {
+        if !self.made.is_empty() {
+            self.remake();
+        }
+    }
 }
 
 /// Keeps every pod here in step with its policies until stopped, on a node in a cluster or
@@ -987,10 +994,11 @@ fn people_changed(served: bool, present: Option<bool>) -> bool {
 /// Make the node's tables for its pods again, for the people's table made or taken away (the guard
 /// passes kwg0 only while it is there: T-0987).
 pub fn serve_again(shared: &Shared) {
-    let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
-    if !pods.made.is_empty() {
-        pods.remake();
-    }
+    shared
+        .pods
+        .lock()
+        .expect("nothing panics holding the pods")
+        .served_again();
 }
 
 /// DNS sees assignments and releases immediately, even before the next

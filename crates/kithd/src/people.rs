@@ -320,7 +320,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 
 /// The people's device made or found on `port`, up, with the people's table written first and no
 /// peers (docs/adr-people.md, "Built"). Its key is `pki/people.key`, made the first time and kept.
-/// Says the device's public key.
+/// Says the device's public key. (Asked of the root part by [`device`], where that is a process of its own.)
 pub fn up(state: &Path, port: u16, interface: &str, people64: Ipv6Addr) -> std::io::Result<kith_mesh::Key> {
     up_with(state, port, people64, || {
         kith_mesh::people::send(people64, &[], &[], interface, &[]).map_err(no_masquerade)
@@ -360,14 +360,18 @@ pub(crate) fn up_with(
 pub(crate) fn take_away() {
     crate::levels::DEVICE_UP.store(false, std::sync::atomic::Ordering::Release);
     let _tending = crate::levels::TENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = kith_mesh::people::remove() {
+    let gone = match crate::split::serving() {
+        true => crate::root_part::more::done(crate::root_part::more::More::PeopleGone).map_err(std::io::Error::other),
+        false => kith_mesh::people::remove(),
+    };
+    if let Err(e) = gone {
         eprintln!("kithd: people: taking away {}'s people: {e}", kith_mesh::people::DEVICE);
     }
 }
 
 /// A kernel with no nftables masquerade (CONFIG_NFT_MASQ) refuses the table's post chain: that
 /// is said plainly, where a bare ENOENT would not say what is missing. Other errors pass as they are.
-fn no_masquerade(e: std::io::Error) -> std::io::Error {
+pub(crate) fn no_masquerade(e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         std::io::Error::new(
             e.kind(),
@@ -399,6 +403,25 @@ fn left_is_said(error: &std::io::Error) -> bool {
     error.kind() != std::io::ErrorKind::PermissionDenied
 }
 
+/// [`up`] asked of the root part, which has the key, the port and the table's makings itself.
+fn ask_up(cluster: &crate::cluster::Cluster, people64: Ipv6Addr) -> std::io::Result<kith_mesh::Key> {
+    let (mesh, name) = (crate::mesh::prefix(&cluster.me.ca), cluster.me.name.clone());
+    let key = crate::root_part::more::people_up(mesh, people64, name).map_err(std::io::Error::other)?;
+    crate::levels::DEVICE_UP.store(true, std::sync::atomic::Ordering::Release);
+    Ok(key)
+}
+
+/// What an earlier start left of the people's device, taken away.
+pub fn left_over() {
+    // (Only root can take the device and table away: a start without root has nothing to say.)
+    if nix::unistd::getuid().is_root()
+        && let Err(e) = kith_mesh::people::remove()
+        && left_is_said(&e)
+    {
+        eprintln!("kithd: people: taking away what an earlier start left: {e}");
+    }
+}
+
 /// The people's device (see `up`), until stopped, then taken away with its table; `people` said in
 /// this node's status while it is up. Without a port, what an earlier start left is taken away
 /// now, and what this node said of it is taken back.
@@ -411,13 +434,7 @@ pub async fn device(
     mut stopping: watch::Receiver<bool>,
 ) {
     let Some(port) = port else {
-        // (Only root can take the device and table away: a start without root has nothing to say.)
-        if nix::unistd::getuid().is_root()
-            && let Err(e) = kith_mesh::people::remove()
-            && left_is_said(&e)
-        {
-            eprintln!("kithd: people: taking away what an earlier start left: {e}");
-        }
+        left_over();
         return crate::mesh::left(shared, "people", stopping).await;
     };
     let Some(cluster) = &shared.cluster else {
@@ -425,7 +442,11 @@ pub async fn device(
     };
     let node = format!("Node/{}", cluster.me.name);
     let people64 = prefix(&cluster.me.ca);
-    let public = match up(&state, port, &interface, people64) {
+    let made = match crate::split::serving() {
+        true => ask_up(cluster, people64),
+        false => up(&state, port, &interface, people64),
+    };
+    let public = match made {
         Ok(public) => public,
         Err(e) => {
             eprintln!("kithd: no people: {e} (it takes root)");

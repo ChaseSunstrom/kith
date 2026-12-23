@@ -1364,6 +1364,16 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     serve(args, rt, opened)
 }
 
+/// What the arguments say of the people's levels on this node.
+fn people_config(args: &Args) -> levels::Config {
+    levels::Config {
+        interface: args.mesh_interface.clone(),
+        networks: args.people_networks.clone(),
+        api: args.listen.map_or(7443, |at| at.port()),
+        pods: args.pod_range.network(),
+    }
+}
+
 /// `--split`: the rest of kithd is a process of its own, and this one the root part, until that ends.
 /// Where the node cannot be split, or the serving part does not get as far as being confined, kithd
 /// ends and says why.
@@ -1399,7 +1409,6 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         }
     };
     let flags = [
-        ("--people", args.people.is_some()),
         ("--mdns", args.mdns),
         // (The interface is taken over from the root part before the node is a member.)
         (
@@ -1479,7 +1488,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         own_ports(&args)
             .into_iter()
             // (One under 1024 is asked of this part by the server it is for.)
-            .filter(|(port, what)| ["API", "registry", "mesh"].contains(what) && *port >= 1024)
+            .filter(|(port, what)| ["API", "registry", "mesh", "people"].contains(what) && *port >= 1024)
             .map(|(port, _)| port)
             .collect(),
         args.mesh_interface.clone(),
@@ -1489,6 +1498,11 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         let keys = update::keys(args.release_key.clone(), &opened.state);
         Mutex::new(crypt::Keeper::new(record, config, key, keys))
     });
+    // (The device and what it may reach are of this node's own arguments, never of what is asked.)
+    match args.people {
+        Some(port) => rest.people = Some(Mutex::new(levels::Part::new(people_config(&args), port))),
+        None => people::left_over(),
+    }
     let holding = root_part::Holding {
         pods: Mutex::new(pods),
         runtime,
@@ -1887,15 +1901,7 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
         });
         // (Its own leftovers too, with no --people: see `people::device`.)
         let device = async {
-            if serving {
-                return;
-            }
-            let held = args.people.map(|_| levels::Config {
-                interface: args.mesh_interface.clone(),
-                networks: args.people_networks.clone(),
-                api: args.listen.map_or(7443, |at| at.port()),
-                pods: args.pod_range.network(),
-            });
+            let held = args.people.map(|_| people_config(&args));
             let device = people::device(
                 shared.clone(),
                 state.clone(),
