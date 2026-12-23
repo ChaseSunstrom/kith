@@ -1,13 +1,13 @@
 //! The fields that came with a store format. A member that was not updated refuses a field it does not
 //! know when it applies the entry, whatever the value and whoever wrote it, and so would keep another
 //! store than the members that take it. So such a field is taken only from its format's mark on, which
-//! says that every member knows it: [`crate::run`] refuses it until then ([`known`]), as the older
-//! member does, and kithd asks before the log ([`understood`]), for its answer says what to wait for.
+//! says that every member knows it ([`known`]): [`crate::run`] refuses it until then, as the older
+//! member does, and kithd asks before the log, for its answer says what to wait for.
 //!
-//! A field added to a kind after a release gets a row in [`NEW`] (a test tells of one without). It
-//! stands last in its struct and has `#[serde(default)]`, for the reader takes a mapping written as a
-//! list too, by position, and passes over what is too much: so a list an older build took reads as
-//! before. Such a list is no longer taken before the log. One hole stays: a list so long that it fills
+//! A field added to a kind after a release gets a row in [`NEW`]. It stands last in its struct and has
+//! `#[serde(default)]`, for the reader takes a mapping written as a list too, by position, and passes
+//! over what is too much: so a list an older build took reads as before. (Tests tell of a field without
+//! a row, and of one that stands elsewhere.) Such a list is no longer put in the log ([`by_name`]). One hole stays: a list so long that it fills
 //! the new field, logged by a leader that is not updated. That one passes over it and an updated member
 //! reads it, and their stores differ. Only who may write the resource can do it, and only on purpose.
 //!
@@ -38,11 +38,16 @@ pub const NEW: &[Field] = &[
     field(11, &["KindDefinition"], "versions"),
 ];
 
-/// May `resources` be put in the log? Not with a field that came with a later format than the store is
-/// in, nor with a mapping written as a list, where nobody sees which fields it has.
-pub fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
-    known(store, resources)?;
-    for resource in resources {
+/// Is every field of `resources` one that every member knows in the store's format? Asked before an
+/// entry is put in the log, and again when it is applied.
+pub fn known(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    held(NEW, crate::format_of(store), resources)
+}
+
+/// Is no mapping of `resources` written as a list, where nobody sees which fields it has? Asked before
+/// the log alone, and without the store: this reads the resource whole.
+pub fn by_name(resources: &[Resource]) -> Result<(), String> {
+    for resource in resources.iter().filter(|resource| lists(&resource.spec)) {
         // (Not left to the store, which would say the same: an older member may read what this build
         // cannot, where a list goes on past the fields that one has.)
         let read = resource.clone().validated()?;
@@ -56,10 +61,13 @@ pub fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
     Ok(())
 }
 
-/// Is every field of `resources` one that every member knows in the store's format? The part of
-/// [`understood`] an entry is asked again when it is applied.
-pub fn known(store: &Store, resources: &[Resource]) -> Result<(), String> {
-    held(NEW, crate::format_of(store), resources)
+/// Is there a list anywhere in `value`? (There is none in a Package, the largest there is.)
+fn lists(value: &Value) -> bool {
+    match value {
+        Value::Array(_) => true,
+        Value::Object(fields) => fields.values().any(lists),
+        _ => false,
+    }
 }
 
 /// Where `said` has a list that was `read` as a mapping.
@@ -229,16 +237,16 @@ mod tests {
                 (game(json!([columns, null, null])), "spec is"),
                 (one("KindDefinition", nested.clone()), "spec.columns[0] is"),
             ] {
-                let said = understood(&store, &[resource]).unwrap_err();
+                let said = by_name(&[resource]).unwrap_err();
                 assert!(said.contains(at) && said.contains("by name, not as a list"), "{said}");
             }
             // (An older member passes over the text, where this one wants a list: not left to the store.)
             let text = one("Source", json!({ "git": [url, null, null, "k"] }));
-            assert!(understood(&store, &[text]).is_err());
+            assert!(by_name(&[text]).is_err());
             run(&mut store, Command::MarkFields).unwrap();
         }
         let git = json!({ "url": url, "verifySignedCommits": true, "signers": ["k"] });
-        understood(&store, &[one("Source", json!({ "git": git }))]).unwrap();
+        by_name(&[one("Source", json!({ "git": git }))]).unwrap();
 
         // (Applied, as from a log: the shorter list has no signers, and columns are columns.)
         let resources = vec![
@@ -290,6 +298,94 @@ mod tests {
             without.is_empty(),
             "new, and without a row in fields::NEW: {without:#?}"
         );
+    }
+
+    /// A new field stands after every field its struct had in the last released format, and has a
+    /// default: a mapping an older build logged as a list, by position, reads here as it read there.
+    #[test]
+    fn a_new_field_stands_last_and_has_a_default() {
+        let released = include_str!("../fixtures/fields-10.txt");
+        let released: std::collections::BTreeSet<&str> = released.lines().collect();
+        let structs = structs(include_str!("../../kith-api/src/kinds.rs"));
+        let mut seen = 0;
+        for kind in kith_api::KINDS {
+            let schema = kind.schema();
+            let mut all = std::collections::BTreeSet::new();
+            walk(&schema["properties"]["spec"], &schema, "", &mut Vec::new(), &mut all);
+            let old = |at: &str| released.contains(format!("{} {at}", kind.kind).as_str());
+            // (In a struct that was there: one that is new as a whole has no list from before.)
+            let above = |at: &str| {
+                at.rsplit_once('.')
+                    .map_or(String::new(), |(above, _)| above.to_string())
+            };
+            let there = |above: &str| above.is_empty() || old(above.trim_end_matches("[]"));
+            for at in all.iter().filter(|at| !old(at) && there(&above(at))) {
+                let beside: std::collections::BTreeSet<&str> = all
+                    .iter()
+                    .filter(|other| above(other) == above(at))
+                    .map(|other| other.rsplit('.').next().unwrap())
+                    .collect();
+                let of = structs.iter().filter(|(_, fields)| {
+                    fields
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        == beside
+                });
+                let mut found = false;
+                for (name, fields) in of {
+                    found = true;
+                    let leaf = at.rsplit('.').next().unwrap();
+                    let place = fields.iter().position(|(name, _)| name == leaf).unwrap();
+                    let beside = |name: &str| at[..at.len() - leaf.len()].to_string() + name;
+                    let after: Vec<&str> = fields[place..]
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .filter(|name| old(&beside(name)))
+                        .collect();
+                    assert!(after.is_empty(), "{name}: `{leaf}` is new and stands before {after:?}");
+                    assert!(fields[place].1, "{name}: `{leaf}` is new and has no #[serde(default)]");
+                    seen += 1;
+                }
+                assert!(found, "{} {at}: no struct of kinds.rs has {beside:?}", kind.kind);
+            }
+        }
+        assert!(seen >= 4, "{seen}");
+    }
+
+    /// The structs of `source`, each with its fields in order: the name in a document, and whether it
+    /// has a default.
+    fn structs(source: &str) -> Vec<(String, Vec<(String, bool)>)> {
+        let camel = |name: &str| {
+            let mut words = name.trim_start_matches("r#").split('_');
+            let first = words.next().unwrap().to_string();
+            words.fold(first, |all, word| all + &word[..1].to_uppercase() + &word[1..])
+        };
+        let mut all: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+        let (mut open, mut default, mut renamed) = (false, false, None);
+        for line in source.lines().map(str::trim) {
+            if let Some(name) = line
+                .strip_prefix("pub struct ")
+                .and_then(|rest| rest.strip_suffix(" {"))
+            {
+                all.push((name.to_string(), Vec::new()));
+                (open, default, renamed) = (true, false, None);
+            } else if !open || line == "}" {
+                open = false;
+            } else if line.starts_with("#[serde(") {
+                default |= line.contains("default");
+                renamed = line
+                    .split_once("rename = \"")
+                    .and_then(|(_, rest)| rest.split('"').next())
+                    .or(renamed);
+            } else if let Some((name, _)) = line.strip_prefix("pub ").and_then(|rest| rest.split_once(": ")) {
+                if let Some((_, fields)) = all.last_mut() {
+                    fields.push((renamed.map_or_else(|| camel(name), str::to_string), default));
+                }
+                (default, renamed) = (false, None);
+            }
+        }
+        all
     }
 
     /// Every field under `here`, `at` being where that is, as a row says it.
