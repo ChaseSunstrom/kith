@@ -48,7 +48,8 @@ python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service
 This repository is public, so what a push would add is looked through before it goes out:
 `python3 ci/publish_check.py --words FILE` reads the files at `HEAD` and every commit since
 `origin/main` (a secret taken out by a later commit goes out too) for keys, tokens, home folders,
-mail and LAN addresses, new authors and new pictures. `FILE` is your own list of names that must
+mail and LAN addresses and new authors. It lists the new pictures and files that are not text, for
+somebody to open, and the word to say so with (`--seen WORD`). `FILE` is your own list of names that must
 stay with you, one a line, kept outside the repository. CI looks at the files alone.
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
