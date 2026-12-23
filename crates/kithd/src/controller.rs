@@ -4886,7 +4886,8 @@ mod tests {
         assert!(plain.outcome == Some("succeeded") && plain.is_of(&job(None, Value::Null)));
     }
 
-    /// A controller with no unit, of `shared`, whose runtime is under `dir`.
+    /// A controller with no unit, of `shared`, whose images are under `dir`. It starts no container: it has
+    /// no runtime, as a serving part has none (`--split`), so it needs no cgroup and runs in a kith Job too.
     fn controller_of(shared: &Shared, dir: &Path) -> Controller {
         Controller {
             adopted: BTreeMap::new(),
@@ -4895,7 +4896,10 @@ mod tests {
             refused: BTreeSet::new(),
             stuck: BTreeMap::new(),
             left: BTreeMap::new(),
-            runtime: std::sync::Arc::new(kith_runtime::Runtime::new(dir).unwrap().into()),
+            runtime: std::sync::Arc::new(crate::root_part::Engine {
+                images: kith_runtime::ImageStore::new(dir).unwrap(),
+                here: None,
+            }),
             logs: shared.logs.clone(),
             log_cap: 1 << 20,
             slots: BTreeMap::new(),
