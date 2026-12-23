@@ -840,9 +840,9 @@ fn the_docs_say_launch_and_ps_and_why_it_is_not_run() {
 }
 
 /// The recipe for a workload that outlives its node says kith runs no Kubernetes and no VM for it,
-/// and that live migration of a VM workload is a later, separate feature (T-1131).
+/// and that some virtual machines move as they run, where a container does not (T-1131).
 #[test]
-fn the_session_recipe_says_no_kubernetes_no_vm_and_live_migration_is_later() {
+fn the_session_recipe_says_no_kubernetes_no_vm_and_that_a_container_does_not_move() {
     let page = std::fs::read_to_string(root().join("docs/guide/workloads.md")).unwrap();
     let from = page
         .find("### A workload that outlives its node")
@@ -851,8 +851,8 @@ fn the_session_recipe_says_no_kubernetes_no_vm_and_live_migration_is_later() {
     let section = &section[..section[4..].find("\n### ").map_or(section.len(), |at| at + 4)];
     for said in [
         "Kith runs no Kubernetes and no virtual machine for this",
-        "Live migration of a VM workload",
-        "a later, separate feature",
+        "Some virtual machines [move as they\n  run](hardware.md#virtual-machines)",
+        "a container does not",
     ] {
         assert!(section.contains(said), "the recipe's section no longer says {said:?}");
     }
