@@ -813,34 +813,52 @@ naming `spec.ntp`; where two Clusters name different servers, the one with the l
 taken. Like `kith.ntp`, it is the only server asked: a mistyped address leaves the nodes with no
 network server to fall back on (the leader still answers).
 
-The leader's time outweighs a server's only while the operator's time server (`kith.ntp` or
-`spec.ntp`) set the leader's own clock: its answer to `/v1/clock` says `kith-clock: server` then.
-A server the network names (DHCP's, the gateway) gives time but never that mark: anyone on the
-wire can answer for it. A leader that does not say it (one that started hours off, with no
-server in reach) is held to ten seconds of steps, like any one source, by a node the operator's
-server set and by a voter that most voters that answered agree with: each following voter asks
-the other voters too, and when itself and those within two seconds of it are over half of
-those that answered (the leader counted, three at least), the leader's step is not taken and
-the status says why ("no time server set its clock: 2 of 3 voters that answered agree with this
-node's"). Otherwise the leader is followed, so a cluster with no server still keeps one time.
+Two things move a clock that is set by any step:
 
-If no time server answers and none has vouched for the leader's clock, the leader checks
-the other voters. In a cluster of at least three voters, a strict majority of **all** voters
-must agree within a single two-second window. Each must differ from the leader by more
-than two seconds. The leader uses the median of the largest such group.
+- **the time server you name**, `kith.ntp` or `spec.ntp`. It is followed alone, and nothing
+  outweighs it. While it is silent, the voters do not move a node that it set;
+- **a strict majority of all voters**, three at least, whose clocks are set and agree with each
+  other within two seconds: their median. Each voter asks the others at each check, the leader too.
 
-This can correct a clock that booted in 1970. Once the clock has been set, the ten-second
-budget applies. If the clock is hours off, the leader reports the difference and leaves the
-clock alone. Set `spec.ntp` to a reachable time server or correct the clock by hand.
-A correction from voters never counts as a time server's endorsement.
+Anything else moves it by **ten seconds in all**: the leader, a server the network names (DHCP's,
+the gateway), or the two together. The ten seconds come back at 8.6 s a day, more than a clock without
+a battery drifts, and there are ten new ones each time a machine boots. So a control node that was taken
+moves the others' clocks by some seconds a day at the most, about 80 minutes in a year, also when it says
+that a time server set its own (`kith-clock: server` in its answer to `/v1/clock`). A worker trusts its
+control node for more than that: it reads the Cluster, `spec.ntp` with it, from that node.
 
-With two voters, or three with one down, a follower has no majority without the leader: it
-follows a leader no server set unless the operator's server set its own clock, so name one in
-`spec.ntp`. A worker follows the control node it uses, as before (it asks no one else).
+A clock that is not set yet, which reads before 2026, takes the first answer. That is all it is: the
+leader corrects one that the network gave, the node is no voice in the others' majority until most
+voters or your time server say the same, and the hardware clock is left alone. No time before 2026
+is taken from anyone. **Where most of the voters have no clock battery, name a time server**: after a power
+cut none of them is set, so there is no majority until your server answers.
 
-- Tested: `sh ci/vm.sh --test clockleader` stops three nodes with no time server, starts one
-  eight hours ahead, and lets it lead: the other two keep their time within five seconds and
-  say why, and the leader's own check of its voters is refused by the budget.
+**Your time server is asked by SNTP, which is not signed.** A machine on the same network that answers in
+its place, one of your nodes that was taken for example, moves every node that asks it by any step. Name one
+on a network that you trust, best the node's own router or a server beside it.
+
+**When a node says that its clock is not set**, in its log and in its status
+(`kith get node/NAME -o yaml`), it has found another time and not taken it: by how much, whose,
+and why. See which is right. If it is the node that is wrong, name a time server that the nodes
+reach: put `ntp: ADDRESS` in the Cluster's `spec` (`kith get cluster -o yaml` shows it now) and
+`kith apply -f` it. Each node then follows that server within a minute, whatever the step.
+
+**Name it before you set `signing: required`.** A signed change is good for five minutes: a node whose
+clock is further than that from your computer's refuses it, and this change too. Then, where the nodes agree
+with each other and are all wrong, set your computer's clock to theirs, sign the change, and set it back. A
+node that is wrong alone is given its own server, `ntp:`, by installing it anew: its boot line is signed, and
+takes nothing by hand.
+
+Do so at the start in a cluster of one or two voters and wherever there are workers: two voters are no
+majority, and a worker asks the control node it uses and no one else. Without a server such a
+node follows its leader within the ten seconds and what comes back of them, and past that keeps its own
+time and says so. A step that was not taken is asked about again after a minute, then less often, to an hour.
+
+A step that the voters made is not a time server's word: it does not confirm the clock, and is not
+written to the hardware clock.
+
+- To test: `sh ci/vm.sh --test clockleader` stops three nodes with no time server and starts one
+  eight hours ahead: the other two keep their time within five seconds, and step it back.
 
 ### Usage over time
 

@@ -307,7 +307,7 @@ fn write_ran(state: &Path, serving: Option<u32>) -> Result<(), String> {
 }
 
 /// This run of the machine: a process id written in another is nobody's.
-fn boot() -> String {
+pub(crate) fn boot() -> String {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_else(|_| "-".into());
     id.trim().to_string()
 }
@@ -380,6 +380,7 @@ fn serving_owns(name: &str) -> bool {
         "published.",
         "published-lease.",
         "continuity.",
+        "clock.json",
     ];
     whole.contains(&name) || begins.iter().any(|begin| name.starts_with(begin))
 }

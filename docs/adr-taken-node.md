@@ -472,9 +472,22 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   going on. That was so before. It ends when the machine is shut out or switched off.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed
   past what the others take, for as long as their clocks are behind. Setting its clock right does not help: the
-  term it took stays. **On kith OS a taken leader can bring this about**: a node follows the time of a leader
-  that says a time server set its own clock, by any step, over the operator's server too (crates/kithd/src/clock.rs).
-  Limiting a leader's word on a clock that is set is T-1838.
+  term it took stays. On kith OS a taken leader could bring this about, as a node followed its time by any step.
+  Since T-1838 one leader's word, marked as a time server's or not, moves a set clock by ten seconds in all, which
+  come back at 8.6 s a day (crates/kithd/src/clock.rs), so that ordinary drift is followed: 53 minutes in a year for
+  one node, and about 80 for three voters, as the leader and the one ahead are two of three and bring the other to a
+  second past it for nothing. Each boot gives ten new seconds.
+  That is below what a certificate lives (a workload's 2 hours, a host's 30 days and more, a node's 10 years), so none
+  ends early or lasts longer by much. The other end is the start: a new certificate has to be
+  good at a node whose clock is behind. A taken leader can pull two nodes apart, by 20 s at once and 17 s a day after
+  that. So a workload's, a host's and a local name's begin an hour before they are made, and not a minute: that is
+  reached in about 200 days. The end is counted from when they are made. A signed request is the tighter margin: it is
+  good for five minutes, so nodes that a taken leader has moved for some weeks (three at the least) refuse the
+  owner's changes, `spec.ntp` among them where signing is required. The guide says to name the server before that,
+  and what to do after. A worker reads the Cluster from its control node, and so has no such bound. More takes the operator's server or a
+  strict majority of the voters that are set. Two taken voters of three are that majority. A clock that is not set
+  yet takes the first answer, and is no voice for the others then. The operator's server is asked by plain SNTP: a taken
+  node on its network that answers in its place moves every node that asks, by any step.
 - A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
   near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
   the time. Set its clock or name a server (`kith.ntp`). One that starts in 1970 cannot join any cluster before

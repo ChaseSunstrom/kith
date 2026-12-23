@@ -10,7 +10,7 @@
 #   sh ci/vm.sh --test image    kith OS's disk image (os/build.sh), booted under UEFI on a longer disk
 #   sh ci/vm.sh --test update   that image updating itself, and going back when it must
 #   sh ci/vm.sh --test clock    the node's clock started hours off, stepped to an SNTP server's time
-#   sh ci/vm.sh --test clockleader  three nodes with no time server: one leads 8 h ahead, the others keep theirs
+#   sh ci/vm.sh --test clockleader  three nodes with no time server: one starts 8 h ahead, the others keep theirs and step it back
 #   sh ci/vm.sh --test disk     disk files added, mounted and removed by the verbs, one with a GPT refused
 #   sh ci/vm.sh --test encrypt  a plain node's disk file encrypted in place at its start, cut mid-pass, resumed
 #   sh ci/vm.sh --test rollout  three nodes of it taking a release, one at a time
@@ -134,9 +134,9 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    node, told of it by kith.ntp=10.0.2.2:PORT, steps its clock to its time;
                    same needs as image, and python3
   --test clockleader instead: three nodes as for rollout, no time server for any; all lose
-                   power, one starts again eight hours ahead and leads, the others start
-                   after it: each keeps the host's time within 5 s and says why it did not
-                   take the leader's (2 of 3 voters agree with it); same needs as rollout
+                   power, one starts again eight hours ahead, the others start after it:
+                   each keeps the host's time within 5 s, whatever the first says, and
+                   the first steps to the two that agree; same needs as rollout
   --test modules   instead: the 'all' image (its drivers are modules, signed with the key of its
                    build): kithd loads the driver of an HDA controller at start, and of a USB
                    audio device the monitor adds later, in the same boot; the same spec built

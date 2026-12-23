@@ -55,6 +55,22 @@ const WORKLOAD_SUFFIX: &str = ".workload.kith";
 const ON_SUFFIX: &str = ".on.kith";
 /// How long a Workload's certificate lasts: it is made again at half.
 pub const WORKLOAD_LIFE: Duration = Duration::from_secs(2 * 3600);
+/// How long before it is made a certificate begins, for a clock that is behind the signer's: a leader that was taken
+/// can pull two nodes' clocks apart by 17 s a day (`clock.rs`), and what the one makes has to be good at the other.
+/// Its end is counted from when it is made.
+const EARLY: Duration = Duration::from_secs(3600);
+
+/// [`EARLY`] for a certificate that is made again by its dates (`renewal_due`, `ingress::due`: in the last third from
+/// its beginning to its end). At most a tenth of its life, or a short one would be due as soon as it is made.
+pub(crate) fn early(life: Duration) -> Duration {
+    EARLY.min(life / 10)
+}
+
+/// The time `early` before `now`, since 1970 as that is.
+pub(crate) fn begins(now: u64, early: Duration) -> Duration {
+    Duration::from_secs(now.saturating_sub(early.as_secs()))
+}
+
 /// How long a node's certificate lasts when it is made, or made again: ten years. (One made
 /// before dates are written by `issue` reads as ten years too, whatever its `notBefore`.)
 pub const NODE_LIFE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
@@ -240,8 +256,8 @@ impl LanCa {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        // A minute before, for a clock behind the CA holder's.
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        // For a clock that is behind the CA holder's.
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(now, early(life));
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + life;
         let key = tls("making the key", KeyPair::generate())?;
         let issuer = Issuer::new(lan_ca_params(&self.domains), &self.key);
@@ -342,8 +358,8 @@ impl Ca {
             format!("{node}{ON_SUFFIX}"),
         ];
         let mut params = self.params(identity, names, vec![ExtendedKeyUsagePurpose::ClientAuth])?;
-        // A minute before, for a clock behind the CA holder's.
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        // For a clock that is behind the CA holder's. (Whole: it is made again by its file's age, not by its dates.)
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(now, EARLY);
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + WORKLOAD_LIFE;
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(&NodeKey(point), &issuer))?.pem())
@@ -1732,6 +1748,48 @@ mod tests {
             modified
         );
         assert!(!dir.join("lan-ca.new").exists());
+    }
+
+    /// A certificate is good at a node whose clock is most of an hour behind the one that made it, and ends when it
+    /// did. One that is made again by its dates is not due from the start, however short it is.
+    #[test]
+    fn a_certificate_begins_an_hour_before_it_is_made() {
+        let ca = Ca::create().unwrap();
+        let (now, day) = (1_900_000_000, 86_400);
+        let dates = |pem: &str| validity(&certs(pem).unwrap()[0]).unwrap();
+        let (cert, _) = ca.issue("b").unwrap();
+        let Some(Subject::Node(_, public, _)) = subject_of(&certs(&cert).unwrap()[0]) else {
+            panic!("a node's certificate");
+        };
+        let workload = ca
+            .issue_workload("reader", ("web", "proxy"), "b", &public, now)
+            .unwrap();
+        assert_eq!(dates(&workload), (now - 3600, now + 7200));
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots(&ca.cert).unwrap(), provider());
+        let verifier = verifier.build().unwrap();
+        let good = |at| {
+            let at = UnixTime::since_unix_epoch(Duration::from_secs(at));
+            verifier
+                .verify_client_cert(&certs(&workload).unwrap()[0], &[], at)
+                .is_ok()
+        };
+        assert!(good(now - 3500) && good(now + 7100) && !good(now - 3700) && !good(now + 7300));
+        let lan = ca.lan(&[]).unwrap();
+        for (life, before) in [
+            (30 * day, 3600),
+            (90 * day, 3600),
+            (day / 2, 3600),
+            (3600, 360),
+            (600, 60),
+        ] {
+            let (host, _) = lan.issue_host("nas.home.arpa", now, Duration::from_secs(life)).unwrap();
+            let (from, to) = dates(&host);
+            assert_eq!((from, to), (now - before, now + life));
+            assert!(
+                !renewal_due(from, to, now) && !renewal_due(from, to, now + life / 2),
+                "{life}"
+            );
+        }
     }
 
     /// The LAN CA vouches for no address (name constraints do not hold an IP SAN to a DNS
