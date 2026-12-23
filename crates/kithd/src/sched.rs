@@ -794,7 +794,10 @@ pub(crate) fn drain_waits(store: &Store, seen: Seen, grace: Duration, node: &str
             .filter(|unit| unit["replica"].as_u64() == Some(*replica) && unit["node"] != node)
             .collect();
         // (A machine its guest switched off is as it is to be.)
-        elsewhere.is_empty() || elsewhere.iter().any(|unit| unit["ready"] != true && !crate::controller::is_off(unit))
+        elsewhere.is_empty()
+            || elsewhere
+                .iter()
+                .any(|unit| unit["ready"] != true && !crate::controller::is_off(unit))
     });
     held.into_iter()
         .map(|(key, replica)| format!("{key}#{replica}"))

@@ -2358,7 +2358,7 @@ impl Controller {
                                 exit_code: off.then_some(0),
                                 message: off.then(|| OFF.into()),
                                 started: Instant::now(),
-                                start_at: Some(not_before).filter(|_| !off),
+                                start_at: (!off).then_some(not_before),
                                 replaced: false,
                                 restarted: None,
                             });
@@ -2971,7 +2971,7 @@ impl Controller {
                 slot.state = if again { "waiting" } else { "exited" };
                 // (One that moves runs elsewhere, or may: `refreshed` starts it once it does not.)
                 let start_at = Instant::now() + restart_wait(slot.failures);
-                slot.start_at = Some(start_at).filter(|_| again && slot.moving.is_none());
+                slot.start_at = (again && slot.moving.is_none()).then_some(start_at);
                 if again {
                     slot.restarts += 1;
                 }
@@ -5099,7 +5099,9 @@ mod tests {
                 let slot = slot(&controller);
                 assert!(slot.handle.is_none() && slot.start_at.is_none(), "{here}, {record}");
                 assert_eq!((slot.state, slot.failures), ("pending", 0), "{here}, {record}");
-                controller.report.take().map(|report| report.abort());
+                if let Some(report) = controller.report.take() {
+                    report.abort();
+                }
             }
             // The move is over, and the replica is this node's.
             let over = json!({ "nodes": { "0": "a" }, "migrations": {} });

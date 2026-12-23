@@ -20,6 +20,7 @@
 //! source keeps its machine, stopped, up to there: a target that fails, or is lost, before `running` gives the
 //! replica back (`switch`), and the source runs on (`settle`). So at each point one of the two has the machine
 //! and neither starts it without the store's word; a machine that ends meanwhile is started by nobody (`Part`).
+//! (A target that is cut off may run its copy until it is heard again, as a lost node may any replica.)
 //!
 //! The target's QEMU starts paused (`-S`, `vm::control`) and stays so after the stream completes, until its
 //! controller starts it (`cont`, `cutover`). Markers in the replica's directory say that a machine waits for that

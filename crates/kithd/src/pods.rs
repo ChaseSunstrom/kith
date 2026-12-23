@@ -2023,12 +2023,22 @@ mod tests {
                                 "ports": [{ "port": 8080, "guest": 80 }] })
         };
         let machine = |kind: &str, namespace: &str, name: &str| {
-            of(kind, namespace, name, serde_json::json!({ "template": { "vms": [vm("m")] } }))
+            of(
+                kind,
+                namespace,
+                name,
+                serde_json::json!({ "template": { "vms": [vm("m")] } }),
+            )
         };
         let container = serde_json::json!({ "name": "c", "image": "x", "ports": [{ "port": 8080, "publish": true }] });
         let pod = |namespace: &str| {
             let template = serde_json::json!({ "pod": true, "containers": [container] });
-            of("Workload", namespace, "pod", serde_json::json!({ "template": template }))
+            of(
+                "Workload",
+                namespace,
+                "pod",
+                serde_json::json!({ "template": template }),
+            )
         };
         let mut store = kith_api::store::Store::default();
         store.apply(machine("Workload", "media", "vm")).unwrap();
@@ -2050,7 +2060,10 @@ mod tests {
         some.spec["selector"] = serde_json::json!({ "disk": "ssd" });
         unshared(&store, &[some]).unwrap();
         let both = serde_json::json!({ "template": { "vms": [vm("a"), vm("b")] } });
-        let twice = store.apply(of("Workload", "media", "two", both)).unwrap_err().to_string();
+        let twice = store
+            .apply(of("Workload", "media", "two", both))
+            .unwrap_err()
+            .to_string();
         assert!(twice.contains("TCP port 8080 of the node is there twice"), "{twice}");
     }
 

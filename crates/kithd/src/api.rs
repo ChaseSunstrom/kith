@@ -2156,7 +2156,10 @@ spec: {size: 1Gi}
         };
         let login = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n\
                      spec: { git: { url: 'https://git.example/r' }, credentials: { namespace: a, secret: b } }\n";
+        let machine = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: vm }\nspec: { template: { vms: \
+                       [{ name: m, memory: 1Gi, disks: [{ path: /d.img }], ports: [{ port: 8022, guest: 22 }] }] } }\n";
         let new = [
+            (read(machine), "spec.template.vms"),
             (source(", signers: [k]"), "spec.git.signers"),
             (read(login), "spec.credentials"),
             (kind(", statusSchema: { type: object }"), "spec.statusSchema"),
