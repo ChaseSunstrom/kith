@@ -2768,6 +2768,140 @@ spec: {}
         drop(shared);
     }
 
+    /// The checks before the log and the store must read a spec alike. The store's reader passes over
+    /// what stands under a plain variant's name (`protocol: {tcp: 1}`) and the end of a list that is too
+    /// long; the checks' could not read such a spec and took it to ask for nothing, so who may write
+    /// Workloads alone got a container without its filter. Now nothing written so reaches the log,
+    /// by whoever and as a dry run neither (T-1851).
+    #[tokio::test]
+    async fn a_spec_the_checks_read_otherwise_than_the_store_is_refused_before_the_log() {
+        let dir = crate::scratch::Scratch::new("kithd-spec-strict");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n---\n\
+                     apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: work}\n\
+                     spec: {rules: [{kinds: [Workload, Job, CronJob, NodeWorkload], verbs: [apply]}]}\n---\n\
+                     apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-work}\nspec: {role: work, subjects: [bob]}\n";
+        {
+            let mut state = shared.store.lock().unwrap();
+            for resource in kith_api::Resource::from_source(roles).unwrap() {
+                state.store.apply(resource.unwrap()).unwrap();
+            }
+        }
+        let logged = || shared.raft.metrics().borrow().last_log_index;
+        let send = |caller: &Caller, dry_run: bool, kind: &str, spec: &serde_json::Value| {
+            let namespaced = !["Node", "Cluster", "Device", "DNSZone", "KindDefinition"].contains(&kind);
+            let metadata = match namespaced {
+                true => serde_json::json!({ "name": "sent", "namespace": "default" }),
+                false => serde_json::json!({ "name": "sent" }),
+            };
+            let resource =
+                serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": kind, "metadata": metadata, "spec": spec });
+            let resource: Resource = serde_json::from_value(resource).unwrap();
+            apply(
+                State(shared.clone()),
+                Extension(caller.clone()),
+                Query(ApplyOptions { dry_run }),
+                Json(vec![resource]),
+            )
+        };
+        let bob = Caller::Identity("bob".into());
+        let of = |kind: &str, protocol: serde_json::Value, loose: bool| {
+            let mut container =
+                serde_json::json!({ "name": "a", "image": "x", "ports": [{ "port": 80, "protocol": protocol }] });
+            if loose {
+                container["seccomp"] = serde_json::json!({ "unconfined": true });
+            }
+            let template = serde_json::json!({ "containers": [container] });
+            match kind {
+                "CronJob" => serde_json::json!({ "schedule": "* * * * *", "job": { "template": template } }),
+                _ => serde_json::json!({ "template": template }),
+            }
+        };
+        let mut through = Vec::new();
+        for kind in ["Workload", "Job", "CronJob", "NodeWorkload"] {
+            for under in [
+                serde_json::json!(1),
+                serde_json::json!(null),
+                serde_json::json!({ "a": [] }),
+            ] {
+                let odd = of(kind, serde_json::json!({ "tcp": under }), true);
+                for dry_run in [true, false] {
+                    let before = logged();
+                    let taken = send(&bob, dry_run, kind, &odd).await.is_ok();
+                    if taken || logged() != before {
+                        through.push(format!("bob, dry {dry_run}: {kind} {odd}"));
+                    }
+                }
+            }
+        }
+        // What the other checks read, from one who may write all: a rule of a kind is not passed by either.
+        let service = |lan: &str| {
+            serde_json::json!({ "selector": { "app": "a" }, "lan": { "name": lan },
+            "ports": [{ "port": 80, "protocol": { "tcp": 1 } }] })
+        };
+        for (kind, odd) in [
+            ("Service", service("not a label")),
+            ("Node", serde_json::json!({ "trust": { "worker": null } })),
+            ("Node", serde_json::json!({ "trust": { "worker": 1 } })),
+            ("Cluster", serde_json::json!({ "signing": { "required": null } })),
+            ("Cluster", serde_json::json!({ "signing": { "open": 1 } })),
+            (
+                "Device",
+                serde_json::json!({ "node": "n", "class": { "gpu": 1 }, "nodes": ["/dev/mem"] }),
+            ),
+            ("DNSZone", serde_json::json!(["node.kith", 60, [], "more"])),
+            (
+                "NetworkPolicy",
+                serde_json::json!({ "selector": {}, "ingress": [{ "action": { "allow": 1 }, "peers": [{ "cidr": "nonsense" }] }] }),
+            ),
+        ] {
+            for dry_run in [true, false] {
+                let before = logged();
+                let taken = send(&Caller::Admin, dry_run, kind, &odd).await.is_ok();
+                if taken || logged() != before {
+                    through.push(format!("admin, dry {dry_run}: {kind} {odd}"));
+                }
+            }
+        }
+        assert!(through.is_empty(), "taken, or put in the log:\n{}", through.join("\n"));
+
+        // The same written plainly goes in, and is asked the right it takes.
+        for kind in ["Workload", "Job", "CronJob", "NodeWorkload"] {
+            let plain = of(kind, serde_json::json!("tcp"), false);
+            assert!(send(&bob, true, kind, &plain).await.is_ok(), "{kind} dry");
+            assert!(send(&bob, false, kind, &plain).await.is_ok(), "{kind}");
+            let loose = of(kind, serde_json::json!("tcp"), true);
+            let Err(ApiError::Refused(why)) = send(&bob, false, kind, &loose).await else {
+                panic!("{kind} unconfined is not refused for want of a right");
+            };
+            assert!(why.contains("may not apply Unconfined"), "{why}");
+        }
+        let state = shared.store.lock().unwrap();
+        for kind in ["Workload", "Job", "CronJob", "NodeWorkload"] {
+            let stored = state.store.get(&format!("{kind}/default/sent")).unwrap();
+            assert!(!stored.spec.to_string().contains("seccomp"), "{kind}: {}", stored.spec);
+        }
+    }
+
+    /// A write that does not come through the API (a worker's, a controller's, one an older node passes
+    /// on) is held to the same where it is put in the log.
+    #[tokio::test]
+    async fn a_spec_read_two_ways_is_refused_where_it_is_put_in_the_log() {
+        let dir = crate::scratch::Scratch::new("kithd-spec-strict-log");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        let odd = serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": "Workload",
+            "metadata": { "name": "sent", "namespace": "default" },
+            "spec": { "strategy": { "rolling": 1 }, "template": { "containers": [{ "name": "a", "image": "x" }] } } });
+        let odd: Resource = serde_json::from_value(odd).unwrap();
+        let before = shared.raft.metrics().borrow().last_log_index;
+        let command = Command::Apply {
+            resources: vec![odd],
+            at: 1,
+        };
+        assert!(shared.submit(command).await.is_err());
+        assert_eq!(shared.raft.metrics().borrow().last_log_index, before);
+    }
+
     /// Whoever applies a Release or a Source is written down on it by the server, whatever
     /// the client sent: a dry run shows it, one passed on by a node is who asked it, and
     /// going back to a revision is applying it.

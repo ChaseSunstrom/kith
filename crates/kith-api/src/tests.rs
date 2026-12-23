@@ -945,6 +945,106 @@ fn replica_name_limit() {
         .unwrap();
 }
 
+/// What `validated` reads and another reader of the same text would not, or would read as something
+/// else: refused when submitted, in every kind. (`validated` takes it: the log may hold it.)
+#[test]
+fn a_spec_that_can_be_read_two_ways_is_refused_when_submitted() {
+    let sent = |kind: &str, spec: Value| -> Resource {
+        serde_json::from_value(
+            json!({ "apiVersion": API_VERSION, "kind": kind, "metadata": { "name": "sent" }, "spec": spec }),
+        )
+        .unwrap()
+    };
+    let policy = |action: Value| json!({ "ingress": [{ "action": action, "peers": [{ "cidr": "10.0.0.0/8" }] }] });
+    let template = json!({ "containers": [{ "name": "a", "image": "busybox" }] });
+    let workload = |strategy: Value| json!({ "strategy": strategy, "template": template });
+    let mut taken = Vec::new();
+    for (kind, spec) in [
+        ("Workload", workload(json!({ "rolling": 1 }))),
+        ("Workload", workload(json!({ "rolling": null }))),
+        ("NetworkPolicy", policy(json!({ "allow": 1 }))),
+        ("NetworkPolicy", policy(json!({ "allow": null }))),
+        ("Node", json!({ "trust": { "worker": null } })),
+        ("Cluster", json!({ "signing": { "open": null } })),
+        ("Device", json!({ "node": "n", "class": { "gpu": 1 } })),
+        ("DNSZone", json!(["home.example", 60, [], "more"])),
+        (
+            "Backup",
+            json!({ "volume": "v", "every": "24h", "s3": ["https://s3.example", "b", null, null, "s", "more"] }),
+        ),
+    ] {
+        let resource = sent(kind, spec);
+        if resource.submitted_by_node().is_ok() {
+            taken.push(format!("{kind}: {}", resource.spec));
+        }
+    }
+    assert!(taken.is_empty(), "submitted:\n{}", taken.join("\n"));
+    sent("Workload", workload(json!("rolling")))
+        .submitted_by_node()
+        .unwrap();
+    sent("NetworkPolicy", policy(json!("allow")))
+        .submitted_by_node()
+        .unwrap();
+    // A spec that is left out reads as an empty one, here as there.
+    sent("Namespace", Value::Null).submitted_by_node().unwrap();
+}
+
+/// Every resource of kith's examples, as the CLI sends it (read from its file, then as JSON) and as
+/// the API gives it back, is one that can be submitted.
+#[test]
+fn the_examples_can_be_submitted_as_they_are_sent() {
+    let mut folders = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples"
+    ))];
+    let mut seen = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|end| end != "yaml") {
+                continue;
+            }
+            // (Not all are kith's own resources: some are Kubernetes' or Compose's.)
+            let Ok(read) = Resource::from_source(&std::fs::read_to_string(&path).unwrap()) else {
+                continue;
+            };
+            for resource in read.into_iter().flatten() {
+                let sent: Resource = serde_json::from_slice(&serde_json::to_vec(&resource).unwrap()).unwrap();
+                sent.submitted_by_node()
+                    .unwrap_or_else(|e| panic!("{} {}: {e}", path.display(), sent.key()));
+                let again = sent.validated().unwrap();
+                again
+                    .submitted_by_node()
+                    .unwrap_or_else(|e| panic!("{} {}: {e}", path.display(), again.key()));
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 5, "{seen} resources of the examples were read");
+}
+
+/// Replay takes what an older binary logged: a plain variant with a value, which only a new
+/// submission is refused for. The entry is stored with all its batch, as the older members did.
+#[test]
+fn replay_takes_a_variant_with_a_value_an_older_binary_logged() {
+    let logged: Resource = serde_json::from_value(json!({ "apiVersion": API_VERSION, "kind": "Workload",
+        "metadata": { "name": "web" }, "spec": { "strategy": { "rolling": 5 },
+        "template": { "containers": [{ "name": "web", "image": "busybox:1.36", "ports": [{ "port": 80, "protocol": { "tcp": null } }] }] } } }))
+    .unwrap();
+    let beside =
+        one("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: beside }\nspec: { data: { a: b } }\n");
+    let mut store = Store::default();
+    store.apply_all(vec![beside, logged]).unwrap();
+    let web = &store.get("Workload/default/web").unwrap().spec;
+    assert_eq!(web["strategy"], "rolling");
+    assert_eq!(web["template"]["containers"][0]["ports"][0]["protocol"], "tcp");
+    assert!(store.get("ConfigMap/default/beside").is_some());
+}
+
 /// Replay takes what an older binary logged: a value under a plain variant's name, and a struct
 /// written as a list with more in it than the struct has. What is stored is what main at bc423f4a
 /// stored (its output, copied here): a member that refused it would drop the whole entry, and its
