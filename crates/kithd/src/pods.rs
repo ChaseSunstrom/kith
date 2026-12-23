@@ -239,8 +239,7 @@ impl Pods {
     /// Whether pods of a kithd before this one are still to be taken back ([`Pods::adopt`]) and none is
     /// yet. Their tables stand, and tables made now would shut their links until each is.
     fn awaited(&self) -> bool {
-        self.made.is_empty()
-            && std::fs::read_dir(self.records_dir()).is_ok_and(|mut records| records.next().is_some())
+        self.made.is_empty() && std::fs::read_dir(self.records_dir()).is_ok_and(|mut records| records.next().is_some())
     }
 
     /// Whether this node has tables to keep: for the pods made here, or for its people.

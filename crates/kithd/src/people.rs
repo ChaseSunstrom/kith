@@ -1251,10 +1251,6 @@ mod tests {
         }
     }
 
-    /// The people device (docs/adr-people.md, "Built"), in a namespace of its own: with the flag,
-    /// kwg0 holds this node's key, the port, its two addresses and no peers, behind the table, and
-    /// its public key is said; a second start keeps the key and empties the peers. Without the
-    /// flag, the start itself takes all of that away.
     /// Nothing of the people's is made before the node guards what it passes on and passes it: where that
     /// step fails there is no table and no device, and the start says that step's error.
     #[test]
@@ -1266,6 +1262,10 @@ mod tests {
         assert_eq!(why.to_string(), "no guard");
     }
 
+    /// The people device (docs/adr-people.md, "Built"), in a namespace of its own: with the flag,
+    /// kwg0 holds this node's key, the port, its two addresses and no peers, behind the table, and
+    /// its public key is said; a second start keeps the key and empties the peers. Without the
+    /// flag, the start itself takes all of that away.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn people_device() {

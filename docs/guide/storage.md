@@ -53,6 +53,9 @@ spec:
   stops it too, since it would hide the `resolv.conf` kith binds there: mount under `/etc`, or
   add a mount at `/etc/resolv.conf` (mounts go on parents first, whatever order they are listed in).
   A container that ran with such a mount before fails at its next start. An alias of `/etc` made inside the image is not seen.
+- A new Volume's directory is its user's alone (mode 0700): the user of the container that mounts it
+  to write. A container that mounts it `readOnly` as another user, here or on another node, and a
+  Share of another `uid` read nothing in it until its user lets them in with `chmod`.
 - Mounts nest: a Volume at `/data/db` beside a scratch or another Volume at `/data` is mounted under it, not hidden by it,
   whatever order the template lists them in. If the parent is read-only, the child directory must already exist
   inside it. Files previously written there stay on the parent, hidden while the child is mounted.
@@ -124,8 +127,7 @@ spec:
   addresses in `nfs.clients` only, never the cluster's nodes. `kith get share films -o yaml`
   says the `node` and `path`; on a client, `mount -t nfs4 NODE:PATH /mnt`. Every client is the
   Share's `uid` and `gid` on the files (nobody, 65534, unless you say: name the user a container
-  on the volume runs as; a new volume's directory is its user's alone, so a Share of another
-  user reads nothing in it until that user says so with `chmod`). One Share gives a volume over NFS (the first by name).
+  on the volume runs as). One Share gives a volume over NFS (the first by name).
 - **SMB** runs on the volume's node. Kith ships a Samba build recipe in
   `packages/nas/image.sh`. From the repository root, build it in the same namespace
   as the share. This example uses node `n1` and the default namespace. The builder
