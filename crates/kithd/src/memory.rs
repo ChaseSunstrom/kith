@@ -98,7 +98,7 @@ pub fn made(state: &Path) -> Result<PathBuf, String> {
         .ok_or("no directory in memory here (XDG_RUNTIME_DIR is not set)")?;
     match who.machines {
         true => found(who, &runtime, state),
-        false => taken(who, &runtime, state),
+        false => taken(who, &runtime, state).map_err(|refusal| refusal.why),
     }
 }
 
@@ -119,24 +119,33 @@ fn found(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Why there is no folder, and whether that may pass while one waits: somebody has it, or removes it now.
+struct Refusal {
+    why: String,
+    passing: bool,
+}
+
 /// The folder of `state`, with its lock.
-fn taken(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
+fn taken(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, Refusal> {
     let mut held = held_now();
-    let folder = found(who, runtime, state)?;
-    let said = |why: String| format!("{}: {why}", folder.display());
+    let folder = found(who, runtime, state).map_err(|why| Refusal { why, passing: false })?;
+    let refused = |why: String, passing: bool| Refusal {
+        why: format!("{}: {why}", folder.display()),
+        passing,
+    };
     // (Somebody may have removed the folder from under this process: the lock is then of no use.)
     if !held.get(&folder).is_some_and(|lock| is_at(lock, &folder.join(LOCK))) {
         held.remove(&folder);
-        match lock(&folder).map_err(|e| said(e.to_string()))? {
-            Some(lock) => drop(held.insert(folder.clone(), lock)),
-            None => {
-                return Err(said(
-                    "another kithd runs on this state directory: nothing is written beside its Secrets".into(),
-                ));
+        match lock(&folder) {
+            Ok(Some(lock)) => drop(held.insert(folder.clone(), lock)),
+            Ok(None) => {
+                let why = "another kithd runs on this state directory: nothing is written beside its Secrets";
+                return Err(refused(why.into(), true));
             }
+            Err(e) => return Err(refused(e.to_string(), e.kind() == io::ErrorKind::NotFound)),
         }
     }
-    note(&folder, state).map_err(|e| said(e.to_string()))?;
+    note(&folder, state).map_err(|e| refused(e.to_string(), e.kind() == io::ErrorKind::NotFound))?;
     Ok(folder)
 }
 
@@ -297,12 +306,16 @@ pub fn begin(state: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn patiently<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+/// What `attempt` gives, tried for up to [`PATIENCE`] while what refuses it may pass.
+fn patiently<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, String> {
     let until = std::time::Instant::now() + PATIENCE;
     loop {
         match attempt() {
-            Err(_) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(100)),
-            done => return done,
+            Ok(done) => return Ok(done),
+            Err(refusal) if refusal.passing && std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(refusal) => return Err(refusal.why),
         }
     }
 }
@@ -437,7 +450,7 @@ mod tests {
     }
 
     fn taken(runtime: &Path, state: &Path) -> Result<PathBuf, String> {
-        super::taken(USER, runtime, state)
+        super::taken(USER, runtime, state).map_err(|refusal| refusal.why)
     }
 
     /// A kithd that was killed: its lock is free, and all it had is there.
@@ -534,6 +547,24 @@ mod tests {
         assert!(said.contains("another kithd runs on this state directory"), "{said}");
         assert_eq!(before(), was);
         assert!(!held_now().contains_key(&folder));
+        // (A start waits for it, as it may be about to end; not for what no waiting mends.)
+        let tries = |refused: &dyn Fn() -> Result<PathBuf, Refusal>| {
+            let (began, mut tries) = (std::time::Instant::now(), 0);
+            let done = patiently(|| {
+                tries += 1;
+                // (Long enough to see that it waits: then it is given up as one that lasts.)
+                refused().map_err(|refusal| Refusal {
+                    passing: refusal.passing && tries < 3,
+                    ..refusal
+                })
+            });
+            assert!(done.is_err() && began.elapsed() < PATIENCE);
+            tries
+        };
+        assert_eq!(tries(&|| super::taken(USER, &runtime, &state)), 3);
+        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o750)).unwrap();
+        assert_eq!(tries(&|| super::taken(USER, &runtime, &state)), 1);
+        std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
         // (It ends: that takes nothing of the first's.)
         end_of(&folder);
         assert!(folder.join("theirs").exists());
