@@ -2259,6 +2259,10 @@ fn a_scan_named_for_another_node_is_passed_on_to_it() {
     wait_for("two nodes with addresses", || {
         alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
     });
+    // (Beta refuses alpha's certificate until it has the store that names alpha.)
+    wait_for("beta to have the store", || {
+        beta.kith(&["get", "node"]).0 == 0 && beta.nodes().len() == 2
+    });
 
     // Open: alpha has beta's address, so the scan is passed on, and the not-on-node answer is beta's.
     let (code, _, err) = alpha.kith(&["image", "scan", "registry.invalid/none:1", "--node", "beta"]);
@@ -3009,7 +3013,15 @@ fn a_workload_runs_as_an_identity() {
         code == "403" && said.contains("not placed on node alpha"),
         "{code} {said}"
     );
-    let (code, cert) = ask(&betas);
+    // (Beta's own kithd asks as well, to start the pod: where it was first, this minute's is given.)
+    let until = Instant::now() + Duration::from_secs(150);
+    let (code, cert) = loop {
+        let answer = ask(&betas);
+        if answer.0 != "429" || Instant::now() > until {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
     assert_eq!(code, "200", "{cert}");
     let (code, said) = ask(&betas);
     assert_eq!(code, "429", "once a minute: {said}");
