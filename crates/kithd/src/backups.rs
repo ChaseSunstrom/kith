@@ -1286,8 +1286,15 @@ fn tag_of(answer: &reqwest::Response) -> Option<String> {
 
 /// Whether the file of `entry` is where it was put, with the bytes that were put there. A Blob's are
 /// read: its name is their hash. The bucket is asked how long its object is and for its tag, which
-/// is noted when it is sent; from a bucket that gives no tags the object is read.
-async fn is_there(shared: &Shared, namespace: &str, bucket: Option<&Bucket>, entry: &Value) -> Result<(), String> {
+/// is noted when it is sent; from a bucket that gives no tags the object is read, but where its length
+/// is `enough`.
+async fn is_there(
+    shared: &Shared,
+    namespace: &str,
+    bucket: Option<&Bucket>,
+    entry: &Value,
+    enough: bool,
+) -> Result<(), String> {
     let (blobs, size) = (crate::blobs::dir(shared), entry["size"].as_u64().unwrap_or_default());
     if let Some(blob) = entry["blob"].as_str() {
         let file = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
@@ -1313,6 +1320,7 @@ async fn is_there(shared: &Shared, namespace: &str, bucket: Option<&Bucket>, ent
         (Some(_), Some(_)) => Err(format!(
             "{object} in the bucket is not what was sent: its tag is another"
         )),
+        _ if enough => Ok(()),
         _ => {
             let file = download(bucket, object, &blobs, size).await?;
             file.that_was_made(entry).await.map(drop)
@@ -1446,7 +1454,7 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     // taken that away: it is looked for before anything is made against it.)
     let mut why_whole = None;
     if let (Some((at, whole)), Some(_)) = (whole, &known)
-        && let Err(why) = is_there(shared, &job.namespace, bucket.as_ref(), whole).await
+        && let Err(why) = is_there(shared, &job.namespace, bucket.as_ref(), whole, false).await
     {
         let why = format!("made whole, as the last whole copy (made at {at}) cannot be relied on: {why}");
         eprintln!("kithd: backup {}: {why}", job.key);
@@ -1523,9 +1531,11 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     if let Some(tag) = tag {
         entry["tag"] = tag.into();
     }
-    if since.is_some() {
-        let there = is_there(shared, &job.namespace, Some(&bucket), &entry).await;
-        there.map_err(|why| format!("what changed was sent, and is not in the bucket as it was sent: {why}"))?;
+    // (Before anything older goes: what changed is seen to be there, and so is a new whole copy, for with
+    // the last one goes all that was made against it. That was just sent: its length will do.)
+    if job.spec.incremental == Some(true) {
+        let there = is_there(shared, &job.namespace, Some(&bucket), &entry, since.is_none()).await;
+        there.map_err(|why| format!("{object} was sent, and is not in the bucket as it was sent: {why}"))?;
     }
     Ok(entry)
 }
@@ -2670,6 +2680,8 @@ mod tests {
                 };
                 let mut objects = objects.lock().unwrap();
                 match method {
+                    // (One that says yes and keeps nothing, for a test.)
+                    Method::PUT if objects.contains_key("loses") => return (StatusCode::OK, told(&body), Vec::new()),
                     Method::PUT => {
                         objects.insert(uri.path().to_string(), body.to_vec());
                         return (StatusCode::OK, told(&body), Vec::new());
@@ -3752,6 +3764,13 @@ mod tests {
             );
             assert_eq!(restore(6 * day).await, Ok((6 * day).to_string()));
             assert!(restore(5 * day).await.is_err());
+            // A bucket that takes a new whole copy and does not have it: that is no backup, and what there
+            // is stays listed.
+            objects.lock().unwrap().remove(&object(&sixth));
+            objects.lock().unwrap().insert("loses".into(), Vec::new());
+            let job = due_after(&shared.store.lock().unwrap().store, &me, 0, 7 * day);
+            let lost = make(&shared, &state, &job[0], 7 * day).await.err().unwrap();
+            assert!(lost.why.contains("was sent, and is not in the bucket"), "{}", lost.why);
         }
     }
 
@@ -3764,9 +3783,9 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let entry = json!({ "at": 1, "size": 5, "blob": bytes });
         std::fs::write(&file, "whole").unwrap();
-        assert_eq!(is_there(&shared, "default", None, &entry).await, Ok(()));
+        assert_eq!(is_there(&shared, "default", None, &entry, false).await, Ok(()));
         std::fs::write(&file, "whol?").unwrap();
-        let said = is_there(&shared, "default", None, &entry).await.unwrap_err();
+        let said = is_there(&shared, "default", None, &entry, false).await.unwrap_err();
         assert!(said.contains("is not the one that was made then"), "{said}");
     }
 
