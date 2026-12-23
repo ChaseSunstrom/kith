@@ -768,8 +768,8 @@ impl Input {
     async fn ahead(&mut self, from: &mut (impl AsyncRead + Unpin)) -> bool {
         self.checked = self.checked.max(self.at);
         loop {
-            match websocket::decode(&self.buf[self.checked..], true, FRAME_MAX) {
-                Ok(Some((frame, used))) if frame.op != Op::Close => self.checked += used,
+            match websocket::inspect(&self.buf[self.checked..], true, FRAME_MAX, false) {
+                Ok(Some(frame)) if frame.op != Op::Close => self.checked += frame.end,
                 Ok(None) => break,
                 _ => return false,
             }
@@ -1617,6 +1617,28 @@ spec: {role: rooter, subjects: [dana]}
 
         let (status, why) = signed().await;
         assert_eq!(status, 422, "given back: the hop goes on again ({why})");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pod_exec_stdin_blocked_close_at_limit_needs_no_timer() {
+        let mask = Some([1, 2, 3, 4]);
+        let close = websocket::encode(Op::Close, &[], mask);
+        let mut bytes = websocket::encode(Op::Binary, &vec![0; FRAME_MAX - 14], mask);
+        bytes.extend(websocket::encode(
+            Op::Binary,
+            &vec![0; FRAME_MAX - 14 - close.len()],
+            mask,
+        ));
+        bytes.extend(close);
+        assert_eq!(bytes.len(), HELD);
+        let (pipe, _reader) = tokio::io::duplex(1);
+        let mut pipe: Stdin = Box::new(pipe);
+        let mut input = Input::default();
+        let mut from = bytes.as_slice();
+        let since = tokio::time::Instant::now();
+        assert!(matches!(input.feed(&mut from, &mut pipe, b"ab").await, Fed::Gone));
+        assert_eq!(since.elapsed(), Duration::ZERO);
+        assert!(input.buf == bytes);
     }
 
     #[tokio::test(start_paused = true)]
