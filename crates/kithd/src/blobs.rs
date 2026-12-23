@@ -1127,7 +1127,9 @@ pub async fn put(
     });
     let resources = vec![serde_json::from_value(blob).map_err(|e| io(e.to_string()))?];
     let at = kith_api::store::now();
-    let applied = shared.write(Command::Apply { resources, at }).await;
+    // (For who put it: a control node that does not lead passes this on, and with no caller named the
+    // leader would hold it to what a node may write as itself.)
+    let applied = shared.write_for(Command::Apply { resources, at }, &caller).await;
     let what = vec![format!("Blob/{namespace}/{name}")];
     let said = applied.as_ref().map(drop).map_err(|e| e.to_string());
     shared.audit.record(&caller, "apply", what, said);
