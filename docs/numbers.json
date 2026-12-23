@@ -4,16 +4,16 @@
  "apply.peak.budget": 4,
  "by_crate": {
   "kithd": [
-   187333,
-   2586
+   197352,
+   2721
   ],
   "kith-cli": [
-   14679,
-   185
+   17972,
+   225
   ],
   "kith-api": [
-   9298,
-   97
+   9649,
+   98
   ],
   "kith-lsp": [
    898,
@@ -32,11 +32,15 @@
    21
   ],
   "kith-runtime": [
-   18596,
-   223
+   19141,
+   233
   ],
   "kith-rules": [
    206,
+   3
+  ],
+  "regex": [
+   99,
    3
   ],
   "kith-dns": [
@@ -52,19 +56,19 @@
    24
   ],
   "kith-mesh": [
-   5048,
-   49
+   5158,
+   52
   ],
   "kith-store": [
-   4230,
-   51
+   7027,
+   88
   ],
   "kith-docker": [
-   6283,
+   6328,
    97
   ],
   "kith-dm-sys": [
-   3584,
+   3598,
    66
   ]
  },
@@ -112,7 +116,7 @@
  "cmp.kith.worker": 65,
  "cmp.runs": 3,
  "counted": "2026-12-22",
- "crates": 16,
+ "crates": 17,
  "kinds": 38,
  "kith.size": 2.92,
  "kith.size.against": 3,
@@ -172,8 +176,8 @@
  ],
  "remote.on": "2026-12",
  "remote.tests": 376,
- "rust_lines": 265364,
- "tests": 3536,
+ "rust_lines": 282637,
+ "tests": 3765,
  "version": "1.0.0",
  "vm_tests": 41
 }

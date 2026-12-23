@@ -6,7 +6,8 @@
 //! The difference: `\w`, `\d` and `\s` mean ASCII only, as all eight inputs are by their
 //! formats. Matching stays linear in the input, so a name cannot make it hang.
 //! Seen from outside: an image's tag with a letter that is not ASCII, which OCI does not
-//! allow, was read, and even pulled with a digest behind it. It is no image name now.
+//! allow, was read, and even pulled with a digest behind it. It is no image name now. The same
+//! holds for what else is read as one: a Source's `spec.oci` tag and a package's version there.
 pub use regex_lite::*;
 
 #[cfg(test)]
@@ -69,7 +70,8 @@ mod tests {
 
     /// Who asks for regex, by Cargo.lock: the crates whose patterns are read above, at the
     /// versions they were read at (oci-client asks and uses none; protobuf-codegen's one runs
-    /// in a build). For another crate or version, read its patterns first. One that an owner
+    /// in a build). For another crate or version, a patch release too, read its patterns first:
+    /// syntax that regex-lite lacks is a panic at first use, which ends kithd. One that an owner
     /// writes, or that every replica has to judge alike (`Spec::check`, a store's apply), must
     /// not come here: `\w`, `\d` and what is refused differ from the engine of an older node.
     #[test]
@@ -78,17 +80,19 @@ mod tests {
         let mut found = Vec::new();
         for package in lock.split("[[package]]").filter(|p| p.contains("\n \"regex\",")) {
             let line = |key: &str| package.lines().find_map(|l| l.strip_prefix(key)?.strip_suffix('"'));
-            let version = line("version = \"").unwrap();
-            let (minor, _patch) = version.rsplit_once('.').unwrap();
-            found.push(format!("{} {minor}", line("name = \"").unwrap()));
+            found.push(format!(
+                "{} {}",
+                line("name = \"").unwrap(),
+                line("version = \"").unwrap()
+            ));
         }
         assert_eq!(
             found,
             [
-                "libcontainer 0.7",
-                "oci-client 0.18",
-                "oci-spec 0.10",
-                "protobuf-codegen 3.7"
+                "libcontainer 0.7.0",
+                "oci-client 0.18.0",
+                "oci-spec 0.10.0",
+                "protobuf-codegen 3.7.2"
             ]
         );
     }
