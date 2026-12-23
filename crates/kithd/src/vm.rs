@@ -345,7 +345,7 @@ fn opens(line: &[String]) -> Vec<(usize, std::ops::Range<usize>)> {
             let from = value.starts_with(name).then_some(name.len())?;
             Some(from..value[from..].find(',').map_or(value.len(), |comma| from + comma))
         };
-        let file = match (what, flag.as_str()) {
+        let file = match (&what, flag.as_str()) {
             (Hypervisor::Qemu, "-bios" | "-kernel" | "-initrd") => Some(whole),
             (Hypervisor::Qemu, "-drive") => part("file="),
             (Hypervisor::CloudHypervisor, "--kernel" | "--initramfs") => Some(whole),

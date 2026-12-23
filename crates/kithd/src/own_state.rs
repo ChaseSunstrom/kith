@@ -430,10 +430,13 @@ impl Own {
         if !kind.file_type().is_block_device() {
             return judged(&thing);
         }
-        let disks = disks.map_err(|e| format!("which disk kithd's state is on cannot be told ({e})"))?;
+        let disks = match &disks {
+            Ok(disks) => disks,
+            Err(e) => return Err(format!("which disk kithd's state is on cannot be told ({e})")),
+        };
         let mut asked = Disks::default();
         asked.add(&self.sys, dev_of(kind.rdev()))?;
-        if asked.share(&disks, self.whole) {
+        if asked.share(disks, self.whole) {
             return Ok(Some(format!("{} is the disk kithd's state is on", thing.at.display())));
         }
         for file in &asked.files {
