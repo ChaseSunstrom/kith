@@ -347,7 +347,7 @@ td a { font-family: var(--sans); font-size: var(--base); font-weight: 700; text-
 td a:hover { color: var(--accent-text); text-decoration: underline; }
 /* Names and reported states stay readable in a narrow detail pane. */
 .records { table-layout: fixed; }
-.records :is(th, td) { padding: calc(var(--unit) * 2); white-space: normal; overflow-wrap: anywhere; }
+.records :is(th, td), td.access-warning { padding: calc(var(--unit) * 2); white-space: normal; overflow-wrap: anywhere; }
 .records strong { color: var(--accent-text); }
 .records time { font-variant-numeric: tabular-nums; }
 .num { text-align: right; }

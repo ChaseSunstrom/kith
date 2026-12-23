@@ -1,22 +1,25 @@
 //! The serving part's confinement (docs/adr-privilege.md, "The serving part"): what it still
-//! reaches once its listeners and its store are open is its own state directory, and nothing that
-//! makes the machine different.
+//! reaches is its own state directory, and nothing that makes the machine different.
 //!
-//! WHAT HOLDS TODAY: the confinement is built and held to what it says by `kithd confine-probe`
-//! (a test build, ci/vm/privilege.sh) and by the unit tests. NO LIVE SERVING PART IS CONFINED: the
-//! root part is still a thread of kithd, and `--split` does not yet start a serving process that
-//! calls [`serving`]. This module is in no release build.
+//! WHO CALLS IT: with `--split`, the serving part, as the first thing it does (`split.rs`): before
+//! an argument is read, a file of the store opened or a port listened on. What it is to have open
+//! that it could not open itself, the root part gives it. `kithd confine-probe` (a test build,
+//! ci/vm/privilege.sh) does the same steps on itself and tries what must fail.
+//!
+//! Besides the state directory the serving part is shown what [`System::shows`] lists, read only,
+//! no device of it to be opened and no program run (the probe is shown nothing).
 //!
 //! The steps are [`Steps`], run by [`serving`] in this order, each after the one before: a mount
 //! namespace holding only the state directory (no exec) and a `/proc` of its own that shows its own
 //! process alone, a user and group id that are not 0 (no supplementary group), every capability set
-//! emptied (the bounding set included), no_new_privs and, last, a seccomp allow-list
+//! emptied (the bounding set included), its life tied to the one of the root part, no_new_privs and,
+//! last, a seccomp allow-list
 //! ([`Plan::filter`] off is `--no-filter`, for a call the list misses). A step that fails ends the
 //! confinement there with an error, and the caller ends: a serving part half confined serves
 //! nothing. A process that holds a directory open (or an O_PATH descriptor) is refused before the
 //! first step: such a descriptor reaches the node's tree past the pivot.
 //!
-//! All five are the calling thread's (the filter and the user ids every thread's). A thread made
+//! All six are the calling thread's (the filter and the user ids every thread's). A thread made
 //! before keeps the mount namespace and the bounding set it had, so the serving part runs this
 //! while it is one thread (the mount namespace step counts `/proc/self/task` and refuses with
 //! more), and what it starts after, it starts confined.
@@ -30,14 +33,6 @@
 //! `kithd confine-probe DIR` is the process this is held to: it opens a listener and a file in `DIR`
 //! as root, confines itself, then says what it is (its status, its mounts) and what it still can do.
 //! (ci/vm/privilege.sh reads it.)
-#![cfg_attr(
-    not(feature = "confine-probe"),
-    allow(
-        dead_code,
-        reason = "the steps are run by the probe build alone until the serving process calls them"
-    )
-)]
-
 use std::path::{Path, PathBuf};
 
 /// The user and group id the serving part runs as: owner of its state directory, and of nothing else.
@@ -53,7 +48,7 @@ pub struct Plan {
     pub filter: bool,
 }
 
-/// What the five steps do. The real ones are [`System`]'s; a test records them.
+/// What the six steps do. The real ones are [`System`]'s; a test records them.
 pub trait Steps {
     /// A mount namespace of its own that holds `keep` and `/proc`, and nothing the node has.
     fn mount_namespace(&mut self, keep: &Path) -> Result<(), String>;
@@ -61,13 +56,16 @@ pub trait Steps {
     fn ids(&mut self, uid: u32, gid: u32) -> Result<(), String>;
     /// Every capability set (bounding, ambient, inheritable, permitted, effective) emptied.
     fn capabilities(&mut self) -> Result<(), String>;
+    /// The kernel told to kill this process when what started it ends. After the ids: a change of user
+    /// takes that off; and before the filter, which refuses the call, so that it stays.
+    fn tie(&mut self) -> Result<(), String>;
     fn no_new_privs(&mut self) -> Result<(), String>;
     /// The allow-list of calls, for the thread and every other.
     fn seccomp(&mut self) -> Result<(), String>;
 }
 
 /// The listeners and then the store opened (as the privilege they need is still there), then the
-/// five steps in order: what the two gave, once the serving part is confined.
+/// six steps in order: what the two gave, once the serving part is confined.
 pub fn serving<L, S, T: Steps>(
     steps: &mut T,
     plan: &Plan,
@@ -84,6 +82,7 @@ pub fn serving<L, S, T: Steps>(
     named("the mount namespace", steps.mount_namespace(&plan.state))?;
     named("the user and group", steps.ids(plan.uid, plan.gid))?;
     named("the capabilities", steps.capabilities())?;
+    named("its end with the one that started it", steps.tie())?;
     named("no_new_privs", steps.no_new_privs())?;
     if plan.filter {
         named("the seccomp filter", steps.seccomp())?;
@@ -182,7 +181,22 @@ fn alone(threads: usize) -> Result<(), String> {
 }
 
 /// The steps on this process.
-pub struct System;
+#[derive(Default)]
+pub struct System {
+    /// What of the node is shown beside the state directory: each a directory or a file, and where
+    /// it is seen. Read only, `nosuid`, `nodev`, `noexec`; only that mount, not what is mounted below
+    /// it. One that is not there is left out.
+    pub shows: Vec<(PathBuf, PathBuf)>,
+    /// Whether it ends with the thread that started it (not the probe, whose starter goes on to others).
+    pub tied: bool,
+}
+
+/// Whether each place of `shows` comes before the ones that lie in it, so that no mount made later
+/// hides an earlier one.
+fn in_order(shows: &[(PathBuf, PathBuf)]) -> bool {
+    let hidden = |n: usize| shows[n + 1..].iter().any(|(_, later)| shows[n].1.starts_with(later));
+    !(0..shows.len()).any(hidden)
+}
 
 /// Where the new root is made, on the node's `/run` (a tmpfs, so what is left of it is a directory).
 const ROOT: &str = "/run/kith-serving";
@@ -221,6 +235,30 @@ impl Steps for System {
             std::fs::create_dir_all(&to).map_err(|e| said("a mount point")(&e))?;
             Ok(to)
         };
+        // What it is shown of the node, before the state directory (which may lie in one of these).
+        if !in_order(&self.shows) {
+            return Err("what is shown of the node hides another part of it".into());
+        }
+        let mut shown = Vec::new();
+        for (from, at) in &self.shows {
+            let Ok(meta) = std::fs::metadata(from) else { continue };
+            let to = root.join(plain(at)?);
+            let what = format!("showing {}", from.display());
+            // (A place there already is one of a mount before this one: `/sys/fs/cgroup` in `/sys`.)
+            if !to.exists() {
+                let made = match meta.is_dir() {
+                    true => std::fs::create_dir_all(&to),
+                    false => std::fs::create_dir_all(to.parent().unwrap_or(root))
+                        .and_then(|()| std::fs::File::create_new(&to).map(drop)),
+                };
+                made.map_err(|e| said(&what)(&e))?;
+            }
+            // (By the path as it resolves: `/etc/resolv.conf` may be a link, and a mount is made on a file.)
+            mount(Some(from), &to, none, MsFlags::MS_BIND, none).map_err(|e| said(&what)(&e))?;
+            let again = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags;
+            mount(none, &to, none, again, none).map_err(|e| said(&what)(&e))?;
+            shown.push(at);
+        }
         // The state directory, the tree of it (what is mounted under it too: nothing).
         let to = made(keep)?;
         mount(Some(keep), &to, none, MsFlags::MS_BIND | MsFlags::MS_REC, none).map_err(|e| said("bind")(&e))?;
@@ -254,11 +292,15 @@ impl Steps for System {
         let ro = MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags;
         mount(none, "/", none, ro, none).map_err(|e| said("read only")(&e))?;
         let seen = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| said("mountinfo")(&e))?;
-        match lacking(&seen, keep, &["nosuid", "nodev", "noexec"]) {
-            None => Ok(()),
-            Some(line) => Err(format!(
+        if let Some(line) = lacking(&seen, keep, &["nosuid", "nodev", "noexec"]) {
+            return Err(format!(
                 "at the end the state directory's mount is not nosuid,nodev,noexec: {line}"
-            )),
+            ));
+        }
+        let held = |at: &&PathBuf| lacking(&seen, at, &["ro", "nosuid", "nodev", "noexec"]);
+        match shown.iter().find_map(held) {
+            Some(line) => Err(format!("what is shown of the node is not read only: {line}")),
+            None => Ok(()),
         }
     }
 
@@ -296,6 +338,13 @@ impl Steps for System {
         }
     }
 
+    fn tie(&mut self) -> Result<(), String> {
+        match self.tied {
+            true => nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL).map_err(|e| e.to_string()),
+            false => Ok(()),
+        }
+    }
+
     fn no_new_privs(&mut self) -> Result<(), String> {
         kith_dm_sys::no_new_privs().map_err(|e| e.to_string())
     }
@@ -325,14 +374,16 @@ pub fn probe_shim() {
         gid: SERVING_ID,
         filter,
     };
-    // The state directory is the serving part's, as the root part makes it before.
+    // The state directory is the serving part's, as the root part makes it before; with a file of root's in it
+    // that everybody may read.
     let given = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::write(state.join("roots"), "of root\n"))
         .and_then(|()| std::os::unix::fs::chown(&state, Some(SERVING_ID), Some(SERVING_ID)));
     let listeners = || std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("listening: {e}"));
     let store = || std::fs::File::create(state.join("store")).map_err(|e| format!("the store: {e}"));
     let done = given
         .map_err(|e| format!("the state directory's owner: {e}"))
-        .and_then(|()| serving(&mut System, &plan, listeners, store));
+        .and_then(|()| serving(&mut System::default(), &plan, listeners, store));
     if let Some(dir) = hold {
         // (Refused, with the directory still open and nothing done: not a half-made confinement.)
         let refused = matches!(&done, Err(e) if e.contains("holds directories open"));
@@ -397,6 +448,10 @@ fn report(plan: &Plan, listener: std::net::TcpListener, mut store: std::fs::File
     say(format!("procs {} {others:?}", word(others.is_empty())));
     let global = ["sys", "kcore", "mounts", "net", "modules"].map(|n| Path::new("/proc").join(n).exists());
     say(format!("proc-global {} {global:?}", word(global.iter().all(|g| !g))));
+    // (A second name for it, which the kernel refuses, not the filter: under the name of a key it would be one.)
+    let roots = plan.state.join("roots");
+    let named = std::fs::read(&roots).is_ok() && std::fs::hard_link(&roots, plan.state.join("mesh.next")).is_err();
+    say(format!("hardlink {}", word(named)));
     let mounted = nix::mount::mount(
         Some("tmpfs"),
         &plan.state,
@@ -440,6 +495,9 @@ fn report(plan: &Plan, listener: std::net::TcpListener, mut store: std::fs::File
     };
     say(format!("clone {clone}"));
     let tries = [
+        // (A process of its own, which would outlive this one; and its tie to what started it, taken off.)
+        ("fork", is(Try::Clone(0), Errno::EPERM)),
+        ("untie", is(Try::Untie, Errno::EPERM)),
         ("clone3", is(Try::Clone3, Errno::ENOSYS)),
         ("ioctl", is(Try::Tiocsti, Errno::EPERM)),
         ("socket", is(Try::Socket(16), Errno::EPERM)),
@@ -482,6 +540,9 @@ mod tests {
         }
         fn capabilities(&mut self) -> Result<(), String> {
             self.step("capabilities")
+        }
+        fn tie(&mut self) -> Result<(), String> {
+            self.step("tie")
         }
         fn no_new_privs(&mut self) -> Result<(), String> {
             self.step("no_new_privs")
@@ -530,6 +591,7 @@ mod tests {
                 "mount namespace",
                 "ids",
                 "capabilities",
+                "tie",
                 "no_new_privs",
                 "seccomp"
             ]
@@ -545,7 +607,14 @@ mod tests {
 
     #[test]
     fn confine_ends_at_the_first_step_that_fails_and_serves_nothing() {
-        for failing in ["mount namespace", "ids", "capabilities", "no_new_privs", "seccomp"] {
+        for failing in [
+            "mount namespace",
+            "ids",
+            "capabilities",
+            "tie",
+            "no_new_privs",
+            "seccomp",
+        ] {
             let (done, log) = run(&plan(true), Some(failing));
             let said = done.expect_err("a step failed");
             assert!(said.starts_with("confining: "), "{said}");

@@ -24,7 +24,9 @@ struct Pod {
     number: u16,
     /// The tunnel it leaves by, if it is one of an exit's.
     exit: Option<u16>,
-    namespace: OwnedFd,
+    /// Held by the process that made it: not by a serving part of its own (`--split`), which asks
+    /// the root part for what is made in it.
+    namespace: Option<OwnedFd>,
     address: IpAddr,
     dir: PathBuf,
     /// Which making of the pod this is (`Pods::births`): a pod made again under its id is another.
@@ -46,6 +48,8 @@ pub struct Given {
     pub files: [PathBuf; 2],
     /// The pod's address, for a variable that asks.
     pub address: IpAddr,
+    /// Which of the node's pods it is, which its IPv4 address follows from.
+    pub number: u16,
 }
 
 /// What the serving part was told when it asked for a pod, so that a pod's second container
@@ -264,7 +268,7 @@ impl Pods {
             let pod = Pod {
                 number,
                 exit: tunnel,
-                namespace,
+                namespace: Some(namespace),
                 address,
                 dir,
                 born,
@@ -285,14 +289,77 @@ impl Pods {
             self.docker_clients.update(number, owner, true);
             self.moved.notify_one();
         }
-        let pod = &self.made[id];
-        let netns = format!("/proc/{}/fd/{}", std::process::id(), pod.namespace.as_raw_fd());
+        let given = self.given_back(id).ok_or("the pod's network is not held here")?;
         Ok(Given {
-            netns: netns.into(),
             hostname: hostname.into(),
+            ..given
+        })
+    }
+
+    /// What a container of the pod `id`, one made here, is given. (Not what it is called: that is
+    /// asked with it.)
+    pub fn given_back(&self, id: &str) -> Option<Given> {
+        let pod = self.made.get(id)?;
+        let netns = way_to(pod.namespace.as_ref()?);
+        Some(Given {
+            netns,
+            hostname: String::new(),
             files: [pod.dir.join("resolv.conf"), pod.dir.join("hosts")],
             address: pod.address,
+            number: pod.number,
         })
+    }
+
+    /// The pod `id` as the root part made it (or took it back): known here from now, with no
+    /// namespace of its held. For a serving part that is a process of its own.
+    pub fn known(
+        &mut self,
+        id: &str,
+        given: &Given,
+        exit: Option<u16>,
+        owner: &str,
+        egress: Option<Vec<kith_mesh::pod::Egress>>,
+    ) {
+        if self.made.contains_key(id) {
+            return;
+        }
+        let first = self.made.is_empty();
+        let born = self.birth();
+        let dir = given.files[0].parent().map(Path::to_path_buf).unwrap_or_default();
+        let pod = Pod {
+            number: given.number,
+            exit,
+            namespace: None,
+            address: given.address,
+            dir,
+            born,
+            owner: owner.into(),
+            egress,
+        };
+        self.made.insert(id.into(), pod);
+        self.docker_clients.update(given.number, owner, true);
+        if first {
+            self.up.notify_one();
+        }
+        self.moved.notify_one();
+    }
+
+    /// A pod is gone for this serving part: what the root part lets go of is its own to clear.
+    fn unknown(&mut self, wanted: &BTreeSet<String>) {
+        let before = self.made.len();
+        let idle = |spare: &Spare| spare.used.is_some_and(|at| at.elapsed() > SPARE_IDLE);
+        self.told.retain(|id, _| wanted.contains(id));
+        self.spares.retain(|id, spare| wanted.contains(id) && !idle(spare));
+        self.made.retain(|id, pod| {
+            let kept = wanted.contains(id);
+            if !kept {
+                self.docker_clients.update(pod.number, &pod.owner, false);
+            }
+            kept
+        });
+        if self.made.len() < before {
+            self.moved.notify_one();
+        }
     }
 
     /// What was told of pod `id` when its first container asked, if the exit and hostname are
@@ -323,7 +390,7 @@ impl Pods {
         let pod = Pod {
             number: 1,
             exit: None,
-            namespace,
+            namespace: Some(namespace),
             address,
             dir,
             born,
@@ -336,8 +403,11 @@ impl Pods {
     /// Whether `path` is the way to the namespace of a pod this node made (`Given::netns`):
     /// the only network namespace a container is started in, other than the node's.
     pub fn owns_netns(&self, path: &Path) -> bool {
-        let pid = std::process::id();
-        let ours = |pod: &Pod| Path::new(&format!("/proc/{pid}/fd/{}", pod.namespace.as_raw_fd())) == path;
+        let ours = |pod: &Pod| {
+            pod.namespace
+                .as_ref()
+                .is_some_and(|namespace| way_to(namespace) == path)
+        };
         self.made.values().any(ours)
     }
 
@@ -345,9 +415,23 @@ impl Pods {
     /// an error, and never the node's.
     pub fn sockets(&self, id: &str, v6: bool, count: usize) -> Result<Vec<OwnedFd>, String> {
         let pod = self.made.get(id).ok_or("the pod is not on this node")?;
+        let namespace = pod.namespace.as_ref().ok_or("the pod's network is not held here")?;
         let make = || (0..count).map(|_| crate::root_part::stream_socket(v6)).collect();
-        let made: std::io::Result<Vec<OwnedFd>> = kith_mesh::pod::within(&pod.namespace, make).and_then(|made| made);
+        let made: std::io::Result<Vec<OwnedFd>> = kith_mesh::pod::within(namespace, make).and_then(|made| made);
         made.map_err(|e| format!("sockets in the pod {id}: {e}"))
+    }
+
+    /// One IPv4 datagram socket made inside pod `id`'s namespace, for a root part's serving part.
+    pub fn datagrams(&self, id: &str) -> Result<OwnedFd, String> {
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, socket};
+        let pod = self.made.get(id).ok_or("the pod is not on this node")?;
+        let namespace = pod.namespace.as_ref().ok_or("the pod's network is not held here")?;
+        let make = || {
+            let flags = SockFlag::SOCK_CLOEXEC;
+            socket(AddressFamily::Inet, SockType::Datagram, flags, None).map_err(std::io::Error::from)
+        };
+        let made = kith_mesh::pod::within(namespace, make).and_then(|made| made);
+        made.map_err(|e| format!("a socket in the pod {id}: {e}"))
     }
 
     /// Let go of every pod `wanted` does not name: its namespace goes with its last process.
@@ -388,12 +472,13 @@ impl Pods {
     }
 
     /// The pod `id` made by a kithd before this one, taken back with its network from
-    /// process `pid`, one of its containers' that still runs. `owner` and `egress` as for [`Pods::given`].
+    /// process `pid`, one of its containers' that still runs ([`network_of`]). `owner` and `egress` as
+    /// for [`Pods::given`].
     pub fn adopt(
         &mut self,
         state: &Path,
         id: &str,
-        pid: i32,
+        namespace: OwnedFd,
         owner: &str,
         egress: Option<Vec<kith_mesh::pod::Egress>>,
     ) -> Result<(), String> {
@@ -412,14 +497,13 @@ impl Pods {
             .transpose()
             .map_err(|e| failed(&e))?;
         let address = address.parse().map_err(|e| failed(&e))?;
-        let namespace = std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| failed(&e))?;
         let first = self.made.is_empty();
         let dir = state.join("pods").join(id);
         let born = self.birth();
         let pod = Pod {
             number,
             exit,
-            namespace: namespace.into(),
+            namespace: Some(namespace),
             address,
             dir,
             born,
@@ -499,10 +583,57 @@ impl Pods {
         changed
     }
 
+    /// What each owner's pods may reach now, told by a serving part: the tables made again where
+    /// that changed.
+    pub fn rules(&mut self, wanted: &BTreeMap<String, Option<Vec<kith_mesh::pod::Egress>>>) -> Result<(), String> {
+        if (self.follow(wanted) || self.unsent) && !self.made.is_empty() {
+            self.remake();
+        }
+        self.sent()
+    }
+
+    /// The Services' addresses and ports, told by a serving part, as [`open_to`] has them.
+    pub fn open(&mut self, services: Vec<(IpAddr, u16)>) -> Result<(), String> {
+        if self.services != services {
+            self.services = services;
+            if !self.made.is_empty() {
+                self.remake();
+            }
+        }
+        self.sent()
+    }
+
+    fn sent(&self) -> Result<(), String> {
+        match self.unsent {
+            true => Err("the tables of the pods could not be made again".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Makes the tables again where they are gone, or the people's table with them ([`guard_again`]).
+    pub fn guard(&self) {
+        if self.made.is_empty() {
+            return;
+        }
+        let served = self.people.load(std::sync::atomic::Ordering::Relaxed);
+        let people = kith_mesh::people::table_present().ok();
+        if kith_mesh::pod::tables().unwrap_or(true) && !people_changed(served, people) {
+            return;
+        }
+        eprintln!("kithd: the tables of this node's pods are gone, or the people's table with them: made again");
+        if let Err(e) = self.serve() {
+            eprintln!("kithd: making the tables of this node's pods again: {e}");
+        }
+    }
+
     /// The node's tables, made again for the pods now made: each pod's link passes its own
     /// addresses and nothing else (`kith_mesh::pod::node`). Fails closed: a link with no rule
     /// is dropped.
     fn serve(&self) -> std::io::Result<bool> {
+        // (The root part makes them, of what it was told: by `rules`, `open` and each pod made.)
+        if crate::split::serving() {
+            return Ok(true);
+        }
         let served: Vec<kith_mesh::pod::Served> = self
             .made
             .values()
@@ -529,6 +660,79 @@ impl Pods {
     }
 }
 
+/// The network namespace the process `pid` of the pod `id` is in: never the node's own, which the
+/// process of an ended container may be in once its number is another's.
+pub fn network_of(id: &str, pid: i32) -> Result<OwnedFd, String> {
+    use std::os::unix::fs::MetadataExt;
+    let failed = |e: &dyn std::fmt::Display| format!("taking back the pod {id}'s network: {e}");
+    let open = |of: &str| std::fs::File::open(format!("/proc/{of}/ns/net")).map_err(|e| failed(&e));
+    let (theirs, own) = (open(&pid.to_string())?, open("self")?);
+    let which = |file: &std::fs::File| {
+        file.metadata()
+            .map(|meta| (meta.dev(), meta.ino()))
+            .map_err(|e| failed(&e))
+    };
+    match which(&theirs)? == which(&own)? {
+        true => Err(failed(&format!("process {pid} is on the node's own"))),
+        false => Ok(theirs.into()),
+    }
+}
+
+/// The way to a namespace this process holds, for any process of this machine.
+fn way_to(namespace: &OwnedFd) -> PathBuf {
+    format!("/proc/{}/fd/{}", std::process::id(), namespace.as_raw_fd()).into()
+}
+
+/// Every pod but `wanted` let go of ([`Pods::keep`]): by the root part, where that is a process of its
+/// own, which is asked when they are others than it was told last.
+pub fn keep_only(shared: &Shared, wanted: BTreeSet<String>) {
+    static TOLD: std::sync::Mutex<Option<BTreeSet<String>>> = std::sync::Mutex::new(None);
+    let pods = || shared.pods.lock().expect("nothing panics holding the pods");
+    if !crate::split::serving() {
+        return pods().keep(|pod| wanted.contains(pod));
+    }
+    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if told.as_ref() != Some(&wanted) {
+        let ask = crate::root_part::more::More::PodsKeep { pods: wanted.clone() };
+        match crate::root_part::more::done(ask) {
+            Ok(()) => {
+                *told = Some(wanted.clone());
+                // (Their directories were set aside.)
+                crate::files::pend();
+            }
+            // (They stay known here as well: asked again at the next pass.)
+            Err(e) => return eprintln!("kithd: letting go of pods: {e}"),
+        }
+    }
+    pods().unknown(&wanted);
+}
+
+/// The pod `pod` of the unit `unit`, which a kithd before this one started and which runs as `pid`,
+/// taken back with its network ([`Pods::adopt`]).
+pub fn take_back(
+    shared: &Shared,
+    state: &Path,
+    (unit, pid): (&str, i32),
+    pod: &str,
+    owner: &str,
+    egress: Option<Vec<kith_mesh::pod::Egress>>,
+) -> Result<(), String> {
+    let pods = || shared.pods.lock().expect("nothing panics holding the pods");
+    if !crate::split::serving() {
+        let namespace = network_of(pod, pid)?;
+        return pods().adopt(state, pod, namespace, owner, egress);
+    }
+    let ask = crate::root_part::more::More::PodBack {
+        unit: unit.into(),
+        pod: pod.into(),
+        owner: owner.into(),
+        egress: egress.clone(),
+    };
+    let given = crate::root_part::more::pod(ask)?;
+    pods().known(pod, &given, None, owner, egress);
+    Ok(())
+}
+
 /// A connection to `port` of a pod, or of this machine (`None`: on the loopback). A pod made here is
 /// reached through its own namespace. A pod not made is refused where kithd is root, since its
 /// network is the pod's own; where kithd is not root, pods share the node's network and it is the
@@ -539,7 +743,7 @@ impl Pods {
 // connection takes one. (The kernel passing the connection on, services.rs's own note, when
 // a node's Services are busier than that.)
 pub async fn connect(pod: Option<(&Shared, &str)>, port: u16) -> std::io::Result<TcpStream> {
-    connect_with(pod, port, !nix::unistd::getuid().is_root()).await
+    connect_with(pod, port, !crate::split::root()).await
 }
 
 /// [`connect`] with whether pods share the node's network given (`shared_network`, which is so
@@ -675,7 +879,15 @@ pub fn hold_again(shared: &Shared, wanted: &BTreeMap<String, Option<Vec<kith_mes
     if !(changed || pods.unsent) || pods.made.is_empty() {
         return;
     }
-    pods.remake();
+    if !crate::split::serving() {
+        return pods.remake();
+    }
+    let wanted = pods
+        .made
+        .values()
+        .map(|pod| (pod.owner.clone(), pod.egress.clone()))
+        .collect();
+    pods.unsent = !asked(crate::root_part::more::More::PodRules { wanted });
 }
 
 /// What the pods may reach of the Services now: the last set given to [`open_to`].
@@ -697,9 +909,24 @@ pub fn open_to(shared: &Shared, services: Vec<(IpAddr, u16)>) {
         return;
     }
     pods.services = services;
+    if crate::split::serving() {
+        let services = pods.services.clone();
+        // (Not taken: asked again at the next round, for it is not what is held here.)
+        if !asked(crate::root_part::more::More::PodServices { services }) {
+            pods.services = Vec::new();
+        }
+        return;
+    }
     if !pods.made.is_empty() {
         pods.remake();
     }
+}
+
+/// Whether the root part of its own did `more`; why not is said.
+fn asked(more: crate::root_part::more::More) -> bool {
+    let done = crate::root_part::more::done(more);
+    done.inspect_err(|e| eprintln!("kithd: the tables of this node's pods: {e}"))
+        .is_ok()
 }
 
 impl Pods {
@@ -749,19 +976,7 @@ pub async fn keep_held(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>)
 /// (`flush ruleset` and the levels making it again, or someone deleting it): else kwg0 stays
 /// dropped, or passed with nothing filtering it.
 pub fn guard_again(shared: &Shared) {
-    let pods = shared.pods.lock().expect("nothing panics holding the pods");
-    if pods.made.is_empty() {
-        return;
-    }
-    let served = pods.people.load(std::sync::atomic::Ordering::Relaxed);
-    let people = kith_mesh::people::table_present().ok();
-    if kith_mesh::pod::tables().unwrap_or(true) && !people_changed(served, people) {
-        return;
-    }
-    eprintln!("kithd: the tables of this node's pods are gone, or the people's table with them: made again");
-    if let Err(e) = pods.serve() {
-        eprintln!("kithd: making the tables of this node's pods again: {e}");
-    }
+    shared.pods.lock().expect("nothing panics holding the pods").guard();
 }
 
 /// Whether the people's table (`present`, `None` if unread) is not as it was when the tables were
@@ -810,7 +1025,29 @@ fn inside<T: Send>(shared: &Shared, id: &str, make: impl FnOnce() -> std::io::Re
         .made
         .get(id)
         .ok_or_else(|| std::io::Error::other("the pod is not on this node"))?;
-    kith_mesh::pod::within(&pod.namespace, make)?
+    let namespace = pod.namespace.as_ref();
+    let namespace = namespace.ok_or_else(|| std::io::Error::other("the pod's network is not held here"))?;
+    kith_mesh::pod::within(namespace, make)?
+}
+
+/// A socket in pod `id`'s namespace to connect with, IPv4: made there, or one of those the root part
+/// made ahead, where it is a process of its own.
+fn stream_inside(shared: &Shared, id: &str) -> std::io::Result<TcpSocket> {
+    if !crate::split::serving() {
+        return inside(shared, id, TcpSocket::new_v4);
+    }
+    if !shared
+        .pods
+        .lock()
+        .expect("nothing panics holding the pods")
+        .made
+        .contains_key(id)
+    {
+        return Err(std::io::Error::other("the pod is not on this node"));
+    }
+    let root = crate::root_part::Direct::today(&shared.pods, None);
+    let fd = take(&root, &shared.pods, id, false).map_err(std::io::Error::other)?;
+    Ok(TcpSocket::from_std_stream(std::net::TcpStream::from(fd)))
 }
 
 /// The ports pods publish (`publish: true`), each at the same port of every IPv4 address
@@ -1173,18 +1410,22 @@ async fn relay(shared: Arc<Shared>, (id, number, workload): (String, u16, String
                 let changed = shared.generation.subscribe();
                 let (shared, id) = (shared.clone(), id.clone());
                 let to_pod = move || {
-                    inside(&shared, &id, || {
-                        let socket = std::net::UdpSocket::bind((own, 0))?;
+                    let connected = |socket: std::net::UdpSocket| {
                         socket.connect((own, port))?;
                         Ok(socket)
-                    })
+                    };
+                    match crate::split::serving() {
+                        // (Bound by its connect, to the address the pod's own network gives it.)
+                        true => crate::root_part::more::datagrams(&id).and_then(connected),
+                        false => inside(&shared, &id, || std::net::UdpSocket::bind((own, 0)).and_then(connected)),
+                    }
                 };
                 datagrams(at, &RELAYED, to_pod, admit, changed).await
             }
             false => {
                 let changed = shared.generation.subscribe();
                 let (shared, id) = (shared.clone(), id.clone());
-                let to_pod = move || inside(&shared, &id, TcpSocket::new_v4);
+                let to_pod = move || stream_inside(&shared, &id);
                 connections(at, (own, port).into(), (FIRST, IDLE), &RELAYED, to_pod, admit, changed).await
             }
         };
@@ -1263,7 +1504,7 @@ async fn connections(
     admit: impl Fn(IpAddr) -> bool + Send + 'static,
     mut changed: watch::Receiver<u64>,
 ) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(at).await?;
+    let listener = crate::split::tcp(at)?;
     let own = Arc::new(tokio::sync::Semaphore::new(OWN));
     // (Each connection's task is this one's: ended with it, as the port is unpublished.)
     let mut passing = tokio::task::JoinSet::new();
@@ -1374,7 +1615,11 @@ async fn datagrams(
     admit: impl Fn(IpAddr) -> bool + Send + 'static,
     mut changed: watch::Receiver<u64>,
 ) -> std::io::Result<()> {
-    let outside = Arc::new(tokio::net::UdpSocket::bind(at).await?);
+    let outside = match crate::split::low(at, crate::root_part::Proto::Udp) {
+        Some(socket) => tokio::net::UdpSocket::from_std(socket?.into())?,
+        None => tokio::net::UdpSocket::bind(at).await?,
+    };
+    let outside = Arc::new(outside);
     set_pktinfo(&outside)?;
     let own = Arc::new(tokio::sync::Semaphore::new(OWN));
     // Per sender, a socket of the pod's own, which takes the answers back to it, when it was
@@ -1662,7 +1907,7 @@ mod tests {
         Pod {
             number,
             exit: None,
-            namespace: std::fs::File::open("/dev/null").unwrap().into(),
+            namespace: Some(std::fs::File::open("/dev/null").unwrap().into()),
             address: Ipv4Addr::LOCALHOST.into(),
             dir: PathBuf::new(),
             born: 0,
@@ -2652,5 +2897,13 @@ mod tests {
         tokio::net::UdpSocket::bind(at)
             .await
             .expect("the port is free once its relay is stopped");
+    }
+
+    /// A pod is not taken back into the network its container's number leads to when that is the node's.
+    #[test]
+    fn the_network_of_a_process_on_the_nodes_own_is_no_pods() {
+        let why = network_of("w_a_b_0", std::process::id() as i32).unwrap_err();
+        assert!(why.contains("w_a_b_0") && why.contains("node's own"), "{why}");
+        assert!(network_of("w_a_b_0", i32::MAX).is_err());
     }
 }

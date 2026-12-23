@@ -14,13 +14,11 @@ mod audit;
 mod backups;
 mod blobs;
 mod blocklist;
+mod by_fd;
 mod claims;
 mod clock;
 mod cluster;
 mod commits;
-// The serving part's confinement: in unit tests and in the `confine-probe` build, in no release.
-// Nothing applies it to a live serving part yet (docs/adr-privilege.md, "Built so far").
-#[cfg(any(test, feature = "confine-probe"))]
 mod confine;
 mod continuity;
 mod controller;
@@ -88,10 +86,13 @@ mod services;
 mod share;
 mod sources;
 mod spdy;
+mod split;
+mod store_copy;
 mod terms;
 mod tpm;
 mod udev;
 mod ui;
+mod unserved;
 mod update;
 mod view;
 mod vm;
@@ -260,9 +261,11 @@ struct Args {
         default_missing_value = "https://acme-v02.api.letsencrypt.org/directory"
     )]
     acme: Option<String>,
-    /// Ask the root part for sockets, pods, the mesh, images and volumes over a socket pair, as
-    /// the process it is to become (docs/adr-privilege.md); off, it is asked in this process
-    #[arg(long, env = "KITH_SPLIT")]
+    /// Run what reads the network as a process of its own with no root (docs/adr-privilege.md):
+    /// it asks this one, the root part, for what needs root, by a typed list. Some of what a node
+    /// does is not done so yet, and is refused by name. `--split=false` after it takes it back
+    #[arg(long, env = "KITH_SPLIT", num_args = 0..=1, require_equals = true, default_value_t = false,
+        default_missing_value = "true", value_name = "BOOL", action = clap::ArgAction::Set, overrides_with = "split")]
     split: bool,
 }
 
@@ -494,6 +497,10 @@ fn main() -> ExitCode {
     // Started again to hold the serving part's confinement to what it says? Never returns either.
     #[cfg(feature = "confine-probe")]
     confine::probe_shim();
+    // Started by a root part, to be what serves (`--split`)? Then it is confined already, here.
+    if let Some(begun) = split::take() {
+        return serving(begun);
+    }
     // Then, before the runtime and its listeners, the limit of open files they share.
     raise_nofile();
     // A test build says so, loudly, each time it starts (ci/vm/access.sh looks for the line).
@@ -505,6 +512,11 @@ fn main() -> ExitCode {
     // The same for the software security key (the VM test, T-0973, looks for the line).
     #[cfg(feature = "fido2-test")]
     let _ = std::io::Write::write_all(&mut std::io::stderr(), fido2_test::STARTUP_LINE);
+    if std::process::id() != 1
+        && let Some(exit) = store_copy::offline(&std::env::args().collect::<Vec<_>>())
+    {
+        return exit;
+    }
     // `kithd config-image IMAGE ANSWERS` (os/config.sh): the node's config written into a built
     // image on the build host, by the installer's own code. Nothing else of kithd starts.
     if let [_, verb, image, answers] = std::env::args().collect::<Vec<_>>().as_slice()
@@ -569,11 +581,18 @@ fn main() -> ExitCode {
             // What the node's config says, then the command line's own, which is the last word.
             let mut given = init::arguments(std::env::args());
             given.splice(1..1, config.unwrap_or_default());
+            let _ = GIVEN.set(given.clone());
             let matched = Args::command().args_override_self(true).try_get_matches_from(given);
             matched
                 .and_then(|matched| Args::from_arg_matches(&matched))
                 .map_err(|e| e.to_string())
         } else {
+            // (As text: one that is not is clap's to refuse, below.)
+            let _ = GIVEN.set(
+                std::env::args_os()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            );
             Ok(Args::parse())
         }
     };
@@ -602,6 +621,79 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// kithd's arguments as they were read, a node's config among them: what a serving part is told.
+static GIVEN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// The serving part's life (`split.rs`): confined already, it reads the arguments the root part had and
+/// serves with what it was given.
+fn serving(begun: split::Begun) -> ExitCode {
+    use clap::{CommandFactory, FromArgMatches};
+    let told = split::told().expect("what it was told is kept before this");
+    init::FIRST.store(told.first, std::sync::atomic::Ordering::Relaxed);
+    // (On a thread of its own, as `main` reads them.)
+    let read = || {
+        let matched = Args::command()
+            .args_override_self(told.first)
+            .try_get_matches_from(&told.words);
+        matched
+            .and_then(|matched| Args::from_arg_matches(&matched))
+            .map_err(|e| e.to_string())
+    };
+    let args = std::thread::spawn(read).join();
+    let done = args
+        .map_err(|_| "reading the arguments: it panicked".to_string())
+        .and_then(|args| args)
+        .and_then(|args| serve_apart(args, told, begun));
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("kithd: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve_apart(mut args: Args, told: &'static split::Told, begun: split::Begun) -> Result<(), String> {
+    policy::set(policy::read(args.node_policy.as_deref(), told.first)?);
+    policy::told_cut(told.cut);
+    root_part::serving(begun.lanes)?;
+    root_part::set_state(told.state.clone());
+    pods::set_range(args.pod_range);
+    let services = told.services.as_deref().map(str::parse).transpose();
+    pods::set_service_range(services.map_err(|e| format!("the Services' range: {e}"))?);
+    // (The file `membership` asks is not in this process's `/proc`. Only a node that has no name yet
+    // takes it: one that has is asked whether it is another's.)
+    if args.name.is_none() && !told.state.join("pki").join("name").exists() {
+        let hostname = std::fs::read_to_string(split::proc("sys/kernel/hostname")).unwrap_or_default();
+        args.name = Some(hostname.trim().to_ascii_lowercase());
+    }
+    // (A client of TLS, as the image store made on the root part's side has it.)
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let runtime = match &told.no_runtime {
+        Some(why) => Err(why.clone()),
+        None => Ok(root_part::Engine {
+            images: kith_runtime::ImageStore::at(told.state.join("runtime")),
+            here: None,
+        }),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("starting: {e}"))?;
+    let opened = Opened {
+        socket: std::path::PathBuf::new(),
+        state: told.state.clone(),
+        runtime,
+        dmem: told.dmem,
+        sealed: None,
+        early: None,
+        first_process: told.first,
+        follows_lease: told.follows_lease,
+        admin: Some(begun.admin),
+    };
+    serve(args, rt, opened)
 }
 
 /// Whether a range that clashes with an address of this node ends the start: one an operator
@@ -705,7 +797,8 @@ async fn membership(
     // So is one with a mesh that joined over the LAN: it is called there once the mesh is up, and
     // still on the LAN (an IPv6 socket takes both, unless the machine's `bindv6only` says not).
     let roams = args.roaming || mesh::first_peers(&dir.join("mesh.key")).exists();
-    let takes_both = || std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only").is_ok_and(|on| on.trim() == "0");
+    let takes_both =
+        || std::fs::read_to_string(split::proc("sys/net/ipv6/bindv6only")).is_ok_and(|on| on.trim() == "0");
     let anywhere: std::net::IpAddr = if roams || args.mesh.is_some() && takes_both() {
         std::net::Ipv6Addr::UNSPECIFIED.into()
     } else {
@@ -719,7 +812,7 @@ async fn membership(
     {
         return Err(why);
     }
-    let tcp = tokio::net::TcpListener::bind(listen).await;
+    let tcp = split::tcp(listen);
     let tcp = tcp.map_err(|e| format!("listening on {listen}: {e}"))?;
     if let Some((me, ca)) = known {
         if args.join.is_some() {
@@ -1014,18 +1107,40 @@ fn strip_node_keys(kept: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Tied lives: the root part's `serve` ends (it returns, or panics) and kithd ends with it, by
-/// `exit(1)`, for the keeper to start both parts again; the containers go on and are adopted.
+/// Tied lives: one part has ended, and `serve`, what was still to be said or done, ends (it returns, or
+/// panics): kithd ends, by `exit(1)`, for the keeper to start both parts again; the containers go on
+/// and are adopted.
 fn tied(serve: impl FnOnce(), exit: impl FnOnce(i32)) {
     let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(serve));
     eprintln!(
-        "kithd: the root part ended{}: ending, to start both parts again",
+        "kithd: ending{}, to start both parts again",
         if ended.is_err() { " in a panic" } else { "" }
     );
     exit(1);
 }
 
-fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
+/// A lock record and where it is, and the key it was opened with and by whom.
+type Sealed = ((crypt::Record, PathBuf), (Vec<u8>, crypt::By));
+
+/// What the first half of a start (`run`: as root, before anything is served) leaves to the second
+/// ([`serve`]), which may be another process ([`split`]).
+struct Opened {
+    socket: PathBuf,
+    state: PathBuf,
+    runtime: Result<root_part::Engine, String>,
+    dmem: bool,
+    /// An encrypted state's.
+    sealed: Option<Sealed>,
+    /// The signals that stop kithd, where they were heard from the start.
+    early: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+    first_process: bool,
+    /// The node's address is its DHCP lease's, and none it was told.
+    follows_lease: bool,
+    /// The admin socket, where it was bound already.
+    admin: Option<std::os::unix::net::UnixListener>,
+}
+
+fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let first_process = boot.is_some();
     let follows_lease = boot.as_ref().is_some_and(init::Boot::uses_dhcp) && args.advertise.is_none();
     if let Some(why) = people_refusal(&args, nix::unistd::getuid().is_root()) {
@@ -1169,6 +1284,8 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             .create(dir)
             .map_err(|e| fail("creating the socket directory", &e))?;
     }
+    // (Before its mode is set: one started beside a kithd that runs split takes nothing from it.)
+    split::alone(&state)?;
     // Owner-only: container logs and bundles under it carry Secret values.
     std::fs::create_dir_all(&state)
         .and_then(|()| std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)))
@@ -1179,6 +1296,19 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .map_err(|e| fail("resolving the state directory", &e))?;
     // The root part's own word for where a mount may be (`root_part::check_create`).
     root_part::set_state(state.clone());
+    // What a serving part of before left is looked through before anything here is read or made: a link
+    // it put where a directory was is not one of the node's. Where that cannot be done, nothing here goes
+    // on: the machine's first process says why, waits and tries again, and any other ends.
+    if nix::unistd::getuid().is_root()
+        && split::ran(&state)
+        && let Err(e) = split::settle(&state, args.split.then_some(confine::SERVING_ID))
+    {
+        let why = format!("the files of the serving part that ran on this node: {e}");
+        return match first_process {
+            true => again_later(&why, &rt),
+            false => Err(why),
+        };
+    }
     // Nobody answered and the state is ours: a socket here is a dead kithd's. Anything else is not ours to remove.
     use std::os::unix::fs::FileTypeExt;
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
@@ -1195,7 +1325,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         Ok(false) => {}
         Err(e) => eprintln!("kithd: leaving the delegated cgroup root: {e}"),
     }
-    let mut runtime = kith_runtime::Runtime::new(state.join("runtime"));
+    let runtime = kith_runtime::Runtime::new(state.join("runtime"));
     let dmem = runtime.as_ref().is_ok_and(|runtime| runtime.gives_dmem());
     if let Some(said) = runtime.as_ref().ok().and_then(|runtime| runtime.cgroup_problem()) {
         eprintln!("kithd: {said}");
@@ -1212,6 +1342,208 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             );
         }
     }
+    let opened = Opened {
+        socket,
+        state,
+        runtime: runtime.map(Into::into).map_err(|e| e.to_string()),
+        dmem,
+        sealed: sealed.zip(opened),
+        early,
+        first_process,
+        follows_lease,
+        admin: None,
+    };
+    if args.split {
+        return split_or_serve(args, rt, opened);
+    }
+    // (A state a serving part had is root's again; one that never had is left alone.)
+    if nix::unistd::getuid().is_root() {
+        split::settle(&opened.state, None).map_err(|e| format!("taking the serving part's files back: {e}"))?;
+    }
+    serve(args, rt, opened)
+}
+
+/// `--split`: the rest of kithd is a process of its own, and this one the root part, until that ends.
+/// Where the node cannot be split, or the serving part does not get as far as being confined, kithd
+/// ends and says why.
+///
+/// Only the machine's first process, which nobody could tell otherwise, goes on as one process, and
+/// says so; and only where no serving part ever ran on this state (`split::ran`). After one did, what
+/// fails may be what it left there to have the network served by root again: then it waits, says why at
+/// the console, and tries again for as long as it takes. One process again is for the operator to say,
+/// by taking `--split` away.
+fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<(), String> {
+    let first_process = opened.first_process;
+    let root = nix::unistd::getuid().is_root();
+    let ran = root && split::ran(&opened.state);
+    let whole = |why: String, opened: Opened, rt: &tokio::runtime::Runtime| -> Result<Option<Opened>, String> {
+        if root && !ran {
+            split::settle(&opened.state, None).map_err(|e| format!("taking the serving part's files back: {e}"))?;
+        }
+        match split::way_on(ran, first_process) {
+            split::Back::OneProcess => {
+                eprintln!("kithd: WARNING: --split: {why}: going on as ONE process, with root, and nothing confined");
+                Ok(Some(opened))
+            }
+            split::Back::Ends => Err(format!(
+                "--split: {why} (start it without --split to go on as one process)"
+            )),
+            split::Back::Waits => {
+                let why = format!(
+                    "--split: {why}. A serving part has run on this node, and what is in the way may be its doing: nothing is served until both parts start. Taking --split out of the node's config is what makes it one process again"
+                );
+                eprintln!("kithd: WARNING: {why}");
+                again_later(&why, rt).map(|()| None)
+            }
+        }
+    };
+    let flags = [
+        ("--people", args.people.is_some()),
+        ("--mdns", args.mdns),
+        // (The interface is taken over from the root part before the node is a member.)
+        (
+            "joining with --roaming",
+            args.roaming && !opened.state.join("pki").join("name").exists(),
+        ),
+    ];
+    let refused = match root {
+        true => split::unsplittable(&flags, &opened.state)
+            .or_else(|| split::names_unguarded(std::path::Path::new("/proc/sys/fs/protected_hardlinks"))),
+        false => Some("only a kithd that runs as root has a root part to split off".into()),
+    };
+    if let Some(why) = refused {
+        return match whole(why, opened, &rt)? {
+            Some(opened) => serve(args, rt, opened),
+            None => Ok(()),
+        };
+    }
+    let failed = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    if first_process {
+        init::reserve_for(confine::SERVING_ID);
+    }
+    let made = (|| {
+        split::begins(&opened.state)
+            .and_then(|()| split::settle(&opened.state, Some(confine::SERVING_ID)))
+            .map_err(|e| failed("giving it its files", &e))?;
+        let admin =
+            std::os::unix::net::UnixListener::bind(&opened.socket).map_err(|e| failed("binding the socket", &e))?;
+        std::fs::set_permissions(&opened.socket, std::fs::Permissions::from_mode(0o600))
+            .and_then(|()| admin.set_nonblocking(true))
+            .map_err(|e| failed("securing the socket", &e))?;
+        let told = split::Told {
+            words: GIVEN.get().cloned().unwrap_or_default(),
+            state: opened.state.clone(),
+            first: first_process,
+            follows_lease: opened.follows_lease,
+            services: pods::service_range().map(|range| range.to_string()),
+            cut: policy::was_cut(),
+            dmem: opened.dmem,
+            held: controller::storage::held_at_write(&opened.state),
+            no_runtime: opened.runtime.as_ref().err().cloned(),
+            modules: modules::status(),
+            trial: os::on_trial(),
+            lock: opened.sealed.as_ref().map(|((record, _), _)| record.id()),
+        };
+        split::start(split::Start {
+            told,
+            admin: admin.into(),
+        })
+    })();
+    let running = match made {
+        Ok(running) => running,
+        Err(why) => {
+            let _ = std::fs::remove_file(&opened.socket);
+            return match whole(format!("the serving part did not start: {why}"), opened, &rt)? {
+                Some(opened) => serve(args, rt, opened),
+                None => Ok(()),
+            };
+        }
+    };
+    eprintln!(
+        "kithd: two processes (--split): the serving part is confined, as user {}; not done on this node: {}",
+        confine::SERVING_ID,
+        split::NOT_YET
+    );
+    let (tell, told) = std::sync::mpsc::channel();
+    let runtime = opened.runtime.and_then(|engine| {
+        let mut runtime = engine.here.ok_or("this kithd has no runtime")?;
+        runtime.records = first_process.then(|| controller::UNITS.into());
+        // (The serving part opens a unit's log again for its next run, and cuts it: it is its container's user's by then.)
+        runtime.output_group = Some(confine::SERVING_ID);
+        Ok(runtime)
+    });
+    let mut pods = pods::Pods::default();
+    pods.mesh = args.mesh_interface.clone();
+    let mut rest = root_part::more::Rest::new(
+        own_ports(&args)
+            .into_iter()
+            // (One under 1024 is asked of this part by the server it is for.)
+            .filter(|(port, what)| ["API", "registry", "mesh"].contains(what) && *port >= 1024)
+            .map(|(port, _)| port)
+            .collect(),
+        args.mesh_interface.clone(),
+        tell.clone(),
+    );
+    rest.lock = opened.sealed.map(|((record, config), key)| {
+        let keys = update::keys(args.release_key.clone(), &opened.state);
+        Mutex::new(crypt::Keeper::new(record, config, key, keys))
+    });
+    let holding = root_part::Holding {
+        pods: Mutex::new(pods),
+        runtime,
+        units: Default::default(),
+        rest,
+    };
+    let over = split::attend(running, holding, told, tell, &rt, opened.early);
+    let _ = std::fs::remove_file(&opened.socket);
+    match over? {
+        split::Over::Well => Ok(()),
+        split::Over::Failed(why) => again_later(&why, &rt),
+    }
+}
+
+/// There is no serving part, for `why`: kithd ends as after a crash of the one process, for both parts
+/// to be started again. What runs goes on for the next kithd to take back, and the machine is not
+/// started again for it. Before that it waits, longer each time, by this part's own count; it comes back
+/// from here only where kithd is told to stop meanwhile.
+fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let count = std::path::Path::new("/run/kith/serving-ends");
+    // (On trial, none: a system whose serving part cannot run is not to be found good for the
+    // time its root part waits.)
+    let wait = match os::on_trial() {
+        true => std::time::Duration::ZERO,
+        false => split::rest(count, now.unwrap_or_default()),
+    };
+    if !wait.is_zero() {
+        eprintln!(
+            "kithd: {why}, and did before: both parts start again in {} s",
+            wait.as_secs()
+        );
+        // (A stop that comes meanwhile is a stop: the serving part is gone already.)
+        if rt.block_on(split::stopped_within(wait))? {
+            return Ok(());
+        }
+    }
+    tied(|| eprintln!("kithd: {why}"), |code| std::process::exit(code));
+    Err(why.to_string())
+}
+
+/// The second half of a start: the store is opened and all of the node is served, until it stops.
+fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<(), String> {
+    let Opened {
+        socket,
+        state,
+        mut runtime,
+        dmem,
+        sealed,
+        mut early,
+        first_process,
+        follows_lease,
+        admin,
+    } = opened;
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    let serving = split::serving();
     // The registry's door, and the one copy of what opens it: the runtime's, for its pulls.
     // (No door is no kithd: without one a pull of `localhost:PORT/…` would ask whatever
     // else took the port, in the clear.)
@@ -1260,6 +1592,13 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         &state,
         std::time::Duration::from_secs(args.lost_after),
     ))?;
+    if let (true, Some(cluster)) = (serving, &shared.cluster) {
+        root_part::more::done(root_part::more::More::Tell(root_part::more::Tell::Node {
+            prefix: mesh::prefix(&cluster.me.ca),
+            name: cluster.me.name.clone(),
+        }))
+        .map_err(|e| fail("telling the root part which node this is", &e))?;
+    }
     // (An exit's pods pass on to the mesh by its link alone.)
     shared.pods.lock().expect("nothing panics holding the pods").mesh = args.mesh_interface.clone();
     // (With the flag the mesh is there from the first moment; without, the Cluster's switch says: `mesh::follow`.)
@@ -1267,34 +1606,6 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     shared
         .mesh_flag
         .store(args.mesh.is_some(), std::sync::atomic::Ordering::Relaxed);
-    // The root part on the far end of a socket pair, a thread of this process for now (T-0811).
-    if args.split {
-        let end = root_part::split().map_err(|e| fail("splitting the root part", &e))?;
-        let held = shared.clone();
-        std::thread::Builder::new()
-            .name("root-part".into())
-            .spawn(move || {
-                tied(
-                    || root_part::serve_split(&held.pods, end),
-                    |code| std::process::exit(code),
-                )
-            })
-            .map_err(|e| fail("starting the root part", &e))?;
-        // The test build's way to end the root part alone (ci/vm/privilege.sh): a file of this
-        // name in the state directory, taken away and answered with the socket's end closed.
-        #[cfg(feature = "confine-probe")]
-        {
-            let file = state.join("end-root-part");
-            std::thread::spawn(move || {
-                loop {
-                    if std::fs::remove_file(&file).is_ok() {
-                        root_part::end_split();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            });
-        }
-    }
     // A viewed worker serves ingress only where its Node says so (as the join of a token for
     // an ingress worker wrote it): only then is its view sent the hosts' certificates. (Its
     // Node not in the view yet: its first view is still to come, and says.)
@@ -1316,12 +1627,22 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     let served = rt.block_on(async {
         // ponytail: bound, then made owner-only. The directory kithd creates for it is
         // already 0700; in a shared directory there is a moment in between (umask needs libc).
-        let listener = tokio::net::UnixListener::bind(&socket).map_err(|e| fail("binding the socket", &e))?;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| fail("securing the socket", &e))?;
+        // (A serving part of its own is given it bound: it is in a directory that part does not see.)
+        let listener = match admin {
+            Some(bound) => tokio::net::UnixListener::from_std(bound).map_err(|e| fail("the socket", &e))?,
+            None => {
+                let bound = tokio::net::UnixListener::bind(&socket).map_err(|e| fail("binding the socket", &e))?;
+                std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| fail("securing the socket", &e))?;
+                bound
+            }
+        };
         // (Heard before it says it serves: a first process is not sent what it does not handle.)
         let (mut term, mut int) = early.take().map_or_else(stops, Ok).unwrap();
-        eprintln!("kithd: serving {} (state in {})", socket.display(), state.display());
+        match serving {
+            true => eprintln!("kithd: serving (state in {})", state.display()),
+            false => eprintln!("kithd: serving {} (state in {})", socket.display(), state.display()),
+        }
 
         let stopping = shared.stop.subscribe();
         let watched = shared.clone();
@@ -1367,7 +1688,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             let mut advertise = args.advertise.map(|at| at.to_string());
             if first_process && advertise.is_none() && address.ip().is_unspecified() && cluster.ca.is_some() {
                 for attempt in 0..=600 {
-                    if let Some(ip) = init::address() {
+                    if let Some(ip) = split::address() {
                         advertise = Some(format!("{ip}:{}", address.port()));
                         break;
                     }
@@ -1451,7 +1772,7 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                         address.port(),
                         args.advertise,
                         &state,
-                        init::leases(),
+                        split::leases(),
                         stopping.clone(),
                     )
                     .await;
@@ -1483,24 +1804,40 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                 std::time::Duration::from_secs(args.image_grace),
                 stopping.clone(),
             );
-            let sources = sources::run(shared.clone(), state.clone(), args.local_sources, stopping.clone());
+            // (With a root part of its own, what it is not asked for yet is not begun: `split::NOT_YET`.)
+            let sources = async {
+                if !serving {
+                    sources::run(shared.clone(), state.clone(), args.local_sources, stopping.clone()).await;
+                }
+            };
             let controllers = controllers::run(shared.clone(), stopping.clone());
             let plans = update::run(shared.clone(), stopping.clone());
-            let system = update::node(
-                shared.clone(),
-                state.clone(),
-                args.release_key.clone(),
-                args.lan_releases,
-                stopping.clone(),
-            );
+            let system = async {
+                if !serving {
+                    let keys = args.release_key.clone();
+                    update::node(shared.clone(), state.clone(), keys, args.lan_releases, stopping.clone()).await;
+                }
+            };
             let key = async {
-                if let Some(((record, config), opened)) = sealed.zip(opened) {
-                    let keys = update::keys(args.release_key.clone(), &state);
-                    crypt::keep(shared.clone(), config, record, opened, keys, stopping.clone()).await;
+                let keeper = match split::told() {
+                    Some(told) => told.lock.clone().map(|id| (crypt::Side::There, id)),
+                    None => sealed.map(|((record, config), opened)| {
+                        let keys = update::keys(args.release_key.clone(), &state);
+                        let keeper = crypt::Keeper::new(record, config, opened, keys);
+                        let id = keeper.id();
+                        (crypt::Side::Here(Arc::new(Mutex::new(keeper))), id)
+                    }),
+                };
+                if let Some((side, id)) = keeper {
+                    crypt::keep(shared.clone(), side, id, stopping.clone()).await;
                 }
             };
             let hardware = devices::run(shared.clone(), stopping.clone(), dmem);
-            let seating = seats::watch(shared.clone(), stopping.clone());
+            let seating = async {
+                if !serving {
+                    seats::watch(shared.clone(), stopping.clone()).await;
+                }
+            };
             let crons = cron::run(shared.clone(), stopping.clone());
             let exits = exits::run(shared.clone(), stopping.clone());
             let people = people::run(shared.clone(), stopping.clone());
@@ -1549,6 +1886,9 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         });
         // (Its own leftovers too, with no --people: see `people::device`.)
         let device = async {
+            if serving {
+                return;
+            }
             let held = args.people.map(|_| levels::Config {
                 interface: args.mesh_interface.clone(),
                 networks: args.people_networks.clone(),
@@ -1596,28 +1936,37 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
             };
             tokio::join!(ingress, lan);
         };
-        let shares = share::run(shared.clone(), state.clone(), stopping.clone());
         let blobs = blobs::run(shared.clone(), stopping.clone());
-        let backups = backups::run(shared.clone(), state.clone(), stopping.clone());
-        let replicas = replicas::run(shared.clone(), state.clone(), stopping.clone());
         let images = images::run(shared.clone(), state.clone(), stopping.clone());
-        let encrypted = encrypted::run(shared.clone(), state.clone(), stopping.clone());
-        // The second disk's known disks, mounted once, now that the state is open.
-        let data = data_disk::boot::run(state.clone());
-        let identities = workload_identity::run(shared.clone(), stopping.clone());
+        // What is made of the Volumes and disks of this node, by its root.
+        let disks = async {
+            if serving {
+                return;
+            }
+            let shares = share::run(shared.clone(), state.clone(), stopping.clone());
+            let backups = backups::run(shared.clone(), state.clone(), stopping.clone());
+            let replicas = replicas::run(shared.clone(), state.clone(), stopping.clone());
+            let encrypted = encrypted::run(shared.clone(), state.clone(), stopping.clone());
+            // The second disk's known disks, mounted once, now that the state is open.
+            let data = data_disk::boot::run(state.clone());
+            let identities = workload_identity::run(shared.clone(), stopping.clone());
+            tokio::join!(
+                apart(shares),
+                apart(backups),
+                apart(replicas),
+                apart(encrypted),
+                apart(data),
+                apart(identities)
+            );
+        };
         let renewing = renew::run(shared.clone(), state.join("pki"), stopping.clone());
         let registry = images::serve(shared.clone(), door, stopping.clone());
         let storage = async {
             tokio::join!(
-                apart(shares),
+                apart(disks),
                 apart(blobs),
-                apart(backups),
-                apart(replicas),
                 apart(images),
                 apart(registry),
-                apart(encrypted),
-                apart(data),
-                apart(identities),
                 apart(renewing)
             )
         };
@@ -1649,7 +1998,19 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
                 clock
             );
         };
-        let house = home::run(shared.clone(), stopping.clone());
+        let house = async {
+            let home = async {
+                if !serving {
+                    home::run(shared.clone(), stopping.clone()).await;
+                }
+            };
+            // (What the store asks of this node and is not begun above with a root part of its own.)
+            let unserved = unserved::run(shared.clone(), serving, stopping.clone());
+            tokio::join!(apart(home), apart(unserved));
+        };
+        if serving {
+            tokio::spawn(split::beats());
+        }
         let (served, nodes, (), (), (), (), (), (), (), (), _) = tokio::join!(
             server,
             apart(nodes),
@@ -1666,7 +2027,9 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         let _ = shared.raft.shutdown().await;
         served.map_err(|e| fail("serving", &e)).and(nodes)
     });
-    let _ = std::fs::remove_file(&socket);
+    if !serving {
+        let _ = std::fs::remove_file(&socket);
+    }
     // (Not a plain drop: that waits for every thread `spawn_blocking` made, and a data disk that
     // never answers has one stuck in the kernel for good.)
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
@@ -1902,6 +2265,15 @@ mod tests {
         use clap::Parser;
         assert!(!super::Args::try_parse_from(["kithd"]).unwrap().split);
         assert!(super::Args::try_parse_from(["kithd", "--split"]).unwrap().split);
+        // Off again by what is written after it: a node's arguments are its config's, and then those given.
+        let said = |words: &[&str]| super::Args::try_parse_from(["kithd"].iter().chain(words)).map(|args| args.split);
+        assert_eq!(said(&["--split=false"]).ok(), Some(false));
+        assert_eq!(said(&["--split", "--mesh", "--split=false"]).ok(), Some(false));
+        assert_eq!(said(&["--split=true"]).ok(), Some(true));
+        assert!(
+            said(&["--split", "false"]).is_err(),
+            "a word after it is no value of its own"
+        );
     }
 
     /// The ports this node serves on are the ones a pod may not publish here.

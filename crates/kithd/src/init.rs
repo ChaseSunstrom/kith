@@ -136,7 +136,7 @@ pub fn address() -> Option<Ipv4Addr> {
 
 /// All live DHCP leases. The card that reaches the cluster need not
 /// have been the first to answer. Its index can change across boots.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Lease {
     pub mac: [u8; 6],
     pub ip: Ipv4Addr,
@@ -938,6 +938,57 @@ pub fn mount_state(device: &std::path::Path) {
     }
 }
 
+/// The kernel's guards of names, which it leaves off itself and every other system sets at its start: no user
+/// gives a file it may not write another name, nor has root follow a link or open a pipe or a file it left in
+/// a directory all may write. One that is set to more stays.
+fn guard_names(dir: &std::path::Path) {
+    for name in [
+        "protected_hardlinks",
+        "protected_symlinks",
+        "protected_fifos",
+        "protected_regular",
+    ] {
+        let at = dir.join(name);
+        let set = match std::fs::read_to_string(&at) {
+            Ok(is) if is.trim() == "0" => std::fs::write(&at, "1\n"),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        if let Err(e) = set {
+            eprintln!("kithd: init: {}: {e}", at.display());
+        }
+    }
+}
+
+/// What the state's file system keeps back for root (ext4: a twentieth of it) kept for the group `group` as
+/// well: the serving part of a split node writes the store as that, and a Volume that fills the disk must
+/// not stop it, as it does not stop root. Until the file system is mounted again.
+pub fn reserve_for(group: u32) {
+    use nix::sys::statfs::{EXT4_SUPER_MAGIC, statfs};
+    if !statfs(STATE).is_ok_and(|fs| fs.filesystem_type() == EXT4_SUPER_MAGIC) {
+        return;
+    }
+    let flags = MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME;
+    let option = format!("resgid={group}");
+    let done = mount(None::<&str>, STATE, None::<&str>, flags, Some(option.as_str())).map_err(|e| e.to_string());
+    // (Read back: the kernel's word for it.)
+    let is = || {
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let line = mounts.lines().rev().find(|line| line.split(' ').nth(1) == Some(STATE));
+        line.is_some_and(|line| {
+            line.split(' ')
+                .nth(3)
+                .is_some_and(|options| options.split(',').any(|has| has == option))
+        })
+    };
+    match done.and_then(|()| is().then_some(()).ok_or("it is not in its options after it".into())) {
+        Ok(()) => eprintln!("kithd: init: what {STATE} keeps back for root is the serving part's too ({option})"),
+        Err(e) => eprintln!(
+            "kithd: init: what {STATE} keeps back for root is not the serving part's ({option}: {e}): a full disk stops its store"
+        ),
+    }
+}
+
 /// What is left to do once kithd's runtime runs: the cards that ask their network for an
 /// address.
 #[derive(Default)]
@@ -965,6 +1016,17 @@ pub struct Boot {
 /// Told once this node has its state to use: at once where it is not encrypted, and where
 /// it is, when it has been opened (crypt.rs), however long the key takes to come.
 pub static STATE_OPEN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A staged daemon may still be replaced by the keeper even though the
+/// running boot entry has no counter. Delay both rollout and store format
+/// acceptance through that window. An unknown executable waits too.
+fn good_after(exe: Option<&std::path::Path>) -> std::time::Duration {
+    if exe.is_none_or(|path| path == std::path::Path::new(crate::keeper::STAGED)) {
+        crate::keeper::WINDOW.max(GOOD)
+    } else {
+        GOOD
+    }
+}
 
 /// Wait for `open`, then `wait` more. A system that cannot open the node's state is not a
 /// good one: marked good while it waited for a key, the boot loader would never go back to
@@ -1007,7 +1069,8 @@ impl Boot {
         // that). Whether the node is healthy in its cluster is the update plan's to judge
         // (T-0073).
         tokio::spawn(async move {
-            state_then(&STATE_OPEN, GOOD).await;
+            let wait = good_after(std::env::current_exe().ok().as_deref());
+            state_then(&STATE_OPEN, wait).await;
             // (An ESP that does not mount is tried again: the slot stays on trial until one reads it.)
             let settled = tokio::task::spawn_blocking(move || {
                 let every = std::time::Duration::from_secs(10);
@@ -1951,7 +2014,7 @@ const WATCHDOG: &str = "/dev/watchdog";
 /// The machine is reset this long after the last write to it (the drivers' own defaults differ),
 /// and kithd writes every `PET_EVERY`.
 const WATCHDOG_SECS: i32 = 60;
-const PET_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+pub const PET_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 /// A kithd that has not served (no beat yet) this long after it started is not petted again: a
 /// first start encrypts a disk and installs, so it is long. (ponytail: a node that waits for its
 /// key longer than this is reset; the serving runtime beats while it waits, so it does not.)
@@ -1964,7 +2027,7 @@ static BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 
 /// Is the watchdog to be petted, `since_start` after kithd began and `since_beat` after the last
 /// beat of its runtime (None: it has not beaten yet)?
-fn alive(since_start: std::time::Duration, since_beat: Option<std::time::Duration>) -> bool {
+pub fn alive(since_start: std::time::Duration, since_beat: Option<std::time::Duration>) -> bool {
     since_beat.map_or(since_start <= BOOT_DEADLINE, |beat| beat <= STALE)
 }
 
@@ -2134,6 +2197,7 @@ pub(crate) fn held_by_hand(state: &std::path::Path) -> Option<crate::crypt::Reco
 pub fn early(again: bool) -> Boot {
     // (Before anything that can hang: the disk checks and the encryption below.)
     arm_watchdog();
+    guard_names(std::path::Path::new("/proc/sys/fs"));
     // Drivers first (a started-again kithd finds them loaded, and only listens again).
     crate::modules::start();
     // (Before anything is read from the root's disk: see `check_boot_disk`.)
@@ -2431,6 +2495,26 @@ mod tests {
         // Serving: petted while the beat is fresh, however long ago kithd started.
         assert!(alive(BOOT_DEADLINE * 2, Some(D::from_secs(10))));
         assert!(!alive(BOOT_DEADLINE * 2, Some(STALE + D::from_secs(1))));
+    }
+
+    #[test]
+    fn init_guards_names_where_the_kernel_does_not_and_leaves_what_is_set() {
+        let dir = crate::scratch::Scratch::new("kithd-guard-names");
+        let is = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap().trim().to_string();
+        for (name, value) in [
+            ("protected_hardlinks", "0\n"),
+            ("protected_symlinks", "1\n"),
+            ("protected_regular", "2\n"),
+        ] {
+            std::fs::write(dir.join(name), value).unwrap();
+        }
+        guard_names(&dir);
+        assert_eq!(
+            ["protected_hardlinks", "protected_symlinks", "protected_regular"].map(is),
+            ["1", "1", "2"]
+        );
+        // (A kernel that has one of them not is no error, and gets no file.)
+        assert!(!dir.join("protected_fifos").exists());
     }
 
     #[test]
@@ -3276,6 +3360,14 @@ mod tests {
         assert_eq!(vetted(config.clone(), Some(&both)), (config, Vec::new()));
         let none = words("--claim t --listen x");
         assert_eq!(vetted(none.clone(), None), (none, Vec::new()));
+    }
+
+    #[test]
+    fn slot_trial_covers_the_keepers_entire_rollback_window() {
+        let delay = |path| good_after(Some(std::path::Path::new(path)));
+        assert_eq!(delay("/sbin/init"), GOOD);
+        assert!(delay(crate::keeper::STAGED) >= crate::keeper::WINDOW);
+        assert!(good_after(None) >= crate::keeper::WINDOW);
     }
 
     /// A slot on trial is good only once the node has its state: however long it waits

@@ -314,6 +314,14 @@ not hold (DNS over HTTPS around the filter, bandwidth, IPv6 to the internet, a c
 configuration until it is deleted) is in [SECURITY.md](../../SECURITY.md) ("A person's device").
 `sh ci/vm.sh --test access` drives it with two phones in virtual machines: a Service reached, a
 level narrowed and a peer removed with a connection open, and an Exit's level leaving by it.
+### Store backups
+
+A [voter backup](os.md#back-up-a-running-voter) contains Secrets and access
+history. Over TLS, use a personal certificate and the admin signing key
+even when signing is open. The signature covers the specific voter's name
+and the public recipient key supplied on the command line. No Role alone
+grants this read. Keep the recipient private key off the cluster.
+
 ## Signed writes: `spec.signing: required` and `open`
 
 `spec.signing` on the Cluster is `open` (the default) or `required`. Under `open` a write the
@@ -384,14 +392,7 @@ pod may publish: none unless listed, none under `hardened`). `no-` before a word
 are read left to right. On kith OS they go at the end of what the config partition says (` --
 --node-policy hardened`); elsewhere `KITH_NODE_POLICY` does too.
 
-`kithd --split` (or `KITH_SPLIT`, off by default) puts what needs root behind a typed request list
-and a socket, and holds the part that reads the network to a confinement of its own: its state
-directory alone in its mount namespace, a user that is not root, no capability, `no_new_privs` and
-a system call filter. It is not complete:
-until the two parts are processes the confinement is built and tested but not applied, and a node
-that runs `--split` has the socket and no more. Even applied, the serving part shares the node's
-network namespace (the host's loopback and abstract `AF_UNIX` sockets stay reachable).
-`docs/adr-privilege.md` says what is done.
+`kithd --split` runs the part that reads the network without root: see [kithd as two processes](#kithd-as-two-processes).
 
 A NodeWorkload (DaemonSet) gets a copy on each matching node whose policy allows its template.
 Its containers keep the node's users, so the scheduler skips `hardened` nodes unless you turn
@@ -410,3 +411,81 @@ an exec can hold `SYS_MODULE`, `SYS_ADMIN`, `SYS_PTRACE` or any other capability
 container's own set is its spec's. Not covered: kithd's own threads, root tracing root's
 processes or writing `/proc/sys` (`docs/adr-privilege.md`). What this is and is not a defence
 against: [SECURITY.md](../../SECURITY.md).
+
+### kithd as two processes
+
+**This is experimental**: it has not run on a node that is in use yet. Try it on one you can do
+without, and only with a version whose own test of it has passed: `sh ci/vm.sh --test privilege`, from the
+source of the version you install, runs a node with the flag in a virtual machine.
+
+**A node that has the flag already becomes two processes with this update.** Before, the flag gave kithd
+one process that asked itself. Take it away before you update, unless you want what is described here.
+
+`kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
+you start keeps root and does only what is on a typed list. It starts the other, which does all that
+reads the network (the API, DNS, ingress, the store) as user 4100, with no capability, a system call
+filter, and a view of the node's files that has the state directory and no other disk. Give the node's
+policy above with it: `kithd --split --node-policy hardened`. A hole in the second process is then the
+cluster's store and not root on the node. Without the policy it is one request from root, for the store
+may ask for a container that is.
+
+To try it on a node, start its kithd again with the flag. On kith OS it goes where `--node-policy`
+does, and the machine starts again. **Turning the flag on or off restarts the node's containers** (on
+kith OS with the machine, elsewhere with kithd, as at any start of it there); what they keep in Volumes
+stays. The log says `two processes (--split): the serving part is confined`.
+
+**To go back**, start kithd without the flag, or with `--split=false` after it. The files of the
+state directory that were given to user 4100 are root's again; nothing else differs.
+
+**Before you put an older kithd on the node**, take the flag away and start this one once without it.
+An older one does not take the files back, one from before the flag refuses to start with it, and the
+one just before this refuses `--split=false`.
+
+**The kernel has to keep users from naming files that are not theirs**: `fs.protected_hardlinks` has to
+be 1, and kithd does not split where it is not. kith OS and most distributions set it. Where it is 0:
+`sysctl -w fs.protected_hardlinks=1`, and the same setting in a file of `/etc/sysctl.d` for the next start.
+
+**A directory in the state directory that is a link does not work with it** (`volumes` on another disk,
+say): kithd says which it is and does not start. Mount the other place there instead:
+`mount --bind /mnt/big/volumes /var/lib/kith/volumes`, and a line in `/etc/fstab`.
+
+**After a restore of the state directory by hand, or a time with an older kithd**, start kithd once without
+the flag, and then with it. What root wrote there meanwhile stays root's else: the log says so of each file,
+and the node does not serve.
+
+**Keep no snapshot of `pki` made of hard links on the same disk** (`cp -al`, `rsync --link-dest`): the
+first start with the flag makes a key that has a second name a file of its own, and a later one does not
+take it, says so, and the node is not in the mesh. A copy that root made in its place is taken again.
+
+A node started with `--split` does not do these yet:
+
+| What | What you see |
+|---|---|
+| `--people`, `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
+| exits, seats, VMs, a Workload's Identity, a Volume another node shares | the Workload says so |
+| a Volume's files read or written by `kith`, `kith run`, netboot, encrypting a node that runs, adding a FIDO2 key | the command says so |
+| giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |
+| backups of a Volume on the node | the Backup's `status.message` says so |
+| git Sources, while the node leads the cluster | the Source is in `error`, and says so |
+| updates of kith OS (start the node without the flag to update it) | the UpdatePlan has the node as failed at once, with the reason |
+| the house's address, while the node leads the cluster | the log says so; no other node has it meanwhile |
+
+Where kithd does not split, or the second process does not start, it ends and says why. On kith OS
+nothing else would start the machine's kithd. There a node that was never split goes on as one process,
+with a warning in its log. One that was waits, says why at its console and tries again, for as long as it
+takes: what is in the way may be what somebody who took the second process left there to have root on the
+network again. Taking the flag out of the node's config is what makes it one process.
+
+If either process ends, the other does, and what started kithd (systemd, or kith OS) starts both again.
+**On kith OS containers go on running through that. On any other system they are started again**, as when
+kithd is started again there without the flag. When the second process keeps failing, the first waits
+longer each time before it ends, up to 10 minutes, and says so. One that does not say for 5 minutes that
+it runs is ended the same way.
+
+An ext4 file system keeps a twentieth of itself back for root, and one process goes on writing the store
+from it when a Volume has filled the disk. On kith OS that is the second process's too. Elsewhere give it
+to its group, once: `tune2fs -g 4100 /dev/DISK`, or `resgid=4100` in the mount options.
+
+The second process is still on the node's network: it reaches what listens on the machine's
+loopback, and abstract `AF_UNIX` sockets. What is done and what is not is in
+[docs/adr-privilege.md](../adr-privilege.md).

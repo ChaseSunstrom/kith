@@ -256,8 +256,18 @@ export function pullText(pull) {
   return `pulling ${pull.layers} of ${pull.layersTotal} layers, ${show(pull.bytes)} of ${show(pull.bytesTotal)} ${unit}`;
 }
 
+export function unconfirmed(resource) {
+  return resource.kind === 'Node' && resource.status?.accessUnconfirmed === true;
+}
+
 /** A resource's status in a few words, as `kith get` says it. */
 export function summary(resource) {
+  const line = statusLine(resource);
+  if (!unconfirmed(resource)) return line;
+  return (line ? line + ', ' : '') + 'node reports unconfirmed access';
+}
+
+function statusLine(resource) {
   const status = resource.status;
   if (!status || typeof status !== 'object') return '';
   if (Number.isInteger(status.ready) && Number.isInteger(status.replicas)) {
@@ -280,6 +290,7 @@ export function health(resource) {
   if (!status || typeof status !== 'object') return 'none';
   const state = String(status.state ?? status.controller?.state ?? '');
   if (/error|fail|refused|unreachable/.test(state)) return 'bad';
+  if (unconfirmed(resource)) return 'wait';
   if (Number.isInteger(status.ready) && Number.isInteger(status.replicas)) {
     return status.ready >= status.replicas ? 'ok' : 'wait';
   }

@@ -550,7 +550,7 @@ Only the newest version is fixed. There are no security releases of older ones.
   the mount of an encrypted Volume), and a share, a backup, a replica, the volume files, an
   image and the controller's check read and write its contents through that held
   descriptor. A container's start works from the held descriptor too: the controller hands
-  it to the runtime (over the socket, in `--split`), which as root mounts, gives and binds
+  it to the runtime (with `--split` the root part opens it itself), which as root mounts, gives and binds
   the volume from it and never names the path again, so swapping the directory for a link
   after it is opened gets no bind or chown of what the link points at; the chown does not
   follow a link and leaves a file with another hard link alone (the start logs how many
@@ -634,20 +634,43 @@ The nested kithd shares the node's network, so its registry port meets the node'
 
 ## What splitting kithd in two would and would not change
 
-Design in `docs/adr-privilege.md` (T-0334). Built today: the node's own policy and the
-typed request list's seam (`crates/kithd/src/root_part.rs`, for listeners, pods and the mesh), in one
-process. There is no second process yet, so everything below is what the split is for,
-not what a node has. **No part of a live node is confined today.** The confinement the serving part
-will take is built (T-0811, `crates/kithd/src/confine.rs`: its own mount namespace holding only its
-state directory, no exec, with a `/proc` that shows its own process alone; a user and group that are
-not 0, no capability in any set, `no_new_privs`, a seccomp allow-list last) and held to what it says
-by a probe, `kithd confine-probe`, in a test build that no release has (`sh ci/vm.sh --test privilege`),
-and not applied to the serving part, which is a thread of the root part's process; `--split` is off by
-default, and until the two are processes a node has none of it. What stays open when it is applied: the
-serving part shares the node's network namespace, so it reaches the host's loopback and every abstract
-`AF_UNIX` socket (a `CLONE_NEWNET` after its listeners are open would close that if it makes no outbound
-connection; not done). The filter can be left out alone (`--no-filter`, on the probe only today, for
-a call the list lacks); without it a hole in the serving part has every system call its user may make.
+**A node has this only where it is started with `kithd --split`, which is off by default; without the
+flag kithd is one process with root, and nothing of it is confined.** The design, and what is built of
+it, is `docs/adr-privilege.md`; what a node does not do with the flag is in the
+[access guide](docs/guide/access.md#kithd-as-two-processes). It is experimental until it has run on a
+node in use, and nobody should turn it on with a version whose own test of it has not passed
+(`sh ci/vm.sh --test privilege`). A node that had the flag before becomes two processes with this update.
+
+With it the part that reads the network is a process of its own (`crates/kithd/src/split.rs`), confined
+before it reads an argument or opens a listener (`confine.rs`): a mount namespace with the state
+directory (no exec) and, read only, `/etc`, `/usr`, `/nix`, `/dev`, `/sys` and seven files of the node's
+`/proc`; a PID namespace and a `/proc` that shows its own process alone; user and group 4100, no
+capability in any set, `no_new_privs`, and a seccomp allow-list last, under which it makes threads and no
+process. Where a step of it fails nothing is served by it. It ends with the part that has root, and that
+part ends whatever is left of it before it looks at its files again. What stays open:
+
+- **At the default node policy a hole in it is one request from root**: the store may ask for a container
+  that is. `--node-policy hardened` is what makes the split a boundary.
+- It shares the node's network namespace, so it reaches the host's loopback and every abstract `AF_UNIX`
+  socket (it makes connections of its own, so a `CLONE_NEWNET` is not simply added).
+- It reads what of `/etc` and of the state directory is not root's alone, and the logs it writes. The
+  Volumes, the containers' own files, the release keys, the mesh's key and the state's key are root's,
+  in directories it cannot enter or in files it can neither read nor write. A file under a name of root's
+  counts as root's only where nobody else can have written it (`split::read_own`). That needs
+  `fs.protected_hardlinks=1`: with 0, the kernel's own default, any user may give a file of root's another
+  name, under which it is read for a key or outlives root's removal of it. kith OS sets it, and kithd does
+  not split where it is not 1. The next key of the mesh is in no file but
+  for its public half, and a file of root's found among the
+  serving part's own is not handed over.
+- On kith OS a node that was never split goes on as one process with root where it cannot be split, with a
+  warning in its log and nothing else. Once a serving part has run on a node, it never does so by itself:
+  what is in the way may be what somebody who took that part left there. It then serves nothing, says why
+  at the console and tries again, until `--split` is taken out of its config. So a serving part that was
+  taken can keep its node from serving, which it can do anyway.
+- Which Workload a device was granted to is the serving part's word: the root part checks that the device
+  is of a class the node hands out, and not whose it is.
+- User 4100 is one a container that keeps the node's users could be given: the root part refuses a unit
+  that says it, or whose image says it by number. An image that says it by a name of its own is not found.
 
 **What the split does not change.** The part that reads the network still reads the
 store: every Secret of every namespace, and on a node that holds it the cluster's CA key.
@@ -674,7 +697,8 @@ holds whoever asks.
 
 **A hole in the root part** is the node, as kithd is today: its disks, its kernel, every
 container. The root part reads little (typed requests of at most 256 KiB, no unknown
-field, no async runtime, no network but the DHCP client's socket), so the bytes it parses
+field, no network but the DHCP client's socket and, before the split, what opens an
+encrypted state), so the bytes it parses
 are few; that is the whole of what the split buys it, and a request it accepts is still
 done as root.
 
@@ -1122,9 +1146,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     read, so such a signature was not shown to be in any log;
   - an attestation (an in-toto statement of another kind) is never taken as a signature.
 - **A node's WireGuard key is replaced on its own Node's word, and never leaves it with no key.**
-  `spec.mesh.rotate` (a name; nothing rotates by itself or on a timer) makes the node write a
-  new key beside the old (`mesh.next`, mode 0600, written whole and synced, then renamed: half a
-  key file is never there) and say its public half. Each peer it reaches holds that key as a
+  `spec.mesh.rotate` (a name; nothing rotates by itself or on a timer) makes the node make a
+  new key, in memory alone until it is written over the old one (mode 0600, whole and synced, then
+  renamed: half a key file is never there), and say its public half. Each peer it reaches holds that key as a
   standby peer with no addresses until a handshake on it, so a key nobody holds is no route for
   anyone's traffic. The node switches its interface only when every such peer has said it holds
   the new key, and writes it over the old one only when every one has shaken hands since the
@@ -1155,7 +1179,18 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     passed to the leader for an Identity) is refused unsigned, naming the node that passed
     it, and written in the audit log; the local socket unsigned is the node itself, which
     reads, and writes nothing. Over TLS, an Identity can carry the admin's signature
-    on apply, delete, rollback and restore. Format 10 adds drain and undrain.
+    on apply, delete, rollback, restore and direct voter backup. Format 10 adds
+    drain and undrain. A store backup contains Secrets and wrapped keys.
+    A personal certificate and the admin signature are both required over
+    TLS even on an open cluster. The signature binds the voter in the path
+    and the recipient public key in the body. A worker, relay or different
+    voter cannot provide the copy. The voter encrypts it in memory to that
+    recipient and requires a successful audit write before responding.
+    A sealed box alone cannot identify its sender. Keep the SHA-256 received
+    through the trusted connection separately and supply it at verification.
+    Verification writes plaintext into a private temporary directory on the
+    admin's computer. Use encrypted temporary storage and protect the private
+    key and any earlier copies after revoking access.
     The drain signature covers the operation, Node name, spec revision and
     creation entry. A change of spec or a replacement invalidates the request.
     Its body is empty. Whoever holds the admin passphrase and any Identity's certificate
@@ -1808,7 +1843,14 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   wrap it under a new recovery key or passphrase. So whoever is root on the node, reads
   its RAM, or finds a hole that reads kithd's memory has the key. The copies kithd
   makes on the way to the TPM are not wiped after use, because the one it keeps is
-  there anyway; a kithd that does not hold the key is a design not built yet (T-0609).
+  there anyway. **With `kithd --split` (off by default) the key and the lock record's
+  secret are in the root part alone** (T-0609), and in none of its answers: a hole that
+  reads the memory of the part that serves the network has neither. What such a hole
+  can still have done, as the NodeKey in the cluster's store can: the node locked, its
+  recovery key, passphrase or PIN replaced by another (which opens nothing without the
+  disk), and, only where the node's own policy has `wipe`, its record erased or its
+  duress codes changed. A passphrase, a PIN and a new recovery key pass through that
+  part, and its memory of them is not wiped.
 - **The offline unlock gives up that the key is not on the machine.** A node that
   opens its encrypted state with no node in reach has its key on its own disk again:
   sealed to its TPM (above), or, with `kith node passphrase` (off unless one is given),
@@ -1876,8 +1918,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   start for one an earlier version kept; a file that is not a store is left as it is
   and said on standard error), but a disk that took no write, or a copy or backup of
   that file from before, has what it had; a backup or a copy of a
-  control node's state taken before (kith's own backups are of Volumes and hold no
-  store), a worker's `view.json` (a worker is sent its own NodeKey) until the worker
+  control node's state taken before. **An encrypted store backup retains
+  wrapped keys forgotten after the copy was made.** Protect those copies and
+  the recipient private key. Volume backups do not contain the store. Other
+  places that can retain a wrapped key include a worker's `view.json` (a worker is sent its own NodeKey) until the worker
   hears of the change, and on a control node's disk the freed pages of the log file and
   the blocks of the snapshot it replaced, until something writes over them. Whoever
   reads those finds the node's key, wrapped under the secret that was on the erased
@@ -1909,8 +1953,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   answer lost on its way leaves a key nobody saw, the old one opening no more and
   `recoverySeen` saying yes (the command says so when it fails: run it again). Where
   the node sees that whoever asked is gone, it puts the old key back; if that write
-  fails, the new one stays, seen by nobody. It
-  goes from the node that made it to the node that was asked over the cluster's TLS
+  fails, the new one stays, seen by nobody. **On a node whose policy has `wipe` off the key
+  somebody has is not replaced by the cluster's word**: both open its state until the new one
+  is typed at its console once, for a new key and then a lock would else be a wipe by
+  another name. It goes from the node that made it to the node that was asked over the cluster's TLS
   and is kept by neither; a control node that is taken can ask any node for one in
   an admin's name, as it can set a passphrase.
   **The cluster's code forgets; it does not erase the others.** Typed at one node, it

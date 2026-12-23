@@ -3825,3 +3825,74 @@ fn continuity_requires_an_available_cut_and_survives_a_restart() {
         assert!(difference.contains("cut") && !difference.contains("second"));
     });
 }
+
+#[test]
+fn voter_copy_replays_only_a_contiguous_committed_suffix() {
+    use openraft::storage::{RaftLogStorage, RaftStateMachine};
+    use openraft::{BasicNode, CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    let apply = |name| {
+        EntryPayload::Normal(Command::Apply {
+            resources: vec![config(name, "kept")],
+            at: 1,
+        })
+    };
+    let members = std::collections::BTreeMap::from([(1, BasicNode::default())]);
+    let entries: Vec<_> = [
+        EntryPayload::Membership(Membership::new(vec![[1].into()], members)),
+        apply("saved"),
+        apply("after"),
+        EntryPayload::Normal(Command::Mark),
+        apply("uncommitted"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, payload)| Entry::<TypeConfig> {
+        log_id: LogId::new(CommittedLeaderId::new((i > 0).into(), (i > 0).into()), i as u64),
+        payload,
+    })
+    .collect();
+    block(async {
+        let (scratch, mut log, mut machine) = Builder.build().await.unwrap();
+        log.put(entries.clone()).unwrap();
+        machine.apply(entries[..2].to_vec()).await.unwrap();
+        let state = machine.state.lock().unwrap().clone();
+        let backup = |log: &Log, voter, limit| {
+            let mut bytes = Vec::new();
+            let through = log.backup(state.clone(), voter, &mut bytes, limit)?;
+            Ok::<_, crate::BackupError>((through, bytes))
+        };
+        assert!(backup(&log, 1, 8192).is_err());
+        log.save_committed(Some(entries[3].log_id)).await.unwrap();
+        assert!(backup(&log, 2, 8192).is_err());
+        assert_eq!(backup(&log, 1, 16), Err(crate::BackupError::TooLarge));
+        let (through, bytes) = backup(&log, 1, 8192).unwrap();
+        assert_eq!(through, 3);
+        assert!(!scratch.0.join("snapshot.json").exists());
+        assert!(!String::from_utf8_lossy(&bytes).contains("uncommitted"));
+        assert_eq!(backup(&log, 1, bytes.len() - 1), Err(crate::BackupError::TooLarge));
+        assert_eq!(backup(&log, 1, bytes.len()).unwrap().1, bytes);
+        let copy = Scratch::new();
+        let check = crate::verify_copy(&bytes, 1, &copy.0, any()).await.unwrap();
+        assert_eq!((check.format, check.index, check.resources, check.voters), (2, 3, 2, 1));
+        assert!(crate::verify_copy(&bytes, 1, &copy.0, any()).await.is_err());
+        assert!(crate::verify_copy(&bytes, 2, &Scratch::new().0, any()).await.is_err());
+        assert!(
+            crate::verify_copy(&bytes[..bytes.len() - 2], 1, &Scratch::new().0, any())
+                .await
+                .is_err()
+        );
+        let copy_state = Machine::open(&copy.0, Arc::new(|_| {}), any()).unwrap();
+        machine.apply(entries[2..=3].to_vec()).await.unwrap();
+        assert_eq!(
+            machine.state.lock().unwrap().store,
+            copy_state.state.lock().unwrap().store
+        );
+        let mut other = entries[3].log_id;
+        other.leader_id = CommittedLeaderId::new(2, 1);
+        log.save_committed(Some(other)).await.unwrap();
+        assert!(backup(&log, 1, 8192).is_err());
+        log.save_committed(Some(entries[3].log_id)).await.unwrap();
+        log.purge(entries[2].log_id).await.unwrap();
+        assert_eq!(backup(&log, 1, 8192), Err(crate::BackupError::Unavailable));
+    });
+}

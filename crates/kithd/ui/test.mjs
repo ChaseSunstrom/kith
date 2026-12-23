@@ -634,6 +634,15 @@ const missingEndpoint = async () => { throw Object.assign(new Error('not found')
   part.show(false);
 }
 
+// The name and the warning are separate. A remote machine supplies no display text.
+const accessReport = (accessUnconfirmed) => ({ kind: 'Node', status: { state: 'ready', address: 'local', accessUnconfirmed } });
+assert.equal(summary(accessReport(true)), 'ready at local, node reports unconfirmed access');
+assert.equal(summary(accessReport(false)), 'ready at local');
+assert.equal(summary(accessReport('untrusted')), 'ready at local');
+assert.equal(summary({ ...accessReport(true), kind: 'Service' }), 'ready at local');
+assert.equal(health(accessReport(true)), 'wait');
+assert.equal(health({ kind: 'Node', status: { state: 'unreachable', accessUnconfirmed: true } }), 'bad');
+
 if (!process.argv[2]) {
   console.log('qr, the Add a peer dialog and the dashboard: ok');
   process.exit(0);

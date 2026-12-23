@@ -4,9 +4,9 @@
 //!
 //! The leader decides who goes next ([`step`], in the plan's status: `nodes.NAME` is
 //! `updating`, `done` or `failed`). A node that finds itself `updating` fetches the file,
-//! checks the signature, writes its other slot (`os`) and restarts; every kith OS node
-//! says in its Node's status what it runs (`os.version`, `os.slot`) and, when an update
-//! did not take, which (`os.failed`, `os.why`). A node that fails pauses the plan: it is
+//! checks the signature, writes its other slot and restarts. Each node reports its
+//! slot and version. During a trial it marks `os.version` and sets `os.trialVersion`.
+//! If an update fails it reports `os.failed` and `os.why`. The plan pauses when a node is
 //! back on the system it had, and nobody else is sent the release that did that.
 //!
 //! A plan paused that way stays so until its release is changed (signed anew, another
@@ -26,13 +26,19 @@ use tokio::sync::watch;
 /// failed: it is not coming back by itself.
 const PATIENCE: u64 = 15 * 60;
 
+fn slot_timeout(name: &str, target: &str) -> String {
+    format!("{name} did not confirm a good boot slot for {target} within {PATIENCE} seconds")
+}
+
 /// What the leader knows of a node when it decides.
 #[derive(Debug, Clone, Default)]
 pub struct Node {
     pub name: String,
     pub labels: BTreeMap<String, String>,
-    /// The kith OS version it runs; `None` for a node that is not kith OS.
+    /// Only a version whose slot has been accepted counts as an arrival.
     pub version: Option<String>,
+    /// The node can answer requests but firmware might still roll it back.
+    pub trial: bool,
     /// The version it tried and did not come up as, and why.
     pub failed: Option<(String, String)>,
     pub voter: bool,
@@ -71,6 +77,10 @@ pub struct Decided {
 /// What the plan holds on nodes besides their cordon, and what it said of them.
 #[derive(Default)]
 struct Held {
+    /// A late acceptance cannot restart a rollout stopped at its trial deadline.
+    slot_timeout: Option<String>,
+    /// Only one voter goes at a time. Its trial starts after the download.
+    trial_since: Option<(String, u64)>,
     /// Nodes it put the drain on (not one an operator had put there).
     drained: Vec<String>,
     /// Nodes let go of before their drain ended, and why, until each is done.
@@ -150,6 +160,9 @@ fn settle_unselected(
         .filter(|node| !targets.iter().any(|selected| selected.name == node.name))
         .collect();
     for node in unselected {
+        if node.voter && node.trial {
+            continue;
+        }
         let failed = node.failed.as_ref().filter(|(version, _)| version == target);
         let late = since
             .get(&node.name)
@@ -207,7 +220,7 @@ fn put_back_lost_cordons(
 ) {
     let lost: Vec<String> = states
         .iter()
-        .filter(|(name, state)| (*state == "draining" || *state == "updating") && cordoned.contains(*name))
+        .filter(|(name, _)| cordoned.contains(*name))
         .filter(|(name, _)| {
             nodes
                 .iter()
@@ -274,10 +287,10 @@ fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node], n
             // yet said so: it goes no more. An update past its patience on a node that is up is
             // one its plan gave up on: `failed` in its own plan, it holds no other back. Down,
             // a node still does.)
-            let arrived = node.up && node.version.as_deref() == target;
+            let arrived = node.up && !node.trial && node.version.as_deref() == target;
             let since = status["since"][name].as_u64();
             let late = updating && node.up && since.is_some_and(|at| now.saturating_sub(at) > PATIENCE);
-            if !arrived && !late {
+            if node.trial || (!arrived && !late) {
                 going.insert(name.clone());
             }
         }
@@ -285,17 +298,61 @@ fn voters_going<'a>(plans: impl Iterator<Item = &'a Resource>, nodes: &[Node], n
     going
 }
 
+fn release_id(release: &Resource) -> String {
+    format!("{}@{}", release.metadata.name, release.metadata.revision.unwrap_or(0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Gone,
+    Wait,
+    Ready,
+}
+
+/// Stay in the same attempt until it can restart or its turn is gone.
+/// Returning to the reporting loop too soon would interpret the staged
+/// image as a failed boot. Check the turn again after committing the marker.
+async fn commit_restart(
+    mut turn: impl FnMut() -> Turn,
+    mut publish: impl AsyncFnMut() -> Result<(), String>,
+    retry: Duration,
+) -> bool {
+    let mut published = false;
+    let mut last = String::new();
+    loop {
+        let why = match turn() {
+            Turn::Gone => return false,
+            Turn::Wait => "another voting node is on trial".to_string(),
+            Turn::Ready if published => return true,
+            Turn::Ready => match publish().await {
+                Ok(()) => {
+                    published = true;
+                    continue;
+                }
+                Err(e) => format!("recording the restart: {e}"),
+            },
+        };
+        if last != why {
+            eprintln!("kithd: waiting before restart: {why}, retrying every {retry:?}");
+            last = why;
+        }
+        tokio::time::sleep(retry).await;
+    }
+}
+
 /// Whether node `name` is still the turn of a plan: the plan says `updating` for it, and the plan's
 /// selector holds for its labels. Read again just before the node restarts (`node`), since the
 /// turn was taken before a fetch that takes a while.
-fn still_its_turn(shared: &Shared, name: &str) -> bool {
+fn still_its_turn(shared: &Shared, name: &str, of: &str) -> Turn {
     let state = shared.store.lock().expect("nothing panics holding the store");
     let store = &state.store;
+    let metrics = shared.raft.metrics().borrow().clone();
+    let membership = metrics.membership_config.membership();
     let labels = store
         .get(&format!("Node/{name}"))
         .map(|node| crate::sched::labels_of(store, node))
         .unwrap_or_default();
-    store.list(Some("UpdatePlan")).any(|plan| {
+    if !store.list(Some("UpdatePlan")).any(|plan| {
         let updating = plan
             .status
             .as_ref()
@@ -305,8 +362,31 @@ fn still_its_turn(shared: &Shared, name: &str) -> bool {
                 .iter()
                 .all(|(label, value)| labels.get(label).map(String::as_str) == value.as_str())
         });
-        updating && selected
-    })
+        updating
+            && selected
+            && plan.status.as_ref().is_some_and(|s| s["of"] == of)
+            && plan.spec["release"]
+                .as_str()
+                .and_then(|release| store.get(&format!("OSRelease/{release}")))
+                .is_some_and(|release| release_id(release) == of)
+    }) {
+        return Turn::Gone;
+    }
+    if membership.voter_ids().any(|id| id == metrics.id)
+        && store.list(Some("Node")).any(|node| {
+            node.metadata.name != name
+                && node.status.as_ref().is_some_and(|s| {
+                    s["os"]["trialVersion"].is_string()
+                        && s["raftId"]
+                            .as_str()
+                            .and_then(|id| id.parse::<u64>().ok())
+                            .is_some_and(|id| membership.voter_ids().any(|v| v == id))
+                })
+        })
+    {
+        return Turn::Wait;
+    }
+    Turn::Ready
 }
 
 /// [`step_among`] for a plan that shares its pass with no other.
@@ -375,6 +455,8 @@ pub fn step_among(
             .filter_map(|(name, at)| Some((name.clone(), at.as_u64()?))),
     );
     let mut held = Held {
+        slot_timeout: text(old.map(|status| &status["slotTimeout"])),
+        trial_since: None,
         drained: names("drained"),
         gave,
         drain: Vec::new(),
@@ -401,6 +483,46 @@ pub fn step_among(
             held.uncordoning.push(name);
         }
     }
+    // A timed-out slot can still roll back. Keep the drain until it has
+    // actually settled, even if the voter left the selector meanwhile.
+    if let Some(name) = held.slot_timeout.clone()
+        && !nodes.iter().any(|n| n.name == name && n.trial)
+    {
+        let_go(&name, &mut cordoned, &mut held, &mut cordon);
+    }
+
+    // Keep the first trial observation even across selector changes,
+    // a missing release or a change of leader. A plan sends one voter.
+    let updating = |node: &Node| states.get(&node.name).is_some_and(|state| state == "updating");
+    if let Some(node) = nodes.iter().find(|n| n.voter && n.trial && updating(n)) {
+        let at = old
+            .and_then(|status| status["trialSince"][&node.name].as_u64())
+            .unwrap_or(now);
+        held.trial_since = Some((node.name.clone(), at));
+    }
+    // Changing a release during a reboot must not forget a voter in the
+    // gap before its first report. Settle the old turn as for a missing
+    // release. A fetch that has not restarted yet must check the revision.
+    let changing = release.is_some_and(|(_, of)| old.is_some_and(|status| status["of"].as_str() != Some(of)));
+    let previous = old.and_then(|s| s["release"].as_str());
+    let returning = |node: &Node| {
+        if !node.voter {
+            return false;
+        }
+        if node.trial {
+            return updating(node) || held.slot_timeout.as_ref() == Some(&node.name);
+        }
+        let arrived = node.up && node.version.as_deref() == previous;
+        let failed = node.failed.as_ref().is_some_and(|(v, _)| Some(v.as_str()) == previous);
+        updating(node)
+            && !arrived
+            && !failed
+            && since
+                .get(&node.name)
+                .is_some_and(|at| now.saturating_sub(*at) <= PATIENCE)
+    };
+    let waiting = changing && nodes.iter().any(returning);
+    let release = release.filter(|_| !waiting);
     // A plan whose release is gone keeps the one it was about, so the nodes still updating under it are
     // settled against that version (and the next rollout is still told apart by `of`).
     let kept_release = release
@@ -441,28 +563,39 @@ pub fn step_among(
                 lost.push(node.name.clone());
             }
         }
+        let mut status = Map::from_iter([
+            ("phase".to_string(), json!(phase)),
+            ("reason".to_string(), json!(reason)),
+            ("release".to_string(), json!(kept_release)),
+            ("of".to_string(), json!(kept_of)),
+            ("nodes".to_string(), json!(states)),
+            ("since".to_string(), json!(since)),
+            ("cordoned".to_string(), json!(cordoned)),
+            ("drained".to_string(), json!(held.drained)),
+            ("undraining".to_string(), json!(held.lifting)),
+            ("uncordoning".to_string(), json!(held.uncordoning)),
+            ("gaveUp".to_string(), json!(held.gave)),
+            ("idleSince".to_string(), json!(held.idle)),
+        ]);
+        if let Some((name, at)) = held.trial_since {
+            status.insert("trialSince".into(), json!({name: at}));
+        }
+        if let Some(name) = held.slot_timeout {
+            status.insert("slotTimeout".into(), Value::String(name));
+        }
         Decided {
-            status: Map::from_iter([
-                ("phase".to_string(), json!(phase)),
-                ("reason".to_string(), json!(reason)),
-                ("release".to_string(), json!(kept_release)),
-                ("of".to_string(), json!(kept_of)),
-                ("nodes".to_string(), json!(states)),
-                ("since".to_string(), json!(since)),
-                ("cordoned".to_string(), json!(cordoned)),
-                ("drained".to_string(), json!(held.drained)),
-                ("undraining".to_string(), json!(held.lifting)),
-                ("uncordoning".to_string(), json!(held.uncordoning)),
-                ("gaveUp".to_string(), json!(held.gave)),
-                ("idleSince".to_string(), json!(held.idle)),
-            ]),
+            status,
             cordon,
             drain: held.drain,
             lost,
         }
     };
     let Some((target, of)) = release else {
-        let why = format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default());
+        let why = if waiting {
+            "waiting for the previous voter's restart before changing the release".to_string()
+        } else {
+            format!("there is no OSRelease {}", spec["release"].as_str().unwrap_or_default())
+        };
         // (Nothing is being drained for a release that is not there; what was updating is settled.)
         reason.clear();
         settle_unselected(
@@ -492,6 +625,7 @@ pub fn step_among(
     if old.is_some_and(|status| status["of"].as_str() != Some(of)) {
         states.clear();
         since.clear();
+        held.slot_timeout = None;
         reason.clear();
         // (Nobody is updating now: whoever was kept free of workloads for it is not, nor drained.)
         for name in cordoned.clone().into_iter().chain(held.drained.clone()) {
@@ -503,7 +637,7 @@ pub fn step_among(
     let selected = |node: &&Node| {
         let wanted = spec["selector"].as_object();
         let has = |(label, value): (&String, &Value)| node.labels.get(label).map(String::as_str) == value.as_str();
-        node.version.is_some() && wanted.is_none_or(|wanted| wanted.iter().all(has))
+        (node.version.is_some() || node.trial) && wanted.is_none_or(|wanted| wanted.iter().all(has))
     };
     let targets: Vec<&Node> = nodes.iter().filter(selected).collect();
 
@@ -515,19 +649,44 @@ pub fn step_among(
             .get(&node.name)
             .is_some_and(|at| now.saturating_sub(*at) > PATIENCE);
         let (next, why) = match state {
+            Some("failed") if held.slot_timeout.as_ref() == Some(&node.name) => {
+                reason = slot_timeout(&node.name, target);
+                continue;
+            }
+            Some("updating") if node.trial && node.voter => {
+                let expired = held
+                    .trial_since
+                    .as_ref()
+                    .is_some_and(|(name, at)| *name == node.name && now.saturating_sub(*at) > PATIENCE);
+                if !expired {
+                    continue;
+                }
+                held.trial_since = None;
+                held.slot_timeout = Some(node.name.clone());
+                ("failed", None)
+            }
             // (Also one given up on that came back as the release after all.)
             Some("updating" | "failed" | "draining") | None if node.version.as_deref() == Some(target) => {
                 ("done", None)
             }
-            Some("updating") if failed.is_some() => ("failed", failed.map(|(_, why)| why.clone())),
+            Some("updating" | "done") if failed.is_some() => ("failed", failed.map(|(_, why)| why.clone())),
+            // A kithd handover may have finished before the first cold
+            // boot of the staged slot. Its fallback has no attempt note.
+            Some("done") if node.up && !node.trial && node.version.as_deref().is_some_and(|v| before(v, target)) => {
+                ("failed", Some("it no longer runs the accepted version".into()))
+            }
             Some("updating") if late => ("failed", Some("it did not come back as the new version".into())),
             _ => continue,
         };
         if matches!(state, Some("updating" | "draining")) {
             since.remove(&node.name);
-            let_go(&node.name, &mut cordoned, &mut held, &mut cordon);
+            if held.slot_timeout.as_ref() != Some(&node.name) {
+                let_go(&node.name, &mut cordoned, &mut held, &mut cordon);
+            }
         }
-        if let Some(why) = why {
+        if held.slot_timeout.as_ref() == Some(&node.name) {
+            reason = slot_timeout(&node.name, target);
+        } else if let Some(why) = why {
             reason = format!("{} did not take {target}: {why}", node.name);
         }
         states.insert(node.name.clone(), next.into());
@@ -589,8 +748,14 @@ pub fn step_among(
         .as_u64()
         .unwrap_or(DRAIN_SECONDS)
         .min(DRAIN_CEILING);
+    // A trial voter is up but could still fall back. Check the whole membership,
+    // even when its plan was removed or now selects different nodes.
+    let trial = nodes.iter().find(|node| node.voter && node.trial);
     for node in &targets {
-        if states.get(&node.name).map(String::as_str) != Some("draining") {
+        if states.get(&node.name).map(String::as_str) != Some("draining")
+            || node.trial
+            || (node.voter && trial.is_some())
+        {
             continue;
         }
         let began = since.get(&node.name).copied().unwrap_or(now);
@@ -657,11 +822,11 @@ pub fn step_among(
         .iter()
         .filter(|node| !states.contains_key(&node.name))
         // (One that still says it failed this version has not heard of the new try yet.)
-        .filter(|node| node.up && node.failed.as_ref().is_none_or(|(version, _)| version != target))
+        .filter(|node| node.up && !node.trial && node.failed.as_ref().is_none_or(|(version, _)| version != target))
         .copied()
         .collect();
     waiting.sort_by_key(|node| (node.voter, node.leader, node.name.clone()));
-    let voters_up = nodes.iter().filter(|node| node.voter).all(|node| node.up);
+    let voters_up = trial.is_none() && nodes.iter().filter(|node| node.voter).all(|node| node.up);
     // With `waitForIdleSeats` a node whose seat is busy is not picked, until `idleWaitSeconds` from
     // when it was first held back (a seat that says idle, or none, lets it go once it fits, and
     // does not restart the count while it does not).
@@ -734,7 +899,12 @@ pub fn step_among(
         .into_iter()
         .filter(|node| states.get(&node.name).is_some_and(|state| state == "draining"))
         .collect();
-    let (phase, why) = if !draining.is_empty() {
+    let (phase, why) = if let Some(voter) = trial {
+        (
+            "Progressing",
+            format!("waiting for {} to confirm its boot slot is good", voter.name),
+        )
+    } else if !draining.is_empty() {
         let waits = match draining.iter().map(|node| node.waits.len()).sum() {
             0 => "nothing left to move".to_string(),
             n => format!("waiting for {} to run on another node", replicas(n)),
@@ -929,6 +1099,14 @@ async fn write_cordon(
     eprintln!("kithd: {name}'s update cordon was not written in {TRIES} tries");
 }
 
+/// The controller owns the complete plan status. A patch would retain
+/// obsolete trial clocks and timeout markers, causing a write every pass.
+fn plan_write(plan: &Resource, status: Map<String, Value>) -> Option<Command> {
+    (plan.status.as_ref().and_then(Value::as_object) != Some(&status)).then(|| Command::Status {
+        statuses: vec![(plan.key(), Some(Value::Object(status)))],
+    })
+}
+
 /// The leader's part: every plan's next step, written down.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
     let mut generation = shared.generation.subscribe();
@@ -969,6 +1147,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 let status = node.status.as_ref();
                 let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
                 let os = status.map(|status| &status["os"]);
+                let trial = os.is_some_and(|os| os["trialVersion"].is_string());
                 let id: Option<u64> = status.and_then(|status| status["raftId"].as_str()?.parse().ok());
                 let name = node.metadata.name.clone();
                 let lost = shared.members.lost_for(&name, now);
@@ -985,7 +1164,8 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                         Vec::new()
                     },
                     labels: crate::sched::labels_of(store, node),
-                    version: text(os.map(|os| &os["version"])),
+                    version: text(os.filter(|_| !trial).map(|os| &os["version"])),
+                    trial,
                     failed: text(os.map(|os| &os["failed"]))
                         .map(|version| (version, text(os.map(|os| &os["why"])).unwrap_or_default())),
                     voter: id.is_some_and(|id| voters.contains(&id)),
@@ -1007,15 +1187,12 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     plan.spec["release"].as_str().unwrap_or_default()
                 ));
                 let release = release.and_then(|release| {
-                    let of = format!("{}@{}", release.metadata.name, release.metadata.revision.unwrap_or(0));
+                    let of = release_id(release);
                     Some((release.spec["version"].as_str()?, of))
                 });
                 let release = release.as_ref().map(|(version, of)| (*version, of.as_str()));
                 let decided = step_among(plan, release, &nodes, seconds, &mut going_voters);
-                if plan.status.as_ref().and_then(Value::as_object) != Some(&decided.status) {
-                    let statuses = vec![(plan.key(), decided.status)];
-                    commands.push(Command::Patch { statuses });
-                }
+                commands.extend(plan_write(plan, decided.status));
                 let by = |(name, on)| (name, on, plan.metadata.name.clone());
                 cordons.extend(decided.cordon.into_iter().map(by));
                 lost_lifts.extend(decided.lost.into_iter().map(|name| (name, plan.metadata.name.clone())));
@@ -1100,6 +1277,27 @@ struct Tried {
     fetching: bool,
 }
 
+impl Tried {
+    fn write(&self, state: &Path) -> std::io::Result<()> {
+        crate::pki::write_whole(&tried(state), &serde_json::to_vec(self).expect("text"))
+    }
+
+    // Keep the attempt until the plan has settled it. The old "updating"
+    // status may outlive a change of selector during a download.
+    fn cancel(&mut self, state: &Path, disarmed: Result<(), String>) -> std::io::Result<()> {
+        self.why = "its turn ended before the restart".into();
+        if let Err(why) = disarmed {
+            self.why
+                .push_str(&format!(", the boot entry may still be armed: {why}"));
+        }
+        self.write(state)
+    }
+}
+
+fn needs_fetch(wanted: &str, version: &str, said: &Value) -> bool {
+    wanted != version && said["failed"].as_str() != Some(wanted)
+}
+
 fn tried(state: &Path) -> PathBuf {
     state.join("os-update.json")
 }
@@ -1116,6 +1314,20 @@ fn forget(state: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 fn report(state: &Path, version: &str, slot: char, whose: &str) -> Value {
     report_tried(state, version, slot, whose, false)
+}
+
+/// A reboot is reversible until the boot entry loses its trial counter. A
+/// leader predating trialVersion skips a node without os.version and counts
+/// a matching one as done. Keep it selected with a marker that cannot be a
+/// release (os/build.sh forbids slashes). Keep the attempt file for fallback.
+fn boot_report(state: &Path, version: &str, slot: char, whose: &str, tried_on_esp: bool, trial: bool) -> Value {
+    if trial {
+        return json!({
+            "version": format!("trial/{version}"), "trialVersion": version,
+            "slot": slot.to_string(), "releaseKeys": whose
+        });
+    }
+    report_tried(state, version, slot, whose, tried_on_esp)
 }
 
 /// The report of this node's update (see `Tried`). `tried_on_esp` is what the ESP says of the other slot's
@@ -1142,7 +1354,7 @@ fn report_tried(state: &Path, version: &str, slot: char, whose: &str, tried_on_e
             // not mounted again for it.)
             if tried.fetching && tried.why.is_empty() {
                 tried.fetching = false;
-                let _ = crate::pki::write_whole(&self::tried(state), &serde_json::to_vec(&tried).expect("text"));
+                let _ = tried.write(state);
             }
             let why = match tried.why.as_str() {
                 "" => format!("it did not come up; the node is back on {version}"),
@@ -1935,7 +2147,7 @@ async fn fetch(
     runs: &str,
     back: bool,
     lan: bool,
-) -> Result<(String, Option<String>), String> {
+) -> Result<(u64, Option<String>), String> {
     let text = |field: &str| release[field].as_str().map(str::to_string);
     let (signature, public) = (text("signature"), text("publicKey"));
     above(&keys.floor, &wanted)?;
@@ -2040,7 +2252,7 @@ async fn fetch(
         &wrote,
     );
     match (wrote, cut) {
-        (Ok((Some(version), boots)), _) => {
+        (Ok((Some((version, armed)), boots)), _) => {
             // (The update is in the other slot whatever comes of this: a key not sealed ahead
             // is a node that asks the cluster for it at its next start, as before.)
             match boots {
@@ -2055,7 +2267,7 @@ async fn fetch(
                 None => {}
             }
             let only = only.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            Ok((version, only))
+            Ok((armed, only))
         }
         (Ok((None, _)), _) => Err("that release is what this node runs already, under another version".into()),
         (Err(_), Some(cut)) => Err(cut),
@@ -2136,7 +2348,8 @@ pub async fn node(
                 .unwrap_or(true),
             false => false,
         };
-        let mut said = report_tried(&state, &version, slot, keys.whose(), on_esp);
+        let trial = crate::os::on_trial();
+        let mut said = boot_report(&state, &version, slot, keys.whose(), on_esp, trial);
         said["storage"] = json!(storage);
         said["wants"] = json!(wants);
         // The data disks it looked at at the start (none before it has, and on a node that is not init).
@@ -2156,22 +2369,32 @@ pub async fn node(
                     .map(|status| status["nodes"][&cluster.me.name].clone())
             };
             let plans: Vec<&Resource> = store.list(Some("UpdatePlan")).collect();
-            let named = plans
-                .iter()
-                .any(|plan| mine(plan).is_some_and(|state| state == "updating" || state == "failed"));
+            let named = plans.iter().any(|plan| {
+                mine(plan).is_some_and(|state| {
+                    state == "updating"
+                        || state == "failed"
+                        || state == "done" && plan.status.as_ref().is_some_and(|s| s["release"] == said["failed"])
+                })
+            });
             let turn = plans
                 .iter()
                 .find(|plan| mine(plan).is_some_and(|state| state == "updating"));
-            let release = turn.and_then(|plan| store.get(&format!("OSRelease/{}", plan.spec["release"].as_str()?)));
+            // A changed OSRelease can be waiting for the previous voter
+            // to return. That old turn never authorizes a different image.
+            let release = turn.and_then(|plan| {
+                let release = store.get(&format!("OSRelease/{}", plan.spec["release"].as_str()?))?;
+                let of = release_id(release);
+                (plan.status.as_ref()?["of"] == of).then(|| (release.spec.clone(), of))
+            });
             let back = turn.is_some_and(|plan| plan.spec["allowDowngrade"] == true);
-            (known, release.map(|release| release.spec.clone()), named, back)
+            (known, release, named, back)
         };
         // (No plan speaks of this node any more: what failed before may be tried again.)
         if said["failed"].is_string() && !named && forget(&state).is_ok() {
             continue;
         }
         if known.is_some_and(|known| known != Some(said.clone())) {
-            let Value::Object(status) = json!({ "os": said }) else {
+            let Value::Object(status) = json!({ "os": &said }) else {
                 unreachable!("an object")
             };
             if let Err(e) = shared
@@ -2184,10 +2407,10 @@ pub async fn node(
             }
         }
         let text = |spec: &Value, field: &str| spec[field].as_str().map(str::to_string);
-        if let Some(release) = turn
+        if let Some((release, of)) = turn
+            && !trial
             && let (Some(wanted), Some(url)) = (text(&release, "version"), text(&release, "image"))
-            && wanted != version
-            && said["failed"].as_str() != Some(&wanted)
+            && needs_fetch(&wanted, &version, &said)
         {
             eprintln!("kithd: this node's turn in an update plan: kith OS {wanted} from {url}");
             let mut trying = Tried {
@@ -2195,15 +2418,13 @@ pub async fn node(
                 why: String::new(),
                 fetching: true,
             };
-            let write =
-                |trying: &Tried| crate::pki::write_whole(&tried(&state), &serde_json::to_vec(trying).expect("text"));
-            let wrote = match write(&trying) {
+            let wrote = match trying.write(&state) {
                 Ok(()) => match fetch(&url, wanted.clone(), &release, slot, &keys, &version, back, lan).await {
                     Ok(done) => {
                         // (The image is on the ESP now: a restart that finds this note reads a try that
                         // failed, from the image's tries alone too. A note not cleared is only that.)
                         trying.fetching = false;
-                        if let Err(e) = write(&trying) {
+                        if let Err(e) = trying.write(&state) {
                             eprintln!("kithd: update: {e}: the note still says the download is on");
                         }
                         Ok(done)
@@ -2212,11 +2433,44 @@ pub async fn node(
                 },
                 Err(e) => Err(format!("keeping a note of the update: {e}")),
             };
-            // (The turn was taken before the fetch, which takes a while: a plan may have let this node
-            // go since, relabelled or deleted. Then it does not restart beside another voter.)
-            if !still_its_turn(&shared, &cluster.me.name) {
-                eprintln!("kithd: no longer this node's turn in an update plan: not restarting into kith OS {wanted}");
-                continue;
+            // Keep the impending reboot visible even if the plan is
+            // deleted and recreated before the first heartbeat. This
+            // report is replaced by the new boot or the fallback. Do
+            // not restart if we cannot commit it or our turn changed.
+            let turn = || still_its_turn(&shared, &cluster.me.name, &of);
+            if let Ok((armed, _)) = &wrote {
+                let armed = *armed;
+                let mut starting = said;
+                starting["trialVersion"] = json!(wanted);
+                starting["version"] = json!(format!("trial/{wanted}"));
+                let publish = async || {
+                    let mut fields = Map::new();
+                    fields.insert("os".into(), starting.clone());
+                    shared
+                        .submit(Command::Patch {
+                            statuses: vec![(me.clone(), fields)],
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                };
+                let ready = tokio::select! {
+                    ready = commit_restart(turn, publish, Duration::from_secs(5)) => ready,
+                    _ = stopping.changed() => return,
+                };
+                if !ready {
+                    let disarmed =
+                        tokio::task::spawn_blocking(move || crate::os::esp(|esp| crate::os::disarm(esp, slot, armed))?)
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                    let kept = trying.cancel(&state, disarmed);
+                    eprintln!("kithd: no restart into kith OS {wanted}: {}", trying.why);
+                    if let Err(e) = kept {
+                        eprintln!("kithd: recording the cancelled update: {e}");
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    continue;
+                }
             }
             match wrote {
                 // (Kithd alone differs, and this kithd has a keeper to start the next: it is
@@ -2259,7 +2513,7 @@ pub async fn node(
                     eprintln!("kithd: no update to kith OS {wanted}: {why}");
                     trying.why = why;
                     // (A note that cannot be kept is an update tried again: not at once.)
-                    if write(&trying).is_err() {
+                    if trying.write(&state).is_err() {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
                     continue;
@@ -2971,7 +3225,7 @@ mod tests {
     /// `fetch` as a node with `lan` does it, from a server that stands for one elsewhere
     /// (this thread takes loopback for outside). The image never gets further than the
     /// writer, which finds no slot here: that is what "followed to the image" says.
-    async fn fetched(url: &str, lan: bool) -> Result<String, String> {
+    async fn fetched(url: &str, lan: bool) -> Result<u64, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _dir = scratch("redirect");
         let keys = Keys::new(vec!["aa11".into()], &_dir);
@@ -2981,7 +3235,7 @@ mod tests {
         crate::sources::LOOPBACK_IS_OUTSIDE.set(false);
         // (And a key is kept only once it has signed the update asked for.)
         assert!(!keys.kept.exists());
-        said.map(|(text, _)| text)
+        said.map(|(armed, _)| armed)
     }
 
     /// Runs `test` where [`serving`] can spawn.
@@ -3331,6 +3585,281 @@ mod tests {
     }
 
     #[test]
+    fn slot_trial_real_store_forgets_the_timer_after_done_and_timeout_on_revision_change() {
+        let mut store = kith_api::store::Store::default();
+        let plan = plan(json!({}), None);
+        let key = plan.key();
+        store.apply(plan).unwrap();
+        let mut apply = |version, of, now, on: &str, trial, writes| {
+            let mut voter = node("a", on, true);
+            voter.trial = trial;
+            if trial {
+                voter.version = None;
+            }
+            let plan = store.get(&key).unwrap();
+            let decided = step(plan, Some((version, of)), &[voter], now);
+            let expected = Value::Object(decided.status.clone());
+            let command = plan_write(plan, decided.status);
+            assert_eq!(command.is_some(), writes, "write at {now}");
+            if let Some(command) = command {
+                kith_store::run(&mut store, command).unwrap();
+            }
+            assert_eq!(
+                store.get(&key).unwrap().status.as_ref(),
+                Some(&expected),
+                "stored at {now}"
+            );
+            expected
+        };
+        apply("2", "next@1", 0, "1", false, true);
+        apply("2", "next@1", 1, "2", true, true);
+        assert_eq!(apply("2", "next@1", 2, "2", false, true)["phase"], "Done");
+        apply("2", "next@1", 3, "2", false, false);
+        let at = 2 * PATIENCE;
+        apply("3", "next@2", at, "2", false, true);
+        assert_eq!(apply("3", "next@2", at + 1, "3", true, true)["trialSince"]["a"], at + 1);
+        assert_eq!(
+            apply("3", "next@2", at + PATIENCE + 2, "3", true, true)["phase"],
+            "Paused"
+        );
+        apply("3", "next@2", at + PATIENCE + 3, "3", false, false);
+        assert_eq!(
+            apply("3", "next@3", at + PATIENCE + 4, "3", false, true)["phase"],
+            "Done"
+        );
+        apply("3", "next@3", at + PATIENCE + 5, "3", false, false);
+    }
+
+    #[tokio::test]
+    async fn slot_trial_restart_waits_out_another_voter_and_a_change_of_leader() {
+        use Turn::{Gone, Ready, Wait};
+        let mut turns = [Wait, Ready, Ready, Wait, Ready].into_iter();
+        let mut posts = 0;
+        let publish = async || {
+            posts += 1;
+            if posts == 1 {
+                Err("leader changed".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(commit_restart(|| turns.next().unwrap(), publish, Duration::ZERO).await);
+        assert_eq!(posts, 2);
+        assert!(turns.next().is_none());
+        let mut turns = [Wait, Gone].into_iter();
+        assert!(
+            !commit_restart(
+                || turns.next().unwrap(),
+                async || panic!("lost the turn"),
+                Duration::ZERO
+            )
+            .await
+        );
+        assert!(turns.next().is_none());
+    }
+
+    #[test]
+    fn slot_trial_newer_release_leaves_the_old_plan_done() {
+        let release = Some(("2", "next@1"));
+        let done = step(&plan(json!({}), None), release, &[node("a", "2", true)], 0);
+        let newer = step(&plan(json!({}), Some(&done)), release, &[node("a", "3", true)], 100);
+        assert_eq!(newer.status["phase"], "Done");
+        assert_eq!(newer.status["nodes"]["a"], "done");
+    }
+
+    #[test]
+    fn slot_trial_cold_fallback_does_not_leave_a_done_plan() {
+        let release = Some(("2", "next@1"));
+        let done = step(&plan(json!({}), None), release, &[node("a", "2", true)], 0);
+        let back = step(&plan(json!({}), Some(&done)), release, &[node("a", "1", true)], 100);
+        assert_eq!(back.status["phase"], "Paused");
+        assert_eq!(back.status["nodes"]["a"], "failed");
+    }
+
+    #[test]
+    fn slot_trial_is_not_an_arrival_until_the_firmware_entry_is_accepted() {
+        let mut voters = vec![node("a", "1", true), node("b", "1", true)];
+        let release = Some(("2", "next@1"));
+        let first = step(&plan(json!({}), None), release, &voters, 10);
+        assert_eq!(told(&first), ["a"]);
+        let state = crate::scratch::Scratch::new("kith-update-trial");
+        std::fs::write(tried(&state), r#"{"version":"2"}"#).unwrap();
+        let slot = crate::os::test_slot::hold();
+        slot.set(true, false);
+        let pending = boot_report(&state, "2", 'b', "kept", false, crate::os::on_trial());
+        let in_progress = plan(json!({}), Some(&first));
+        // Reproduce the old leader's selection and count (f941c4e8, no
+        // selector). Its going set includes only selected nodes. Testing
+        // step alone would miss an absent version dropping a from that set.
+        voters[0].version = pending["version"].as_str().map(str::to_string);
+        let going: Vec<_> = voters
+            .iter()
+            .filter(|node| node.version.is_some())
+            .filter(|node| node.version.as_deref() != Some("2") && first.status["nodes"][&node.name] == "updating")
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(going, ["a"]);
+        let wait = step(&in_progress, release, &voters, 20);
+        assert_eq!(told(&wait), ["a"]);
+        assert!(tried(&state).is_file());
+        // Back on the old slot after the new system had already served the API.
+        let fallback = report(&state, "1", 'a', "kept");
+        assert_eq!(fallback["failed"], "2");
+        voters[0].version = Some("1".into());
+        voters[0].failed = Some(("2".into(), fallback["why"].as_str().unwrap().into()));
+        let paused = step(&in_progress, release, &voters, 25);
+        assert_eq!(paused.status["phase"], "Paused");
+        assert!(told(&paused).is_empty());
+    }
+
+    #[test]
+    fn slot_trial_keeps_the_attempt_and_blocks_other_voters_across_plans() {
+        let state = crate::scratch::Scratch::new("kith-trial-accept");
+        std::fs::write(tried(&state), r#"{"version":"2"}"#).unwrap();
+        let mut nodes = vec![node("first", "1", true), node("second", "1", true)];
+        nodes[1].labels.insert("ring".into(), "other".into());
+        let release = Some(("2", "next@1"));
+        let first = step(&plan(json!({}), None), release, &nodes, 0);
+        assert_eq!(told(&first), ["first"]);
+        let old = plan(json!({}), Some(&first));
+        let other = plan(json!({"selector":{"ring":"other"}}), None);
+        let boot = boot_report(&state, "2", 'b', "kept", false, true);
+        assert_eq!(boot["version"], "trial/2");
+        assert_eq!(boot["trialVersion"], "2");
+        nodes[0].version = None;
+        nodes[0].trial = true;
+        for now in [1, PATIENCE] {
+            let mut going = voters_going([&old, &other].into_iter(), &nodes, now);
+            assert!(going.contains("first"));
+            let pending = step_among(&old, release, &nodes, now, &mut going);
+            assert_eq!(told(&pending), ["first"]);
+            assert_eq!(pending.status["since"]["first"], 0);
+            assert!(pending.status["reason"].as_str().unwrap().contains("slot"));
+            assert!(told(&step_among(&other, release, &nodes, now, &mut going)).is_empty());
+        }
+        // Changing the selector or removing the original plan does not free a trial voter.
+        assert!(told(&step(&other, release, &nodes, 1)).is_empty());
+        let released = boot_report(&state, "2", 'b', "kept", false, false);
+        assert_eq!(released["version"], "2");
+        assert!(released.get("trialVersion").is_none());
+        assert!(!tried(&state).exists());
+        nodes[0].version = Some("2".into());
+        nodes[0].trial = false;
+        let next = step(&old, release, &nodes, 30);
+        assert_eq!(next.status["nodes"]["first"], "done");
+        assert_eq!(told(&next), ["second"]);
+    }
+
+    #[test]
+    fn slot_trial_timeout_stops_this_release_even_after_a_late_acceptance() {
+        let mut nodes = vec![node("a", "1", true), node("b", "1", true)];
+        let release = Some(("2", "next@1"));
+        let first = step(&plan(json!({}), None), release, &nodes, 20);
+        nodes[0].trial = true;
+        nodes[0].version = None;
+        // The download used almost the entire turn. The trial has its own
+        // clock, kept in the plan so a leader change cannot reset it.
+        let seen = step(&plan(json!({}), Some(&first)), release, &nodes, PATIENCE + 19);
+        let missing = step(&plan(json!({}), Some(&seen)), None, &nodes, PATIENCE + 30);
+        assert_eq!(missing.status["trialSince"]["a"], PATIENCE + 19);
+        let wait = step(&plan(json!({}), Some(&missing)), release, &nodes, 2 * PATIENCE + 19);
+        assert_eq!(told(&wait), ["a"]);
+        let late = step(&plan(json!({}), Some(&wait)), release, &nodes, 2 * PATIENCE + 20);
+        assert_eq!(late.status["phase"], "Paused");
+        assert_eq!(late.status["nodes"]["a"], "failed");
+        assert!(late.status["reason"].as_str().unwrap().contains("slot"));
+        assert!(told(&late).is_empty());
+        let old = plan(json!({}), Some(&late));
+        let later = 2 * PATIENCE + 30;
+        assert!(told(&step(&plan(json!({}), None), release, &nodes, later)).is_empty());
+        nodes[0].trial = false;
+        nodes[0].version = Some("2".into());
+        let paused = step(&old, release, &nodes, later);
+        assert_eq!(paused.status["phase"], "Paused");
+        assert!(told(&paused).is_empty());
+        let fresh = step(&old, Some(("2", "next@2")), &nodes, later);
+        assert_eq!(told(&fresh), ["b"]);
+    }
+
+    #[test]
+    fn slot_trial_timeout_holds_the_drain_until_a_confirmed_boot() {
+        let mut nodes = vec![node("a", "1", true), node("b", "1", true)];
+        let release = Some(("2", "next@1"));
+        let spec = json!({"drain":true});
+        let drain = step(&plan(spec.clone(), None), release, &nodes, 0);
+        let sent = step(&plan(spec.clone(), Some(&drain)), release, &nodes, 1);
+        nodes[0].trial = true;
+        nodes[0].version = None;
+        let boot = step(&plan(spec.clone(), Some(&sent)), release, &nodes, 2);
+        let stalled = step(&plan(spec.clone(), Some(&boot)), release, &nodes, 3 + PATIENCE);
+        assert_eq!(stalled.status["phase"], "Paused");
+        assert_eq!(stalled.status["cordoned"], json!(["a"]));
+        assert_eq!(stalled.status["drained"], json!(["a"]));
+        assert!(!stalled.cordon.iter().chain(&stalled.drain).any(|(_, on)| !on));
+        nodes[0].trial = false;
+        nodes[0].version = Some("2".into());
+        let absent = step(&plan(spec.clone(), Some(&stalled)), None, &nodes, 4 + PATIENCE);
+        assert_eq!(absent.cordon, [("a".into(), false)]);
+        assert_eq!(absent.drain, [("a".into(), false)]);
+        let done = step(&plan(spec, Some(&stalled)), release, &nodes, 4 + PATIENCE);
+        assert_eq!(done.status["phase"], "Paused");
+        assert_eq!(done.cordon, [("a".into(), false)]);
+        assert_eq!(done.drain, [("a".into(), false)]);
+    }
+
+    #[test]
+    fn slot_trial_release_change_waits_even_before_the_reboot_is_seen() {
+        let mut nodes = vec![node("a", "2", true), node("b", "1", true)];
+        let sent = step(&plan(json!({}), None), Some(("2", "next@1")), &nodes, 1);
+        assert_eq!(told(&sent), ["b"]);
+        let changed = Some(("3", "next@2"));
+        let mut waiting = sent;
+        for now in 2..=4 {
+            if now == 4 {
+                nodes[1].trial = true;
+                nodes[1].version = None;
+            }
+            waiting = step(&plan(json!({}), Some(&waiting)), changed, &nodes, now);
+            assert_eq!(told(&waiting), ["b"]);
+            assert_eq!(waiting.status["release"], "2");
+        }
+        nodes[1].trial = false;
+        nodes[1].version = Some("2".into());
+        let next = step(&plan(json!({}), Some(&waiting)), changed, &nodes, 5);
+        assert_eq!(next.status["release"], "3");
+        assert_eq!(told(&next), ["a"]);
+    }
+
+    #[test]
+    fn slot_trial_daemon_fallback_revokes_a_previous_done() {
+        let mut nodes = vec![node("a", "2", true), node("b", "2", true)];
+        let release = Some(("2", "next@1"));
+        let done = step(&plan(json!({}), None), release, &nodes, 0);
+        assert_eq!(done.status["phase"], "Done");
+        nodes[0].version = Some("1".into());
+        nodes[0].failed = Some(("2".into(), "kithd failed".into()));
+        let back = step(&plan(json!({}), Some(&done)), release, &nodes, 2);
+        assert_eq!(back.status["phase"], "Paused");
+        assert_eq!(back.status["nodes"]["a"], "failed");
+    }
+
+    #[test]
+    fn slot_trial_of_another_voter_blocks_the_end_of_a_drain() {
+        let mut nodes = vec![node("a", "1", true), node("b", "1", true)];
+        let release = Some(("2", "next@1"));
+        let spec = json!({"drain":true});
+        let started = step(&plan(spec.clone(), None), release, &nodes, 0);
+        assert_eq!(started.status["nodes"]["a"], "draining");
+        nodes[1].trial = true;
+        nodes[1].version = None;
+        let wait = step(&plan(spec.clone(), Some(&started)), release, &nodes, 10);
+        assert_eq!(wait.status["nodes"]["a"], "draining");
+        nodes[1].trial = false;
+        nodes[1].version = Some("1".into());
+        assert_eq!(told(&step(&plan(spec, Some(&wait)), release, &nodes, 15)), ["a"]);
+    }
+
+    #[test]
     fn update_takes_voters_one_at_a_time_and_the_rest_as_many_as_allowed() {
         let mut nodes = vec![node("v1", "1", true), node("v2", "1", true), node("v3", "1", true)];
         nodes[0].leader = true;
@@ -3545,7 +4074,7 @@ mod tests {
     /// A node restarts only while a plan says it is updating and selects it: a plan that let it go
     /// (its label changed, or its mark gone) does not let it restart beside another voter.
     #[tokio::test]
-    async fn a_node_a_plan_let_go_does_not_restart_into_the_update() {
+    async fn slot_trial_a_node_a_plan_let_go_does_not_restart_into_the_update() {
         use crate::cluster::pinned_peer::{node as identity, shared_with};
         let ca = crate::pki::Ca::create().unwrap();
         let shared = shared_with("turn-let-go", identity(&ca, "turn-c"), &[]).await;
@@ -3559,25 +4088,54 @@ mod tests {
             let resource = Resource::from_source(text).unwrap().remove(0).unwrap();
             shared.store.lock().unwrap().store.apply(resource).unwrap();
         };
+        apply(
+            "apiVersion: kith.dev/v1\nkind: OSRelease\nmetadata: {name: next}\nspec: {version: '2', image: 'https://example.invalid/new', signature: 'signed'}\n",
+        );
+        let of = release_id(shared.store.lock().unwrap().store.get("OSRelease/next").unwrap());
         let status = |nodes: Value| {
             let mut state = shared.store.lock().unwrap();
             state
                 .store
-                .set_status("UpdatePlan/p", Some(json!({ "nodes": nodes })))
+                .set_status("UpdatePlan/p", Some(json!({ "nodes": nodes, "of": of })))
                 .unwrap();
         };
         apply(&labelled("a"));
         apply(plan);
-        assert!(!still_its_turn(&shared, "turn-c"), "no plan says it is updating yet");
+        assert!(
+            still_its_turn(&shared, "turn-c", &of) == Turn::Gone,
+            "no plan says it is updating yet"
+        );
         status(json!({ "turn-c": "updating" }));
-        assert!(still_its_turn(&shared, "turn-c"));
-        // Relabelled out of the selector while it fetches: its plan no longer selects it.
-        apply(&labelled("b"));
-        assert!(!still_its_turn(&shared, "turn-c"));
+        assert_eq!(still_its_turn(&shared, "turn-c", &of), Turn::Ready);
+        assert_eq!(still_its_turn(&shared, "turn-c", "next@0"), Turn::Gone);
+        // Its label changes during the fetch. Even with the old "updating"
+        // status on every pass, it should report the loss and fetch only once.
+        let state = crate::scratch::Scratch::new("turn-cancelled");
+        let mut downloads = 0;
+        for _ in 0..3 {
+            if needs_fetch("2", "1", &report(&state, "1", 'a', "")) {
+                downloads += 1;
+                let mut attempt = Tried {
+                    version: "2".into(),
+                    fetching: false,
+                    why: String::new(),
+                };
+                attempt.write(&state).unwrap();
+                apply(&labelled("b"));
+                let turn = || still_its_turn(&shared, "turn-c", &of);
+                assert_eq!(turn(), Turn::Gone);
+                assert!(!commit_restart(turn, async || panic!("no restart"), Duration::ZERO).await);
+                attempt.cancel(&state, Ok(())).unwrap();
+            }
+        }
+        assert_eq!(downloads, 1);
+        let said = report(&state, "1", 'a', "");
+        assert_eq!(said["failed"], "2");
+        assert_eq!(said["why"], "its turn ended before the restart");
         // Back in it, but its plan has let it go.
         apply(&labelled("a"));
         status(json!({ "turn-c": "done" }));
-        assert!(!still_its_turn(&shared, "turn-c"));
+        assert_eq!(still_its_turn(&shared, "turn-c", &of), Turn::Gone);
     }
 
     #[test]
@@ -4970,7 +5528,7 @@ mod kithd_vouched {
         keep(&Ok((None, None)));
         assert_eq!(kept_block(&keys.state, 'a'), Ok(now.clone()));
         // Written: the new header is kept for the slot it went into.
-        keep(&Ok((Some("2".into()), None)));
+        keep(&Ok((Some(("2".into(), 2)), None)));
         assert_eq!(kept_block(&keys.state, 'a'), Ok(next.clone()));
         // A keep that fails is logged: the update stands, and nothing is kept.
         keep_written(
@@ -4979,7 +5537,7 @@ mod kithd_vouched {
             Some(signature.as_str()),
             Some(public),
             Some(next.as_slice()),
-            &Ok((Some("3".into()), None)),
+            &Ok((Some(("3".into(), 3)), None)),
         );
         assert_eq!(kept_block(&keys.state, 'a'), Ok(next));
     }

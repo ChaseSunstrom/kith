@@ -66,6 +66,27 @@ pub const INDEX_FORMAT: u32 = 1;
 /// none is from before this was kept; such trees are not unpacked again (see the guide).
 pub const UNPACK_VERSION: u32 = 2;
 
+/// The most a note of `refs/` may be: a digest, and what the image says of how it is run.
+const MOST_NOTE: u64 = 4 << 20;
+
+/// The bytes of a note, which another user may have put there: a file under its own name (no link, and
+/// not a pipe, which would be waited on), and no more of it than a note is.
+fn note_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MOST_NOTE {
+        return Err(std::io::Error::other("not a note of the store's"));
+    }
+    let mut note = Vec::new();
+    file.take(MOST_NOTE).read_to_end(&mut note)?;
+    Ok(note)
+}
+
 /// `Err` for a `refs/` note of a format past [`INDEX_FORMAT`]; no `"format"` is 1 (T-0219).
 fn refuse_newer_json(file: &Path, note: Option<&serde_json::Value>) -> Result<()> {
     let format = note
@@ -386,13 +407,20 @@ impl ImageStore {
         // kithd does not look after, the CLI's, has no look. A start never needs the name free,
         // as an unpack empties its own first.) What a removal cut short left, `.removing-`, is
         // the next look's, `tidy`: it may be a whole image, and a start does not wait for it.
-        for (dir, marker) in [
-            ("blobs/sha256", ".partial-"),
-            ("images", ".unpacking-"),
-            ("refs", ".ref-"),
-            (SHARED, ".shared-"),
+        let store = Self::at(&root);
+        let theirs = [store.opened(c"blobs/sha256").ok(), store.opened(c"refs").ok()];
+        // (The two another user may write in by the open directory: a link there is not followed.)
+        let [blobs, refs] = theirs
+            .each_ref()
+            .map(|open| open.as_ref().map(|(_, path)| path.clone()));
+        for (dir, at, marker) in [
+            ("blobs/sha256", blobs, ".partial-"),
+            ("images", Some(root.join("images")), ".unpacking-"),
+            ("refs", refs, ".ref-"),
+            (SHARED, Some(root.join(SHARED)), ".shared-"),
         ] {
-            for entry in fs::read_dir(root.join(dir)).into_iter().flatten().flatten() {
+            let entries = at.and_then(|at| fs::read_dir(at).ok());
+            for entry in entries.into_iter().flatten().flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 // Blob and image names are hex; a ref name never starts with a dot.
@@ -430,6 +458,31 @@ impl ImageStore {
             bytes: counts.bytes.load(Ordering::Relaxed).min(counts.bytes_total),
             bytes_total: counts.bytes_total,
         })
+    }
+
+    /// The directory `name` of the store, open, and a path to what is in it that goes by the open one.
+    /// No link is followed on the way: `blobs` and `refs` are written by whoever pulls, which may be a
+    /// process of another user (kithd's serving part), and what removes from them is root.
+    fn opened(&self, name: &std::ffi::CStr) -> std::io::Result<(File, PathBuf)> {
+        use std::os::fd::{AsFd, AsRawFd};
+        static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let root = File::open(&self.root)?;
+        let flags = nix::libc::O_RDONLY | nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW;
+        let dir = kith_dm_sys::opened_beneath(root.as_fd(), name, flags, 0).inspect_err(|e| {
+            let at = self.root.join(name.to_string_lossy().as_ref());
+            let mut said = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // (Said once: it is asked at every look at the images.)
+            if e.kind() != std::io::ErrorKind::NotFound && !said.contains(&at) {
+                eprintln!(
+                    "kith: {}: {e}: what no image needs any more is not removed there (a link is not followed: mount the directory there instead, a bind mount)",
+                    at.display()
+                );
+                said.push(at);
+            }
+        })?;
+        let dir = File::from(dir);
+        let path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        Ok((dir, path))
     }
 
     /// Removes the shared files no image links any more, and says how many. Waits for an
@@ -645,11 +698,12 @@ impl ImageStore {
         let aside = dir.with_extension(scratch_name("removing"));
         fs::rename(&dir, &aside).ctx(format!("removing image {digest}"))?;
         // (Only for what it answers: a note of an image not here is asked again all the same.)
-        for entry in fs::read_dir(self.root.join("refs")).into_iter().flatten().flatten() {
+        let refs = self.opened(c"refs").ok();
+        let notes = refs.as_ref().and_then(|(_, refs)| fs::read_dir(refs).ok());
+        for entry in notes.into_iter().flatten().flatten() {
             // (A note is a file the store wrote; nothing else is read. One of a newer format is
             // none of this kithd's to drop: it is refused where it is read, as the newer kithd's.)
-            let note = (entry.file_type().is_ok_and(|kind| kind.is_file())).then(|| fs::read(entry.path()).ok());
-            let note = note.flatten();
+            let note = note_file(&entry.path()).ok();
             let note: Option<serde_json::Value> = note.and_then(|note| serde_json::from_slice(&note).ok());
             if note.as_ref().and_then(|note| sha256_hex(note["digest"].as_str()?).ok()) == Some(hex)
                 && refuse_newer_json(&entry.path(), note.as_ref()).is_ok()
@@ -714,7 +768,9 @@ impl ImageStore {
                 }
             }
         }
-        let blobs = self.root.join("blobs/sha256");
+        let Ok((_open, blobs)) = self.opened(c"blobs/sha256") else {
+            return 0;
+        };
         let Ok(listed) = fs::read_dir(&blobs) else { return 0 };
         let mut freed = 0;
         for entry in listed.flatten() {
@@ -759,7 +815,7 @@ impl ImageStore {
         let Ok(file) = self.ref_file(reference) else {
             return Ok(None);
         };
-        let saved = fs::read(&file)
+        let saved = note_file(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         refuse_newer_json(&file, saved.as_ref())?;
@@ -4014,6 +4070,50 @@ mod tests {
             None,
             "a second removal found something"
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Played as kithd's serving part once it is taken: `blobs` and `refs` are its own to write, and root
+    /// removes from them. A link there leads root nowhere, and nothing but a note is read as one.
+    #[test]
+    fn image_removal_follows_no_link_and_reads_no_more_than_a_note() {
+        let _forks = no_forks();
+        let (dir, _) = sandbox("image-links");
+        let store = ImageStore::new(dir.join("store")).unwrap();
+        let file: &[E] = &[E::File("f", "file")];
+        let (a, b) = (
+            stored(&store, "a:1", 'a', &[('1', file)]),
+            stored(&store, "b:1", 'b', &[('2', file)]),
+        );
+        let later = SystemTime::now() + Duration::from_secs(60);
+        // Files of the node's with the names of layers and of notes, where a link leads.
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let layer = out.join("9".repeat(64));
+        fs::write(&layer, "the node's").unwrap();
+        fs::write(out.join("note"), format!(r#"{{"digest":"{a}"}}"#)).unwrap();
+        let refs = store.root.join("refs");
+        // First a note that is a pipe (a read of it would wait), one past any size, and a link to one.
+        nix::unistd::mkfifo(&refs.join("pipe"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        File::create(refs.join("big")).unwrap().set_len(1 << 40).unwrap();
+        std::os::unix::fs::symlink(out.join("note"), refs.join("link")).unwrap();
+        assert!(store.remove_image(&a, later).unwrap().is_some());
+        for name in ["pipe", "big", "link"] {
+            assert!(
+                fs::symlink_metadata(refs.join(name)).is_ok(),
+                "{name} was taken for a note"
+            );
+        }
+        // Then the directories themselves.
+        for name in ["refs", "blobs/sha256"] {
+            fs::rename(store.root.join(name), dir.join("was")).unwrap();
+            fs::remove_dir_all(dir.join("was")).unwrap();
+            std::os::unix::fs::symlink(&out, store.root.join(name)).unwrap();
+        }
+        fs::write(out.join("note"), format!(r#"{{"digest":"{b}"}}"#)).unwrap();
+        assert!(store.remove_image(&b, later).unwrap().is_some());
+        assert_eq!(store.tidy(Some(later)), 0);
+        assert!(layer.exists() && out.join("note").exists(), "removed through a link");
         fs::remove_dir_all(&dir).unwrap();
     }
 

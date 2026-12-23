@@ -23,7 +23,10 @@
 # With KITH_REMOTE unset, or no node answering, it runs `cargo test ARGS` here instead and exits
 # as it does (ARGS is `--workspace` unless given; COMMIT is then the working tree, not named).
 # KITH_REMOTE_REPO (a clone URL or bundle), KITH_REMOTE_TIMEOUT (a Job's seconds, 3600) and
-# KITH_REMOTE_CACHE_MB (the size at which a node's target folder is dropped, 30000) are settable.
+# KITH_REMOTE_CACHE_MB (30000) are settable: the size at which a run, --fan or --vm, drops a folder of the node's
+# Volume, for each of target, os, src/target, cargo, apt and xdg by itself. vmroot, the copy of the image with the
+# VM tests' tools, has no limit: it is made anew when the image or the list of tools changes.
+# A run prints each Job's state as it changes, with the seconds it took; a connection reset is sent again.
 # --vm runs each named test of ci/vm.sh (sh ci/vm.sh --test TEST) in a Job of its own, one at a
 # time on each node, with the node's /dev/kvm: a Device ci-kvm-NODE of it, granted to namespace ci
 # alone, and a shared DeviceClaim ci-kvm-NODE, named by the Job (the claim is applied each run, the
@@ -56,11 +59,39 @@ ns=ci
 part='BEGIN { for (i = 1; i < 256; i++) o[sprintf("%c", i)] = i }
 NF { h = 0; n = length($0); for (i = 1; i <= n; i++) h = (h * 31 + o[substr($0, i, 1)]) % 2147483647; if (h % N == I) print }'
 
+# api PATH [CURL ARGS]: one request to the cluster's API, its answer on stdout. A connection reset or
+# an empty answer (curl 52, 55, 56) is sent again up to three times, two seconds apart; applies are
+# idempotent by name. A body from stdin is kept in a file first, so that each try can send it.
 api() {
-    path=$1
+    # (Every variable here is api_'s: one, and the callers' n and tries, are not its to change.)
+    api_path=$1
     shift
-    curl -sS -m 30 --cacert "$creds/ca.crt" --cert "$creds/root.crt" --key "$creds/root.key" \
-        --resolve "kith:$port:$addr" "$@" "https://kith:$port/v1/$path"
+    api_src=''
+    case " $* " in *" @- "*)
+        api_src=$(mktemp) && cat >"$api_src" || { rm -f "$api_src"; return 1; }
+        api_left=$#
+        while [ "$api_left" -gt 0 ]; do
+            api_arg=$1
+            shift
+            api_left=$((api_left - 1))
+            [ "$api_arg" != @- ] || api_arg=@$api_src
+            set -- "$@" "$api_arg"
+        done
+        ;;
+    esac
+    api_err=$(mktemp)
+    api_tries=0
+    while :; do
+        api_out=$(curl -sS -m 30 --cacert "$creds/ca.crt" --cert "$creds/root.crt" --key "$creds/root.key" \
+            --resolve "kith:$port:$addr" "$@" "https://kith:$port/v1/$api_path" 2>"$api_err") && api_code=0 || api_code=$?
+        case $api_code in 52 | 55 | 56) ;; *) break ;; esac
+        api_tries=$((api_tries + 1))
+        [ "$api_tries" -le 3 ] || break
+        sleep 2
+    done
+    if [ "$api_code" = 0 ]; then printf '%s\n' "$api_out"; else cat "$api_err" >&2; fi
+    rm -f "$api_err" $api_src
+    return "$api_code"
 }
 
 # job_json NAME NODE IDX N COMMIT BASES ARGS: the Job of one node. (The node's certificate is for
@@ -195,7 +226,8 @@ one() (
     echo "$node" >"$dir/$i.node"
     echo "no answer" >"$dir/$i.state"
     : >"$dir/$i.log"
-    name=ci-$(printf %.20s "$node")-$(printf %.8s "$commit")-${vmtest:+$vmtest-}$(date +%s)
+    # (A Job's name is at most 63 characters, or kith refuses it: a test's name is cut to 16 here, and TEST keeps it whole.)
+    name=ci-$(printf %.20s "$node")-$(printf %.8s "$commit")-${vmtest:+$(printf %.16s "$vmtest")-}$(date +%s)
     # (The API answers a refusal with {"error": …} and a status curl does not fail on.)
     answer="$dir/$i.answer"
     volume_json "$node" | api apply -H 'content-type: application/json' --data-binary @- >"$answer" 2>&1
@@ -234,10 +266,18 @@ one() (
         fi
         sleep 15
         waited=$((waited + 15))
-        state=$(api "resources/Job/$ns/$name" | jq -r '.status.state // "pending"') || state=pending
+        prev=$state
+        # (A poll that fails or is answered with an error is not a state: the last one stays, and the next
+        # poll tries again. As `pending` it would end the wait for a --vm Job that runs.)
+        state=$(api "resources/Job/$ns/$name" | jq -r '.status.state // empty') || state=''
+        state=${state:-$prev}
         echo "$state" >"$dir/$i.state"
+        [ "$state" = "$prev" ] || echo "remote.sh: $node: $state after $waited s" >&2
     done
-    if [ -n "$gave" ]; then echo "$gave" >"$dir/$i.log"; else api "logs/Job/$ns/$name" | jq -r .data >"$dir/$i.log" || true; fi
+    # (The log is fetched again on a reset; a log that still cannot be had is said so in its place.)
+    if [ -n "$gave" ]; then echo "$gave" >"$dir/$i.log"
+    elif logs=$(api "logs/Job/$ns/$name") && printf '%s\n' "$logs" | jq -r .data >"$dir/$i.log.part" && mv "$dir/$i.log.part" "$dir/$i.log"; then :
+    else echo "remote.sh: $node: the log of $name could not be fetched" >"$dir/$i.log"; fi
     api "resources/Job/$ns/$name" -X DELETE >/dev/null || true
 )
 
@@ -292,11 +332,14 @@ fan() {
 vm() {
     set -f # (a name is checked as it is typed: a `*` must not become the files of this folder)
     tests=$(echo "$1" | tr , ' ')
-    for x in $tests; do
-        case $x in *[!a-z0-9]*) echo "remote.sh: --vm: '$x' is not a test of ci/vm.sh" >&2; exit 64 ;; esac
-    done
     [ -n "$tests" ] || { echo "remote.sh: --vm names no test" >&2; exit 64; }
     commit=$(git rev-parse --verify "$2^{commit}")
+    # (The names ci/vm.sh of COMMIT lists, one a line; a commit whose ci/vm.sh has no such list is checked by its characters alone.)
+    known=$(git show "$commit:ci/vm.sh" 2>/dev/null | sed -n "/^vm_test_known='\$/,/^'\$/p" | sed '1d;$d' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    for x in $tests; do
+        case $x in *[!a-z0-9-]*) echo "remote.sh: --vm: '$x' is not a test of ci/vm.sh" >&2; exit 64 ;; esac
+        if [ -n "$known" ] && ! echo "$known" | grep -qxF -- "$x"; then echo "remote.sh: --vm: '$x' is not a test of ci/vm.sh" >&2; exit 64; fi
+    done
     find_nodes
     [ -n "$nodes" ] || { echo "remote.sh: no node answered at $KITH_REMOTE (--vm runs nothing here: sh ci/vm.sh --test TEST does)" >&2; exit 2; }
     n=$(echo "$nodes" | wc -l)

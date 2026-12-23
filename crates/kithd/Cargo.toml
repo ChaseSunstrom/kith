@@ -88,6 +88,8 @@ aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 # A PIN and the TPM's lockout authorization are zeroed once used (crypt.rs, tpm.rs); in the
 # tree already, through rustls.
 zeroize = "1"
+# Encrypt a store copy to the recipient without sending its private key to the voter.
+crypto_box = { version = "0.9.1", features = ["seal"] }
 
 # No logger is installed (kithd writes its own lines), so a release build compiles no `log`
 # call of reqwest, rustls-platform-verifier or netlink away from being a no-op check.

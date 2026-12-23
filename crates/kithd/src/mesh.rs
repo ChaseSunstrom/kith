@@ -71,9 +71,20 @@ pub fn prefix(ca: &str) -> Ipv6Addr {
     kith_mesh::prefix(print.as_deref().unwrap_or(ca).as_bytes())
 }
 
+/// The names of the cluster registered with the system's resolver, or taken back. (Off the thread that
+/// serves: it runs a program, and may wait to start it for one that is entering a container.)
+async fn resolver(interface: &str, on: bool) -> Result<(), String> {
+    let interface = interface.to_string();
+    let asked = move || crate::root_part::mesh_resolver(&crate::root_part::Direct::new(), &interface, on);
+    let done = tokio::task::spawn_blocking(asked).await;
+    done.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 /// The key in `path`.
 pub(crate) fn read_key(path: &std::path::Path) -> std::io::Result<Key> {
-    let text = std::fs::read_to_string(path)?;
+    // (With `--split` the serving part may put files in this directory, and not take root's away: one
+    // it chose under a key's name is no key of this node's.)
+    let text = crate::split::read_own(path)?;
     key_of(text.trim()).ok_or_else(|| std::io::Error::other(format!("{} is not a key", path.display())))
 }
 
@@ -84,8 +95,14 @@ pub(crate) fn write_key(path: &std::path::Path, key: &Key) -> std::io::Result<()
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let new = path.with_extension("new");
+    // (A file of its own, never what is at that name: what a write that was cut short left goes, and
+    // a link the serving part put there is not followed.)
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    let mut file = options.write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+    let mut file = options.write(true).create_new(true).mode(0o600).open(&new)?;
     file.write_all(hex(key).as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&new, path)?;
@@ -101,7 +118,7 @@ pub(crate) fn write_key(path: &std::path::Path, key: &Key) -> std::io::Result<()
     Ok(())
 }
 
-fn random_key() -> std::io::Result<Key> {
+pub(crate) fn random_key() -> std::io::Result<Key> {
     let mut key = [0; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
         .map_err(|_| std::io::Error::other("no random numbers"))?;
@@ -119,16 +136,12 @@ pub(crate) fn private_key(path: &std::path::Path) -> std::io::Result<Key> {
     }
 }
 
-/// Where a key that is to replace the one in `key` waits until it does (`mesh.next` beside
-/// `mesh.key`).
+/// Where the public half of the key that is to replace the one in `key` is kept until it does (`mesh.next`
+/// beside `mesh.key`): a kithd that starts between the two knows by it the interface that is on that key, and
+/// puts it back on the old one. It is read for nothing else, and the private half is in no file. (Kithds
+/// before this one had the private key there.)
 pub(crate) fn next_path(key: &std::path::Path) -> PathBuf {
     key.with_extension("next")
-}
-
-/// A new key, in `path` (one that was there is replaced).
-pub(crate) fn make_key(path: &std::path::Path) -> std::io::Result<Key> {
-    let key = random_key()?;
-    write_key(path, &key).map(|()| key)
 }
 
 /// Dropping an unfinished join, including on cancellation, releases just the
@@ -508,7 +521,7 @@ fn turn(rotation: &Rotation, took: &BTreeSet<String>, shook: &BTreeMap<String, D
         None if waited(rotation.since) => Turn::Revert("the peers did not take the new key"),
         None => Turn::Wait,
         Some(at) => {
-            // (A handshake is dated to the second, rounded down: it reads older than it was, never newer.)
+            // (`now` was before the interface was asked: a handshake reads older than it was, never newer.)
             let since = now.saturating_duration_since(at);
             let after = |name: &String| shook.get(name).is_some_and(|ago| *ago < since);
             if rotation.need.iter().all(after) {
@@ -924,7 +937,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
         if !said && let Err(e) = say(&shared, &node, "mesh", mine).await {
             eprintln!("kithd: mesh: telling the cluster this node's key: {e}");
         }
-        let forwards = || std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding");
+        let forwards = || std::fs::read_to_string(crate::split::proc("sys/net/ipv6/conf/all/forwarding"));
         if edge && !warned && forwards().is_ok_and(|on| on.trim() == "0") {
             warned = true;
             eprintln!(
@@ -942,7 +955,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
             Err(e) => eprintln!("kithd: mesh: setting {}: {e}", options.interface),
         }
         if options.resolver && resolver_at.is_none_or(|at| at.elapsed() >= RESOLVER_EVERY) {
-            match crate::root_part::mesh_resolver(&root, &options.interface, true) {
+            match resolver(&options.interface, true).await {
                 Ok(()) => (resolver_at, resolver_on, resolver_said) = (Some(Instant::now()), true, false),
                 // (Said once: asked again on every pass until it works, in case resolved comes up, and
                 // then every half minute.)
@@ -975,7 +988,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
     // (What this node said of itself stays: it is back with the same key when kithd
     // starts again, and the others need not forget it for a restart. See `left`.)
     // (The entry goes before the link does: resolved is not left sending .kith to a server that is going.)
-    if resolver_on && let Err(e) = crate::root_part::mesh_resolver(&root, &options.interface, false) {
+    if resolver_on && let Err(e) = resolver(&options.interface, false).await {
         eprintln!("kithd: mesh: --resolver off {}: {e}", options.interface);
     }
     if let Err(e) = crate::root_part::mesh_down(&root, &options.interface) {
@@ -1808,6 +1821,10 @@ mod tests {
         assert_eq!(turn(&r, &both, &ago(10, 50), now), Turn::Wait);
         assert_eq!(turn(&r, &both, &BTreeMap::new(), now), Turn::Wait);
         assert_eq!(turn(&r, &both, &ago(10, 20), now), Turn::Commit);
+        // A millisecond after the switch is after it, and one before it is not, whoever else has shaken hands.
+        let near = |a: u64, b: u64| ago(0, 0).into_keys().zip([a, b].map(Duration::from_millis)).collect();
+        assert_eq!(turn(&r, &both, &near(39_999, 39_999), now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &near(39_999, 40_001), now), Turn::Wait);
         let late = now + ROTATE_WAIT;
         assert!(matches!(turn(&r, &both, &ago(500, 500), late), Turn::Revert(_)));
         // A rotation with nobody to agree has nothing to wait for.
@@ -1930,20 +1947,17 @@ mod tests {
         let made = private_key(&path).unwrap();
         assert_eq!(read_key(&path).unwrap(), made);
         assert_eq!(private_key(&path).unwrap(), made);
-        let next = next_path(&path);
-        assert_eq!(next, dir.join("mesh.next"));
-        let new = make_key(&next).unwrap();
+        assert_eq!(next_path(&path), dir.join("mesh.next"));
+        let new = random_key().unwrap();
         assert_ne!(new, made);
         write_key(&path, &new).unwrap();
         assert_eq!(read_key(&path).unwrap(), new);
-        for file in [&path, &next] {
-            assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let names: BTreeSet<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, BTreeSet::from(["mesh.key".to_string(), "mesh.next".to_string()]));
+        assert_eq!(names, BTreeSet::from(["mesh.key".to_string()]));
     }
 
     /// What holds this node's rotation back is a `next` another node says, and for `ROTATE_WAIT`

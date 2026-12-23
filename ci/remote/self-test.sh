@@ -104,7 +104,24 @@ EOF
         i=$((i + 1))
     done
     [ "$(sort "$t/ran")" = "$(cat "$t/uniq")" ] || die "the three nodes did not run each test once: $(sort "$t/ran" | tr '\n' ' ')"
-    ok "a Job on each of 3 nodes checked out the unpushed commit and ran its share: each test once"
+    grep -Eq '^SUMMARY exit=[0-9]+ .* build=[0-9]+ test=[0-9]+ secs=[0-9]+$' "$t/dir/0.log" || die "the SUMMARY does not split build from test seconds: $(cat "$t/dir/0.log")"
+    ok "a Job on each of 3 nodes checked out the unpushed commit and ran its share: each test once; its SUMMARY splits build and test seconds"
+    # a --fan Job drops each cache folder over CAP_MB too, --vm's as well, and says that it built cold; under it all stay
+    for cap in 100 1; do
+        for d in target os cargo apt xdg; do mkdir -p "$t/cache0/$d" && head -c 2097152 /dev/zero >"$t/cache0/$d/big"; done
+        out=$(
+            export CACHE="$t/cache0" WORK="$t/work-cap$cap" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" ARGS="--workspace" \
+                IDX=0 N=3 PART="$part" CAP_MB="$cap" PATH="$t/bin:$PATH" FAKE_LIST="$t/list" FAKE_RAN="$t/ran-cap" FAKE_FAIL=''
+            sh -c "$script" 2>&1
+        ) || die "--fan with CAP_MB=$cap failed: $out"
+        case $cap in 100) want=warm ;; *) want=cold ;; esac
+        echo "$out" | grep -q "^SUMMARY exit=0 .* cache=$want " || die "--fan with CAP_MB=$cap does not say cache=$want: $out"
+        for d in target os cargo apt xdg; do
+            if [ "$cap" = 100 ]; then [ -e "$t/cache0/$d/big" ] || die "--fan: $d under CAP_MB was dropped"
+            else [ ! -e "$t/cache0/$d/big" ] || die "--fan: $d over CAP_MB was kept"; fi
+        done
+    done
+    ok "--fan: each cache folder is dropped over CAP_MB and kept under it"
     : >"$t/dir/failures.txt"
     rep=$(report "$t/dir" 3) && die "a failing test gave exit 0"
     echo "$rep" | grep -qE '^FAILED: n[123]: mod::case_2$' || die "the report does not name node and test: $rep"
@@ -300,8 +317,9 @@ EOF
     )
     ok "both Job scripts check out the exact snapshot on cold workers without fetching source"
     : >"$t/ran" && : >"$t/vm/failures.txt"
-    # (a target folder of 2 MB, over the cap of 1 MB the first run gives: gone before the test runs)
-    mkdir -p "$t/vc/target" && head -c 2097152 /dev/zero >"$t/vc/target/big"
+    # (2 MB in each cache folder, over the cap of 1 MB the first run gives: all gone before the test runs)
+    mkdir -p "$t/vc/target" "$t/vc/os" "$t/vc/src/target"
+    for d in target os src/target cargo apt xdg; do mkdir -p "$t/vc/$d" && head -c 2097152 /dev/zero >"$t/vc/$d/big"; done
     i=0
     for x in alone skipme broken; do
         echo "n$((i + 1))" >"$t/vm/$i.node" && echo succeeded >"$t/vm/$i.state"
@@ -324,11 +342,11 @@ EOF
     done
     ! echo "$rep" | grep -q '^FAILED: n1' || die "the test that passed is named failed: $rep"
     ok "--vm: a skipped test fails the run as a failed one does, named with its node; the tools installed once and kept; tar leaves owners be"
-    [ ! -e "$t/vc/target/big" ] || die "--vm: a target folder over CAP_MB was kept"
+    for d in target os src/target cargo apt xdg; do [ ! -e "$t/vc/$d/big" ] || die "--vm: $d over CAP_MB was kept"; done
     [ -s "$t/vc/ci-nocow.so" ] || die "--vm: no shim was built"
     [ -z "$(ls "$t"/vc/ci-nocow.so.* 2>/dev/null)" ] || die "--vm: the shim's temporary file was left: $(ls "$t"/vc)"
-    # (under the cap, or with no CAP_MB, it stays)
-    mkdir -p "$t/vc/target" && head -c 2097152 /dev/zero >"$t/vc/target/big"
+    # (under the cap, or with no CAP_MB, it stays; src/target is not in this check, as this test's checkout has no .gitignore and git clean takes it)
+    mkdir -p "$t/vc/target" "$t/vc/os" && head -c 2097152 /dev/zero >"$t/vc/target/big" && head -c 2097152 /dev/zero >"$t/vc/os/big"
     # shellcheck disable=SC2030,SC2031 # (the PATH is the subshell's: the node's)
     (
         export CACHE="$t/vc" WORK="$t/vw9" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" TEST=alone PKGS="qemu socat" \
@@ -337,6 +355,7 @@ EOF
         sh -c "$SCRIPT"
     ) >"$t/vm/9.log" 2>&1 || die "--vm: a run with no CAP_MB failed: $(cat "$t/vm/9.log")"
     [ -e "$t/vc/target/big" ] || die "--vm: a target folder was dropped with no CAP_MB set"
+    [ -e "$t/vc/os/big" ] || die "--vm: an os cache was dropped with no CAP_MB set"
     # (a CAP_MB that is not a whole number ends the Job at the start, with exit 2, and runs nothing)
     # shellcheck disable=SC2030,SC2031 # (the PATH is the subshell's: the node's)
     (
@@ -357,6 +376,144 @@ EOF
     [ -z "$(ls "$t"/vg/ci-nocow.so* 2>/dev/null)" ] || die "--vm: half a shim was left after gcc failed: $(ls "$t/vg")"
     rm -f "$t/bin/gcc"
     ok "--vm: the cache's target folder is dropped over CAP_MB and kept under it; the shim is built to a temporary name and moved, none left on a failed build"
+    # api sends a request again when the connection is reset (curl 56), up to three times, and reports the reset
+    # when it keeps coming; the stub curl counts its calls
+    mkdir "$t/cr" && cat >"$t/cr/curl" <<'EOF'
+#!/bin/sh
+n=$(cat "$FAKE_N" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" >"$FAKE_N"
+if [ "$n" -le "$FAKE_RESETS" ]; then echo "curl: (56) Recv failure: Connection reset by peer" >&2; exit 56; fi
+echo '{"ok": true}'
+EOF
+    chmod +x "$t/cr/curl"
+    : >"$t/n"
+    out=$(
+        export PATH="$t/cr:$PATH" FAKE_N="$t/n" FAKE_RESETS=2
+        sleep() { :; }
+        creds=$t addr=127.0.0.1 port=7443 api resources
+    ) || die "api gave up on a reset that came twice"
+    [ "$out" = '{"ok": true}' ] && [ "$(cat "$t/n")" = 3 ] || die "api did not send it again until it was answered: $out after $(cat "$t/n") tries"
+    : >"$t/n"
+    err=$(
+        export PATH="$t/cr:$PATH" FAKE_N="$t/n" FAKE_RESETS=99
+        sleep() { :; }
+        creds=$t addr=127.0.0.1 port=7443 api resources 2>&1 >/dev/null
+    ) && die "api answered a reset that kept coming"
+    [ "$(cat "$t/n")" = 4 ] || die "api did not stop after three sends again: $(cat "$t/n") tries"
+    echo "$err" | grep -q 'Connection reset' || die "api's failure does not say what curl said: $err"
+    ok "api sends a reset request again, up to three times, and reports the reset when it keeps coming"
+    # --vm: a hyphenated test is run when ci/vm.sh of the commit lists it, its Job's name is at most 63 characters,
+    # and a name it does not list is refused before any Job is made (no api call: the refusal comes first)
+    git init -q -b main "$t/kn" && mkdir "$t/kn/ci" && git -C "$t/kn" config user.email t@t && git -C "$t/kn" config user.name t
+    printf '%s\n' "vm_test_known='" '    alone' '    modules-state' '    modules-state-update' "'" >"$t/kn/ci/vm.sh"
+    git -C "$t/kn" add ci && git -C "$t/kn" commit -qm known && git -C "$t/kn" update-ref refs/remotes/origin/main HEAD
+    : >"$t/jobnames"
+    rep=$(
+        cd "$t/kn" || exit 1
+        # shellcheck disable=SC2030,SC2034,SC2317 # (the stubs are the subshell's)
+        api() {
+            case $1 in
+            resources) echo '[{"kind": "Node", "metadata": {"name": "abcdefghijklmnopqrst"}, "status": {"state": "ready"}}]' ;;
+            apply) jq -r '.[] | select(.kind == "Job") | .metadata.name' >>"$t/jobnames" ;;
+            volumes/*) cat >/dev/null ;;
+            resources/*) echo '{"status": {"state": "succeeded"}}' ;;
+            logs/*) echo '{"data": "SUMMARY exit=0"}' ;;
+            esac
+        }
+        sleep() { :; }
+        timeout=1 KITH_REMOTE=a:1 KITH_REMOTE_CREDS=$t vm modules-state,modules-state-update HEAD
+    ) || die "--vm of two names that ci/vm.sh lists failed: $rep"
+    [ -z "$(awk 'length($0) > 63' "$t/jobnames")" ] || die "a Job name is over 63 characters: $(cat "$t/jobnames")"
+    grep -Eq '^ci-abcdefghijklmnopqrst-.{8}-modules-state-[0-9]{10}$' "$t/jobnames" || die "no Job for modules-state: $(cat "$t/jobnames")"
+    grep -Eq '^ci-abcdefghijklmnopqrst-.{8}-modules-state-up-[0-9]{10}$' "$t/jobnames" || die "no Job for modules-state-update: $(cat "$t/jobnames")"
+    code=0
+    (cd "$t/kn" && vm modules-stat HEAD) >/dev/null 2>&1 || code=$?
+    [ "$code" = 64 ] || die "--vm: a name ci/vm.sh does not list was not refused (exit $code)"
+    ok "--vm: hyphenated names ci/vm.sh lists run, with Job names of 63 characters at most; a name it does not list is refused before any Job"
+    # a Job's state is printed as it changes, with the seconds it took to change
+    mkdir "$t/poll" && mkdir "$t/poll/in" && : >"$t/poll/in/x.bundle"
+    printf '%s\n' running running succeeded >"$t/states"
+    (
+        # shellcheck disable=SC2030,SC2034,SC2317 # (the stubs are the subshell's)
+        api() {
+            case $1 in
+            apply | volumes/*) cat >/dev/null ;;
+            resources/Job/*)
+                s=$(sed -n 1p "$t/states")
+                sed -i 1d "$t/states"
+                echo "{\"status\": {\"state\": \"${s:-succeeded}\"}}" ;;
+            logs/*) echo '{"data": "SUMMARY exit=0"}' ;;
+            esac
+        }
+        sleep() { :; }
+        timeout=300 one n1 0 1 "$c" "$bases" "" "$t/poll"
+    ) 2>"$t/poll.err" || die "one, with a Job that runs, failed: $(cat "$t/poll.err")"
+    grep -q 'n1: running after 15 s$' "$t/poll.err" && grep -q 'n1: succeeded after 45 s$' "$t/poll.err" || die "a Job's states are not printed as they change: $(cat "$t/poll.err")"
+    ok "a Job's state is printed as it changes, with the seconds it took"
+    # a poll that fails, or is answered with an error, keeps the last state: a --vm Job that runs is not taken
+    # for one that nothing placed, and is waited for to its end
+    mkdir "$t/pf"
+    printf '%s\n' running running down error running succeeded >"$t/states"
+    (
+        # shellcheck disable=SC2030,SC2034,SC2317 # (the stubs are the subshell's)
+        api() {
+            case $1 in
+            apply | volumes/*) cat >/dev/null ;;
+            resources/DeviceClaim/*) echo '{}' ;;
+            resources/Job/*)
+                [ "${2-}" != -X ] || return 0
+                s=$(sed -n 1p "$t/states")
+                sed -i 1d "$t/states"
+                case $s in
+                down) return 28 ;;
+                error) echo '{"error": "no leader"}' ;;
+                *) echo "{\"status\": {\"state\": \"$s\"}}" ;;
+                esac ;;
+            logs/*) echo '{"data": "SUMMARY exit=0"}' ;;
+            esac
+        }
+        sleep() { :; }
+        timeout=300 pending=30 one n1 0 1 "$c" "$bases" "" "$t/pf" alone
+    ) 2>"$t/pf.err" || die "one, with a poll that fails, failed: $(cat "$t/pf.err")"
+    [ "$(cat "$t/pf/0.state")" = succeeded ] || die "a failed poll ended the wait for a Job that runs: $(cat "$t/pf/0.log")"
+    ! grep -q 'pending after' "$t/pf.err" || die "a failed poll is printed as a state: $(cat "$t/pf.err")"
+    ok "a poll that fails keeps the Job's last state"
+    # a Job's log that cannot be fetched is said so in the node's log, not left empty
+    mkdir "$t/lf" && mkdir "$t/lf/in" && : >"$t/lf/in/x.bundle"
+    (
+        # shellcheck disable=SC2030,SC2034,SC2317 # (the stubs are the subshell's)
+        api() {
+            case $1 in
+            apply | volumes/*) cat >/dev/null ;;
+            resources/Job/*) echo '{"status": {"state": "succeeded"}}' ;;
+            logs/*) return 56 ;;
+            esac
+        }
+        sleep() { :; }
+        timeout=300 one n1 0 1 "$c" "$bases" "" "$t/lf"
+    ) 2>/dev/null || die "one, with its log out of reach, failed"
+    grep -q 'the log of .* could not be fetched' "$t/lf/0.log" || die "a log out of reach is empty, not said so: $(cat "$t/lf/0.log")"
+    ok "a Job's log that cannot be fetched is said so in the node's log"
+    # a node's cache held by another run: the Job says it waits, then runs once the lock is free, fan's and --vm's alike
+    for mode in fan vm; do
+        mkdir -p "$t/lk-$mode/in" && cp "$t/dir/in/"* "$t/lk-$mode/in/" || die "no bundle for the lock test"
+        (exec 9>"$t/lk-$mode/lock" && flock 9 && : >"$t/lk-$mode.held" && sleep 1) &
+        holder=$!
+        until [ -f "$t/lk-$mode.held" ] || ! kill -0 "$holder" 2>/dev/null; do sleep 0.1; done
+        [ -f "$t/lk-$mode.held" ] || die "$mode: the lock holder did not take the lock"
+        if [ "$mode" = fan ]; then script=$job_script; else script=$vm_script; fi
+        (
+            export CACHE="$t/lk-$mode" WORK="$t/lkw-$mode" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" ARGS=--workspace \
+                IDX=0 N=1 PART="$part" CAP_MB=100 PATH="$t/bin:$PATH" FAKE_LIST="$t/list" FAKE_RAN="$t/ran" \
+                TEST=alone SCRIPT="$vm_script" PKGS=qemu FROM="$t/from"
+            sh -c "$script"
+        ) >"$t/lk-$mode.out" 2>&1 || true
+        wait "$holder"
+        grep -q 'waiting for another run' "$t/lk-$mode.out" || die "$mode did not say it waits for the lock: $(cat "$t/lk-$mode.out")"
+        grep -q '^SUMMARY exit=0 ' "$t/lk-$mode.out" || die "$mode did not run once the lock was free: $(cat "$t/lk-$mode.out")"
+    done
+    ok "a Job waiting for its node's cache lock says so, then runs (fan and --vm)"
     # rollout and kube: what a machine of one's own has, the Job makes first
     # shellcheck disable=SC2016 # (the stub's)
     printf '#!/bin/sh\necho "cargo $*" >>"$FAKE_RAN"\n' >"$t/bin/cargo" && chmod +x "$t/bin/cargo"

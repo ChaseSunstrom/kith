@@ -120,13 +120,16 @@ def test_the_compare_only_rows_are_one_raw_line_each():
     # Both blocks write the row with printf: a JSON limit's \n escape must stay two characters in the raw file.
     compare = open(os.path.join(HERE, "compare.sh")).read()
     out = sw.run(Fake(fail=ValueError("a\nb")), "k3s", {})
-    for nth, var, prefix in ((0, "said", "kith tried "), (1, "more", "k3s tried ")):
+    # (k3s-wg runs the k3s block, under its own label: compare.sh sets `label` before it.)
+    blocks = ((0, "said", "kith"), (1, "more", "k3s"), (1, "more", "k3s-wg"))
+    for nth, var, label in blocks:
+        prefix = f"{label} tried "
         with tempfile.TemporaryDirectory() as tmp:
             raw = os.path.join(tmp, "raw")
-            run_block(only_block(compare, nth), raw, **{var: json.dumps(out)})
+            run_block(only_block(compare, nth), raw, label=label, **{var: json.dumps(out)})
             with open(raw) as f:
                 lines = f.read().splitlines()
-        assert len(lines) == 1 and json.loads(lines[0][len(prefix):]) == out, (prefix, lines)
+        assert len(lines) == 1 and lines[0].startswith(prefix) and json.loads(lines[0][len(prefix):]) == out, (prefix, lines)
 
 
 def test_a_newline_in_the_limit_is_one_raw_line():

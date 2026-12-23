@@ -117,6 +117,19 @@ pub fn kept_mask(policy: &Policy) -> Option<u64> {
 /// The capabilities kithd cut itself to, as a mask; unset where it did not.
 static CUT: OnceLock<u64> = OnceLock::new();
 
+/// The mask kithd cut itself to, if it did.
+pub fn was_cut() -> Option<u64> {
+    CUT.get().copied()
+}
+
+/// What the root part cut itself to, for the Node's status as the serving part says it: it is the root
+/// part that starts what a node runs.
+pub fn told_cut(mask: Option<u64>) {
+    if let Some(mask) = mask {
+        let _ = CUT.set(mask);
+    }
+}
+
 /// Drops from the calling thread's bounding set every capability the kernel has (read from
 /// `/proc/sys/kernel/cap_last_cap`, so one a later kernel adds is dropped too) that `kept`
 /// does not name. Needs CAP_SETPCAP.
