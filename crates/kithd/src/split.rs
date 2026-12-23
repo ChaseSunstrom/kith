@@ -54,7 +54,7 @@ const GUARD: Duration = Duration::from_secs(60);
 
 /// What this kithd does not do with `--split`: each needs root in the part that reads the network
 /// still. Said at the start and where one of them is asked for.
-pub const NOT_YET: &str = "--mdns, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up, copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity, `kith run`, joining with --roaming, encrypting a node that runs, adding a FIDO2 key, and updates of kith OS";
+pub const NOT_YET: &str = "--mdns, netboot, the house's address, exits, seats, Volumes that are shared, encrypted, backed up, copied, or read and written through the API, second disks, VMs, git Sources, a Workload's Identity, `kith run`, joining with --roaming, encrypting a node that runs, and adding a FIDO2 key";
 
 /// What a serving part says of a thing the root part does not do for it.
 pub fn lacks(what: &str) -> String {
@@ -1530,6 +1530,10 @@ fn watch(holding: &Holding, ended: &(Mutex<bool>, Condvar), tell: &std::sync::mp
             kith_runtime::reap_orphans(&mains);
         }
         drop(still);
+        // (Found by this part itself, whatever is asked of it: the floor of the releases it takes.)
+        if let Some(Ok(mut system)) = holding.rest.system.as_ref().map(Mutex::try_lock) {
+            system.settled();
+        }
         // (Not waited for: a part whose pass is being made has not lapsed.)
         if let Some(Ok(mut people)) = holding.rest.people.as_ref().map(Mutex::try_lock) {
             people.lapse();

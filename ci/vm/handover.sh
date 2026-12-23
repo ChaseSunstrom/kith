@@ -108,6 +108,13 @@ EOF
             again "$process_was"
             boot boot4
             [ "$bootid" != "$boot_id" ] || fail "release d did not change the boot id"
+            if [ -n "${KITH_NODE_SPLIT:-}" ]; then
+                # (Four starts of the machine and one hand-over.)
+                parts=$(said_count "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' G)
+                [ "$parts" -ge 5 ] || fail "the node was two processes $parts times, not at each of its five starts"
+                ! said_in "$work/n1.log" 'going on as ONE process' || fail "the node went on as one process"
+                echo "vm.sh: (the node was two processes at each start: $parts)" >&2
+            fi
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
             echo "vm.sh: ok: one node on disk files: a full release restarted it into slot b; a release that differs in kithd alone was handed over to with the boot id and the pod's process kept (it says 9.0.1, as the node does, with no restart); the version floor required a restart into slot a; another kernel required a restart into slot b"
             exit 0

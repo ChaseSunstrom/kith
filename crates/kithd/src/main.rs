@@ -1510,6 +1510,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         let keys = update::keys(args.release_key.clone(), &opened.state);
         Mutex::new(crypt::Keeper::new(record, config, key, keys))
     });
+    rest.system = update::system::System::new(args.release_key.clone(), &opened.state, true).map(Mutex::new);
     // (The device and what it may reach are of this node's own arguments, never of what is asked.)
     match args.people {
         Some(port) => rest.people = Some(Mutex::new(levels::Part::new(people_config(&args), port))),
@@ -1842,12 +1843,8 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             };
             let controllers = controllers::run(shared.clone(), stopping.clone());
             let plans = update::run(shared.clone(), stopping.clone());
-            let system = async {
-                if !serving {
-                    let keys = args.release_key.clone();
-                    update::node(shared.clone(), state.clone(), keys, args.lan_releases, stopping.clone()).await;
-                }
-            };
+            let keys = args.release_key.clone();
+            let system = update::node(shared.clone(), state.clone(), keys, args.lan_releases, stopping.clone());
             let key = async {
                 let keeper = match split::told() {
                     Some(told) => told.lock.clone().map(|id| (crypt::Side::There, id)),

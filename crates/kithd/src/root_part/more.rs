@@ -116,6 +116,9 @@ pub enum More {
     /// What the lock record of the encrypted state is asked (`crypt::Keeper`): the state's key and the
     /// record's secret are the root part's, and in no answer.
     Lock(crate::crypt::Lock),
+    /// What an update of kith OS asks of the slots, the release keys and the floor (`update::system`): one that
+    /// is taken comes beside the request.
+    System(crate::update::system::Ask),
 }
 
 /// What the root part is told of the cluster and the store. (A second telling that differs is
@@ -202,6 +205,7 @@ pub enum Said {
     Notes(Vec<String>),
     /// What the keeper of the lock record says.
     Locked(crate::crypt::Locked),
+    System(crate::update::system::Told),
 }
 
 /// One pod as it was counted (`storage::Pod`'s numbers).
@@ -287,13 +291,14 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
             }
         }
         More::Entered { .. } => Ok(()),
+        More::System(ask) => crate::update::system::check(ask),
     }
 }
 
 /// How many files come beside a [`More`].
 pub fn files_of(more: &More) -> usize {
     match more {
-        More::Files { .. } | More::People => 1,
+        More::Files { .. } | More::People | More::System(crate::update::system::Ask::Take { .. }) => 1,
         More::Render => 2,
         _ => 0,
     }
@@ -340,6 +345,8 @@ pub struct Rest {
     node: Mutex<Option<(Ipv6Addr, String)>>,
     /// The lock record and the key of an encrypted state.
     pub lock: Option<Mutex<crate::crypt::Keeper>>,
+    /// The system of kith OS this node runs, and the slot for the next.
+    pub system: Option<Mutex<crate::update::system::System>>,
     /// The people's device, on a node started with `--people`.
     pub people: Option<Mutex<crate::levels::Part>>,
     /// How many serving parts there were before this one.
@@ -372,6 +379,8 @@ impl Rest {
     pub fn again(&self) {
         self.before.fetch_add(1, Ordering::Relaxed);
         self.stopping.store(false, Ordering::Relaxed);
+        // (It said it handed over to a kithd that is staged, and ended otherwise.)
+        crate::init::HANDING_OVER.store(false, Ordering::Relaxed);
         *self.beat.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // (Programs run for somebody who was on the other end: nobody is.)
         let entered = std::mem::take(&mut *self.entered.lock().unwrap_or_else(|e| e.into_inner()));
@@ -662,6 +671,35 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             pods()?.served_again();
             done(Ok(()))
         }
+        More::System(ask) => {
+            let system = rest.system.as_ref().ok_or("this node does not run kith OS")?;
+            // (One asks at a time: the lane of what is done at once does not wait for an update that is written.)
+            let mut system = match system.try_lock() {
+                Ok(system) => system,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Err("an update is being written".into()),
+            };
+            let (release, back) = match ask {
+                crate::update::system::Ask::Take { release, back } => (release, back),
+                ask => return Ok((Said::System(system.act(ask)?), Vec::new())),
+            };
+            let mut file = files.remove(0);
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err("an update is not a regular file".into());
+            }
+            std::io::Seek::rewind(&mut file).map_err(text)?;
+            let _walks = rest.walking.read().unwrap_or_else(|e| e.into_inner());
+            let (told, boots) = system.take(&mut file, &release, back)?;
+            if let Some(boots) = boots {
+                let ahead = |boots| match &rest.lock {
+                    Some(keeper) => keeper.lock().unwrap_or_else(|e| e.into_inner()).ahead(boots),
+                    None => Ok(None),
+                };
+                let version = release["version"].as_str().unwrap_or_default();
+                crate::update::system::sealed(version, boots.and_then(ahead));
+            }
+            Ok((Said::System(told), Vec::new()))
+        }
         More::Lock(lock) => {
             let keeper = rest.lock.as_ref().ok_or("the state of this node is not encrypted")?;
             let locked = keeper.lock().unwrap_or_else(|e| e.into_inner()).act(lock);
@@ -868,6 +906,14 @@ pub fn people(asked: &crate::levels::Asked) -> Result<Vec<String>, String> {
 pub fn lock(lock: crate::crypt::Lock) -> Result<crate::crypt::Locked, String> {
     said(More::Lock(lock), Vec::new(), |said| match said {
         Said::Locked(locked) => Some(locked),
+        _ => None,
+    })
+}
+
+/// `ask` of this node's system, by the root part: an update to take is in `file`.
+pub fn system(ask: crate::update::system::Ask, file: Option<File>) -> Result<crate::update::system::Told, String> {
+    said(More::System(ask), file.into_iter().collect(), |said| match said {
+        Said::System(told) => Some(told),
         _ => None,
     })
 }

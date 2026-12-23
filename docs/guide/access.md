@@ -450,7 +450,7 @@ source of the version you install, runs a node with the flag in a virtual machin
 **A node that has the flag already becomes two processes with this update.** Before, the flag gave kithd
 one process that asked itself. Take it away before you update, unless you want what is described here. That
 goes for a node with `--people` too, which was one process until now: there a level that names an `exit` has
-no internet, and shares, backups and updates of kith OS stop.
+no internet, and shares and backups stop.
 
 `kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
 you start keeps root and does only what is on a typed list. It starts the other, which does all that
@@ -499,8 +499,12 @@ A node started with `--split` does not do these yet:
 | giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |
 | backups of a Volume on the node | the Backup's `status.message` says so |
 | git Sources, while the node leads the cluster | the Source is in `error`, and says so |
-| updates of kith OS (start the node without the flag to update it) | the UpdatePlan has the node as failed at once, with the reason |
 | the house's address, while the node leads the cluster | the log says so; no other node has it meanwhile |
+
+Such a node takes updates of kith OS, with two differences. It keeps the update on its state partition until
+it is written, so it needs that much room there (tens of megabytes). And **it takes none before it has a release
+key**, where another node takes the key of the first release it sees: give it one with `--release-key`, or
+build its image with one.
 
 Where kithd does not split, or the second process does not start, it ends and says why. On kith OS
 nothing else would start the machine's kithd. There a node that was never split goes on as one process,

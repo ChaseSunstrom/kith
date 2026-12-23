@@ -17,7 +17,7 @@ use serde::Deserialize;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-const HEADER: usize = 4096;
+pub const HEADER: usize = 4096;
 /// Why an update is not written yet: nothing is wrong with it, and it may be tried again.
 pub const TOO_EARLY: &str = "the slot this node runs from is not marked good yet: an update waits for that";
 
@@ -217,6 +217,17 @@ pub fn signed<'a>(
     }
 }
 
+/// The version the header `block` names, and how long the whole update is.
+pub fn size(block: &[u8]) -> Result<(String, u64), String> {
+    let header = header(block)?;
+    let mut sizes = header.pieces.iter().map(|piece| piece.size);
+    let size = sizes.try_fold(HEADER as u64, u64::checked_add);
+    Ok((
+        header.version,
+        size.ok_or("this update's pieces are larger than any disk")?,
+    ))
+}
+
 /// Where a slot is: its two partitions and the ESP's directory of kernel images, and the
 /// state partition's root (where a feature's modules images go, `os/modules-SLOT.img`).
 pub struct Places {
@@ -238,7 +249,7 @@ fn modules_files(state: &Path, slot: char) -> [PathBuf; 2] {
 }
 
 /// Bytes free on the file system of `at`.
-fn free_bytes(at: &Path) -> Result<u64, String> {
+pub fn free_bytes(at: &Path) -> Result<u64, String> {
     let fs = nix::sys::statvfs::statvfs(at).map_err(|e| format!("{}: {e}", at.display()))?;
     Ok(fs.blocks_available() * fs.fragment_size())
 }
@@ -588,11 +599,7 @@ pub fn stick_trailer(from: &mut (impl Read + Seek)) -> Result<String, String> {
     let mut block = [0; HEADER];
     from.read_exact(&mut block)
         .map_err(|e| format!("this is not a kith OS update: {e}"))?;
-    let size = header(&block)?
-        .pieces
-        .iter()
-        .try_fold(HEADER as u64, |at, piece| at.checked_add(piece.size))
-        .ok_or("this update's pieces are larger than any disk")?;
+    let (_, size) = size(&block)?;
     let mut trailer = Vec::new();
     let read = from
         .seek(SeekFrom::Start(size))
@@ -762,6 +769,9 @@ pub fn keep_signed(
 /// What [`keep_signed`] kept for `slot`: the signature, the key, and the header block.
 pub fn kept_signed(state: &Path, slot: char) -> Result<(String, String, Vec<u8>), String> {
     let file = state.join(format!("os-release-signed-{slot}"));
+    if crate::split::planted(&file) {
+        return Err(format!("the release header kept for slot {slot} is not root's own"));
+    }
     let bytes = std::fs::read(&file).map_err(|e| format!("no release header is kept for slot {slot} ({e})"))?;
     let text = |line: Option<&[u8]>| line.and_then(|line| std::str::from_utf8(line).ok()).map(str::to_string);
     let mut parts = bytes.splitn(3, |byte| *byte == b'\n');

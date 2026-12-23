@@ -20,6 +20,7 @@
 // ponytail: one worker a lane. A pool of them is for when that is measured to matter (T-0812).
 
 use super::*;
+use crate::update::system::Ask as System;
 use kith_dm_sys::{MOST_FDS, recv_fds, send_fds};
 use std::io::ErrorKind;
 use std::net::Shutdown;
@@ -109,6 +110,7 @@ impl Lane {
                     | More::Aside { sweep: true, .. }
                     | More::Count { .. }
                     | More::Unused { .. }
+                    | More::System(System::Take { .. } | System::Stage | System::Withdraw)
                     | More::Render => Lane::Bulk,
                     _ => Lane::Quick,
                 },

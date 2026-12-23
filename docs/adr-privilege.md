@@ -223,7 +223,8 @@ on a node in use.
 | `Lock` | built (T-0609): the state's key and the record's secret are in the root part alone | `crypt/lock.rs` |
 | The release keys and the floor on the root part's side | built: files of root's, whose names the serving part cannot take | `split.rs` (`SAY_NOTHING`) |
 | The people's device, its peers, table and rules | built (T-1092) | `levels.rs` (`Part`, `Asked`), `people.rs` |
-| `Update`, `Reboot`, `Share`, `Unshare`, `Remote`, an encrypted Volume's key | not built: a node with `--split` does not do these | `split::NOT_YET`, `unserved.rs` |
+| `Update` | built (T-1090): see "An update of kith OS" | `update/system.rs` |
+| `Share`, `Unshare`, `Remote`, an encrypted Volume's key | not built: a node with `--split` does not do these | `split::NOT_YET`, `unserved.rs` |
 | The measurements, and the flag on by default | not done (T-0812) | |
 
 What a node with `--split` does not do is in `split::NOT_YET`, is said at its start and in the access guide,
@@ -287,6 +288,19 @@ that has not said for 5 minutes that it runs is killed too, and followed. The co
 part's own, in `/run/kith/serving-ends`; none on a system that is on trial, which would be found good for the wait.
 
 Started without the flag, kithd takes the files back for root and is one process again.
+
+**An update of kith OS (T-1090).** The serving part fetches it, which one process does as root, into a file with
+no name on the state disk, and gives root the file with what the OSRelease says of it. The root part asks
+nothing of who fetched it. It looks at the release's key (given, kept, or the image's), at the floor, and at
+the signature and the version in the header, and then at each piece's hash as it writes it: a file changed
+meanwhile is a damaged update. It never takes the first key it sees on trust, as one process does.
+It names what it writes itself: the slot by the one that runs, the boot entry by the next number on the ESP.
+The floor rises, and handed-over keys are taken, only when the root part finds its own slot marked good. There is no
+`Reboot`: on kith OS the machine restarts when the serving part ends well, which it always could do.
+A hand-over to a new kithd is of a release that was taken in that way, and
+reads that kithd out of the slot just written. **What a serving part that was taken can still do**: write the other slot again with a real
+release of a key held here that is not under the floor, call such an update off, have a failed one tried again,
+and restart the machine. It cannot make its own code root's.
 
 **How it differs from the design above.** The serving part confines itself, after `exec`, rather than
 being started confined.

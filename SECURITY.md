@@ -509,7 +509,8 @@ Only the newest version is fixed. There are no security releases of older ones.
   500,000 steps, nested 3,000 deep and 1 MB of output or is refused, and it can read
   the package's own `templates/` and nothing else (no file of the node, no time, no
   network).
-- **kith OS updates** are taken only with a signature, and never to an older version.
+- **kith OS updates** are taken only with a signature, and never to an older version. A node started with
+  `--split` fetches them in the part that has no root, and takes none before it has a release key.
 - **The node's own registry** (`127.0.0.1:5000`, the cluster's Images) answers that
   node's kithd and nothing else on the node, though every process and container of the
   node can connect to it. For each start kithd makes a password and, when the registry

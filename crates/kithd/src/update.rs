@@ -22,6 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+pub mod system;
+use system::{Ask, Side, Told};
+
 /// A node told to update that has said nothing of the new version for this long has
 /// failed: it is not coming back by itself.
 const PATIENCE: u64 = 15 * 60;
@@ -1302,6 +1305,13 @@ fn tried(state: &Path) -> PathBuf {
     state.join("os-update.json")
 }
 
+/// The note of what was tried, if there is one. (Not one that a serving part of kithd's put there.)
+fn noted(state: &Path) -> Option<Tried> {
+    let file = tried(state);
+    let text = (!crate::split::planted(&file)).then(|| std::fs::read(&file).ok())??;
+    serde_json::from_slice(&text).ok()
+}
+
 /// Forget the update that was tried: the note is removed, and the directory written out,
 /// so a power cut does not bring it back (a stale "failed" in the node's status).
 fn forget(state: &Path) -> std::io::Result<()> {
@@ -1333,9 +1343,7 @@ fn boot_report(state: &Path, version: &str, slot: char, whose: &str, tried_on_es
 /// The report of this node's update (see `Tried`). `tried_on_esp` is what the ESP says of the other slot's
 /// image ([`tried_on_esp`]), asked only for a note of a download (`download_note`).
 fn report_tried(state: &Path, version: &str, slot: char, whose: &str, tried_on_esp: bool) -> Value {
-    let was: Option<Tried> = std::fs::read(tried(state))
-        .ok()
-        .and_then(|text| serde_json::from_slice(&text).ok());
+    let was = noted(state);
     let runs = json!({ "version": version, "slot": slot.to_string(), "releaseKeys": whose });
     match was {
         Some(tried) if tried.version == version => {
@@ -1372,10 +1380,7 @@ fn report_tried(state: &Path, version: &str, slot: char, whose: &str, tried_on_e
 /// Whether the note says a download was under way and no try is known to have failed: only then is the
 /// ESP asked whether the image got there ([`tried_on_esp`]).
 fn download_note(state: &Path) -> bool {
-    std::fs::read(tried(state))
-        .ok()
-        .and_then(|text| serde_json::from_slice::<Tried>(&text).ok())
-        .is_some_and(|note| note.fetching && note.why.is_empty())
+    noted(state).is_some_and(|note| note.fetching && note.why.is_empty())
 }
 
 /// Whether the other slot's image was made bootable, as the kernel images directory `linux` (`EFI/Linux`
@@ -1588,6 +1593,20 @@ impl Keys {
         self.kept.with_extension("next")
     }
 
+    /// What waits there: none where there is nothing. What a serving part of kithd's put there is not taken, or
+    /// it would choose whose releases this node takes: it is removed.
+    fn waiting(&self) -> std::io::Result<Option<String>> {
+        let next = self.next();
+        if crate::split::planted(&next) {
+            eprintln!("kithd: {}: not root's own: removed", next.display());
+            std::fs::remove_file(&next)?;
+        }
+        match std::fs::read_to_string(&next) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            waiting => waiting.map(Some),
+        }
+    }
+
     /// The keys `release` hands over to, as this node keeps them once it runs it. None: it
     /// hands nothing over, or this node was started with its keys, or its keys were handed
     /// over at that version or a later one already (an old release, shown again to bring a
@@ -1652,7 +1671,7 @@ impl Keys {
         let next = self.next();
         let failed = |e: std::io::Error| format!("keeping the keys the release hands over ({}): {e}", next.display());
         let handed = self.handed(release, version, header)?;
-        let waiting = std::fs::read_to_string(&next).unwrap_or_default();
+        let waiting = self.waiting().map_err(failed)?.unwrap_or_default();
         if waiting.lines().next() == Some(&format!("{SINCE}{runs}")) {
             return Err(crate::os::TOO_EARLY.into());
         }
@@ -1670,18 +1689,20 @@ impl Keys {
     /// Not before: an update that does not come up is tried again, under the keys it had.
     fn taken(&self, version: &str) -> Result<bool, String> {
         let failed = |e: std::io::Error| format!("taking the keys handed over ({}): {e}", self.kept.display());
-        let next = match std::fs::read_to_string(self.next()) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            next => next.map_err(failed)?,
+        let Some(next) = self.waiting().map_err(failed)? else {
+            return Ok(false);
         };
         if next.lines().next() != Some(&format!("{SINCE}{version}")) {
             return Ok(false);
         }
         // (Stopped after the keys were written and before the note was removed: only that is left.)
         if std::fs::read_to_string(&self.kept).ok().as_deref() != Some(&next) {
-            match std::fs::copy(&self.kept, self.kept.with_extension("before")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failed(e)),
-                _ => {}
+            // (Written as a file of its own: a link at that name is not followed.)
+            match std::fs::read(&self.kept) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                had => had
+                    .and_then(|had| crate::pki::write_whole(&self.kept.with_extension("before"), &had))
+                    .map_err(failed)?,
             }
             crate::pki::write_whole(&self.kept, next.as_bytes()).map_err(failed)?;
         }
@@ -1931,7 +1952,7 @@ fn forgo_failed_hand_over(state: &Path, os_release: &str, record: &Path, exe: &P
         why: "the kithd handed over to failed".into(),
         fetching: false,
     };
-    if let Err(e) = crate::pki::write_whole(&self::tried(state), &serde_json::to_vec(&tried).expect("text")) {
+    if let Err(e) = tried.write(state) {
         eprintln!("kithd: update: noting the failed hand-over: {e}");
     }
 }
@@ -2146,148 +2167,6 @@ fn keep_written(
     }
 }
 
-/// The update file at `url`, into this node's other slot, if it is the release's: signed
-/// by its key, and the version it says. Not from this node or its own networks (their
-/// private ranges only with `lan`, `--lan-releases`): an OSRelease is written by whoever
-/// may write one, and kithd fetches as root.
-#[allow(clippy::too_many_arguments)]
-async fn fetch(
-    url: &str,
-    wanted: String,
-    release: &Value,
-    slot: char,
-    keys: &Keys,
-    runs: &str,
-    back: bool,
-    lan: bool,
-) -> Result<(u64, Option<String>), String> {
-    let text = |field: &str| release[field].as_str().map(str::to_string);
-    let (signature, public) = (text("signature"), text("publicKey"));
-    above(&keys.floor, &wanted)?;
-    let first = keys.refused(public.as_deref())?;
-    let ahead = keys.seals_ahead(public.as_deref(), back);
-    let (kept, runs, keys, release) = (keys.kept.clone(), runs.to_string(), keys.clone(), release.clone());
-    // (Said without the address: it may hold a password or a signed query.)
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("the release's image address: {e}"))?;
-    let (mut response, came_from) = get(parsed, lan).await?;
-    let failed = |e: reqwest::Error| format!("fetching {}: {}", shown(&came_from), e.without_url());
-    // What arrives is written as it arrives: an update is tens of megabytes, a node may
-    // have little memory, and the writer checks every piece against the signed header.
-    let (send, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-    struct Arriving<'a>(&'a mut tokio::sync::mpsc::Receiver<Vec<u8>>, Vec<u8>, usize);
-    impl std::io::Read for Arriving<'_> {
-        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-            if self.2 == self.1.len() {
-                match self.0.blocking_recv() {
-                    Some(more) => (self.1, self.2) = (more, 0),
-                    None => return Ok(0),
-                }
-            }
-            let some = into.len().min(self.1.len() - self.2);
-            into[..some].copy_from_slice(&self.1[self.2..self.2 + some]);
-            self.2 += some;
-            Ok(some)
-        }
-    }
-    // The signed digest of the new kithd, when the header says kithd alone differs.
-    let only = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
-    let said = only.clone();
-    // The header the writer vouched for, kept for the slot once the slot is written (T-1462).
-    let vouched_header = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
-    let vouching = vouched_header.clone();
-    let (state, kept_signature, kept_public) = (keys.state.clone(), signature.clone(), public.clone());
-    let writer = tokio::task::spawn_blocking(move || {
-        let only = said;
-        let running = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-        let public = public.clone();
-        let vouched = |header: &[u8]| -> Result<(), String> {
-            // (Decided here, before a slot is written, on the signed header: the slot is written
-            // whichever way it is, and a reboot into it is the way back.)
-            let running_image = crate::os::running_image_here(slot).unwrap_or_default();
-            let check = Vouch {
-                signature: signature.as_deref(),
-                public: public.as_deref(),
-                wanted: &wanted,
-                back,
-                runs: &runs,
-                keys: &keys,
-                slot,
-                running: &running_image,
-            };
-            let (version, kithd) = vouch(&check, header)?;
-            // (The first release this node takes, signed and the version asked for: its key is the
-            // one it takes from now on.)
-            if let (true, Some(public)) = (first, &public) {
-                let keep = crate::pki::write_whole(&kept, keys.first_kept(public).as_bytes());
-                keep.map_err(|e| format!("keeping the release's key ({}): {e}", kept.display()))?;
-            }
-            *only.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = kithd;
-            keys.pend(&release, &version, header, &runs)?;
-            *vouching.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(header.to_vec());
-            Ok(())
-        };
-        crate::os::into_slot(
-            &mut Arriving(&mut pieces, Vec::new(), 0),
-            slot,
-            &running,
-            vouched,
-            ahead,
-        )
-    });
-    let mut cut = None;
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                // (The writer has stopped reading: it has what it needs, or has refused.)
-                if send.send(chunk.to_vec()).await.is_err() {
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                cut = Some(failed(e));
-                break;
-            }
-        }
-    }
-    drop(send);
-    let wrote = writer.await.map_err(|e| e.to_string())?;
-    let header = vouched_header
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    keep_written(
-        &state,
-        crate::os::other(slot),
-        kept_signature.as_deref(),
-        kept_public.as_deref(),
-        header.as_deref(),
-        &wrote,
-    );
-    match (wrote, cut) {
-        (Ok((Some((version, armed)), boots)), _) => {
-            // (The update is in the other slot whatever comes of this: a key not sealed ahead
-            // is a node that asks the cluster for it at its next start, as before.)
-            match boots {
-                Some(Ok(boots)) => match crate::crypt::ahead(boots).await {
-                    Ok(Some(_)) => {
-                        eprintln!("kithd: update: the key of this node's state is sealed ahead for {version}")
-                    }
-                    Ok(None) => {}
-                    Err(why) => eprintln!("kithd: update: no key is sealed ahead for {version}: {why}"),
-                },
-                Some(Err(why)) => eprintln!("kithd: update: no key is sealed ahead for {version}: {why}"),
-                None => {}
-            }
-            let only = only.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-            Ok((armed, only))
-        }
-        (Ok((None, _)), _) => Err("that release is what this node runs already, under another version".into()),
-        (Err(_), Some(cut)) => Err(cut),
-        (Err(e), None) => Err(e),
-    }
-}
-
 /// A fresh boot still awaiting confirmation is retried without reporting a failed release.
 async fn wait_for_slot(state: &Path, why: &str) -> bool {
     if why != crate::os::TOO_EARLY {
@@ -2298,6 +2177,9 @@ async fn wait_for_slot(state: &Path, why: &str) -> bool {
     true
 }
 
+/// How long what the root part said of the system is taken for how it is.
+const REPORTED: Duration = Duration::from_secs(5);
+
 /// A kith OS node's part: say what it runs, and when a plan says so, become the release.
 pub async fn node(
     shared: Arc<Shared>,
@@ -2306,63 +2188,48 @@ pub async fn node(
     lan: bool,
     mut stopping: watch::Receiver<bool>,
 ) {
-    let keys = crate::update::keys(keys, &state);
     if let Some(cluster) = &shared.cluster {
         let _ = MESH.set(crate::mesh::prefix(&cluster.me.ca));
     }
-    let line = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    // (After a kithd-only hand-over the root still says the old version: see `effective`.)
-    let os_release = std::fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|text| version_in(&text));
-    let (record, exe) = (Path::new(HANDED_OVER), Path::new("/proc/self/exe"));
-    if let Some(os_release) = &os_release {
-        forgo_failed_hand_over(&state, os_release, record, exe);
-    }
-    let version = os_release.map(|version| effective(version, record, exe));
-    let (Some(slot), Some(version), Some(cluster)) = (crate::init::options(&line).0.slot, version, &shared.cluster)
-    else {
+    let (Some(side), Some(cluster)) = (Side::of(keys, &state), &shared.cluster) else {
         return;
     };
-    if let Some(unkeyed) = keys.unkeyed() {
-        eprintln!("{unkeyed}");
-    }
     let me = format!("Node/{}", cluster.me.name);
     let mut generation = shared.generation.subscribe();
-    let (mut raised, mut unraised) = (false, String::new());
     // How its pods' storage limits hold, for whoever looks at the node.
-    let storage = crate::controller::storage::how(crate::controller::storage::held_at_write(&state));
+    let held = crate::split::told().map(|told| told.held);
+    let storage =
+        crate::controller::storage::how(held.unwrap_or_else(|| crate::controller::storage::held_at_write(&state)));
     // The os/features its PCI cards want, read once: a card put in later is seen at the next start.
     let wants = crate::devices::wants(Path::new("/sys"));
+    // What the root part last said of the system, and when: the store changes more often than that does.
+    let (mut last, mut unsaid): (Option<(std::time::Instant, Value)>, _) = (None, String::new());
     loop {
-        // (Its slot is marked good a little after the start, and no update is taken before.)
-        if !raised && crate::os::GOOD.load(std::sync::atomic::Ordering::Relaxed) {
-            match raise(&keys.floor, &version).and_then(|()| keys.taken(&version)) {
-                Ok(taken) => {
-                    if taken {
-                        let kept = keys.kept.display();
-                        eprintln!(
-                            "kithd: kith OS {version} handed over its release keys: this node takes releases from those in {kept} now (the ones before: {kept}.before)"
-                        );
+        let still = |(at, _): &(std::time::Instant, Value)| matches!(side, Side::There) && at.elapsed() < REPORTED;
+        let fresh = last.clone().filter(still);
+        let mut said = match fresh {
+            Some((_, said)) => said,
+            None => match side.ask(Ask::Report).await {
+                Ok(Told::Report(said)) => {
+                    last = Some((std::time::Instant::now(), said.clone()));
+                    said
+                }
+                odd => {
+                    let why = format!("kithd: what this node runs is not known: {odd:?}");
+                    if why != unsaid {
+                        eprintln!("{why}");
+                        unsaid = why;
                     }
-                    raised = true;
+                    tokio::select! {
+                        () = tokio::time::sleep(REPORTED) => {}
+                        _ = stopping.changed() => return,
+                    }
+                    continue;
                 }
-                Err(e) if e != unraised => {
-                    eprintln!("kithd: {e}");
-                    unraised = e;
-                }
-                Err(_) => {}
-            }
-        }
-        // (A note of a download cut short is told from a failed try by the ESP, mounted for the look, off the loop.)
-        let on_esp = match download_note(&state) {
-            true => tokio::task::spawn_blocking(move || tried_on_esp(slot))
-                .await
-                .unwrap_or(true),
-            false => false,
+            },
         };
-        let trial = crate::os::on_trial();
-        let mut said = boot_report(&state, &version, slot, keys.whose(), on_esp, trial);
+        let trial = said["trialVersion"].is_string();
+        let version = said["version"].as_str().unwrap_or_default().to_string();
         said["storage"] = json!(storage);
         said["wants"] = json!(wants);
         // The data disks it looked at at the start (none before it has, and on a node that is not init).
@@ -2403,7 +2270,8 @@ pub async fn node(
             (known, release, named, back)
         };
         // (No plan speaks of this node any more: what failed before may be tried again.)
-        if said["failed"].is_string() && !named && forget(&state).is_ok() {
+        if said["failed"].is_string() && !named && side.ask(Ask::Forget).await.is_ok() {
+            last = None;
             continue;
         }
         if known.is_some_and(|known| known != Some(said.clone())) {
@@ -2426,33 +2294,14 @@ pub async fn node(
             && needs_fetch(&wanted, &version, &said)
         {
             eprintln!("kithd: this node's turn in an update plan: kith OS {wanted} from {url}");
-            let mut trying = Tried {
-                version: wanted.clone(),
-                why: String::new(),
-                fetching: true,
-            };
-            let wrote = match trying.write(&state) {
-                Ok(()) => match fetch(&url, wanted.clone(), &release, slot, &keys, &version, back, lan).await {
-                    Ok(done) => {
-                        // (The image is on the ESP now: a restart that finds this note reads a try that
-                        // failed, from the image's tries alone too. A note not cleared is only that.)
-                        trying.fetching = false;
-                        if let Err(e) = trying.write(&state) {
-                            eprintln!("kithd: update: {e}: the note still says the download is on");
-                        }
-                        Ok(done)
-                    }
-                    Err(why) => Err(why),
-                },
-                Err(e) => Err(format!("keeping a note of the update: {e}")),
-            };
+            last = None;
+            let wrote = side.fetch(&url, &release, back, &state, lan).await;
             // Keep the impending reboot visible even if the plan is
             // deleted and recreated before the first heartbeat. This
             // report is replaced by the new boot or the fallback. Do
             // not restart if we cannot commit it or our turn changed.
             let turn = || still_its_turn(&shared, &cluster.me.name, &of);
-            if let Ok((armed, _)) = &wrote {
-                let armed = *armed;
+            if wrote.is_ok() {
                 let mut starting = said;
                 starting["trialVersion"] = json!(wanted);
                 starting["version"] = json!(format!("trial/{wanted}"));
@@ -2472,14 +2321,8 @@ pub async fn node(
                     _ = stopping.changed() => return,
                 };
                 if !ready {
-                    let disarmed =
-                        tokio::task::spawn_blocking(move || crate::os::esp(|esp| crate::os::disarm(esp, slot, armed))?)
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()));
-                    let kept = trying.cancel(&state, disarmed);
-                    eprintln!("kithd: no restart into kith OS {wanted}: {}", trying.why);
-                    if let Err(e) = kept {
-                        eprintln!("kithd: recording the cancelled update: {e}");
+                    if let Err(e) = side.ask(Ask::Withdraw).await {
+                        eprintln!("kithd: {e}");
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
                     continue;
@@ -2488,11 +2331,9 @@ pub async fn node(
             match wrote {
                 // (Kithd alone differs, and this kithd has a keeper to start the next: it is
                 // staged and started with no unit stopped. Else, or if that fails, the restart.)
-                Ok((_, Some(kithd))) if crate::keeper::kept().is_some() => {
-                    let staged = stage_release(crate::os::other(slot), &kithd)
-                        .and_then(|_| hand_over(Path::new(HANDED_OVER), &version, &wanted, &kithd));
-                    match staged {
-                        Ok(()) => {
+                Ok(true) => {
+                    match side.ask(Ask::Stage).await {
+                        Ok(_) => {
                             eprintln!(
                                 "kithd: kith OS {wanted} differs in kithd alone: handing over to the kithd staged"
                             );
@@ -2502,8 +2343,12 @@ pub async fn node(
                                 _ = tokio::time::sleep(crate::keeper::HANDOVER_AFTER + Duration::from_secs(1)) => {}
                                 _ = stopping.changed() => return,
                             }
-                            // (Set only now: a power-button stop during the wait is not a hand-over.)
-                            crate::init::HANDING_OVER.store(true, std::sync::atomic::Ordering::Relaxed);
+                            // (Set only now: a power-button stop during the wait is not a hand-over. By the part
+                            // that ends the machine's kithd, and by this one, which else would end what runs.)
+                            match side.ask(Ask::HandOver).await {
+                                Ok(_) => crate::init::HANDING_OVER.store(true, std::sync::atomic::Ordering::Relaxed),
+                                Err(why) => eprintln!("kithd: no hand-over ({why}): restarting instead"),
+                            }
                             shared.stop.send_replace(true);
                             return;
                         }
@@ -2514,7 +2359,7 @@ pub async fn node(
                         }
                     }
                 }
-                Ok(_) => {
+                Ok(false) => {
                     eprintln!("kithd: kith OS {wanted} is in the other slot: restarting into it");
                     shared.stop.send_replace(true);
                     return;
@@ -2524,9 +2369,13 @@ pub async fn node(
                         continue;
                     }
                     eprintln!("kithd: no update to kith OS {wanted}: {why}");
-                    trying.why = why;
+                    let failed = Ask::Failed {
+                        version: wanted,
+                        why: why.chars().take(256).collect(),
+                    };
                     // (A note that cannot be kept is an update tried again: not at once.)
-                    if trying.write(&state).is_err() {
+                    if let Err(e) = side.ask(failed).await {
+                        eprintln!("kithd: {e}");
                         tokio::time::sleep(Duration::from_secs(60)).await;
                     }
                     continue;
@@ -2544,6 +2393,25 @@ pub async fn node(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The update at `url` fetched as `wanted` by the node in one process that runs `runs` from `slot`.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch(
+        url: &str,
+        wanted: String,
+        release: &Value,
+        slot: char,
+        keys: &Keys,
+        runs: &str,
+        back: bool,
+        lan: bool,
+    ) -> Result<bool, String> {
+        let mut release = release.clone();
+        release["version"] = wanted.into();
+        let system = system::System::of(&keys.state, keys.clone(), slot, runs.into(), false);
+        let side = Side::Here(Arc::new(std::sync::Mutex::new(system)));
+        side.fetch(url, &release, back, &keys.state, lan).await
+    }
 
     /// An empty directory of this test's own.
     pub(super) fn scratch(name: &str) -> crate::scratch::Scratch {
@@ -3238,7 +3106,7 @@ mod tests {
     /// `fetch` as a node with `lan` does it, from a server that stands for one elsewhere
     /// (this thread takes loopback for outside). The image never gets further than the
     /// writer, which finds no slot here: that is what "followed to the image" says.
-    async fn fetched(url: &str, lan: bool) -> Result<u64, String> {
+    async fn fetched(url: &str, lan: bool) -> Result<bool, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _dir = scratch("redirect");
         let keys = Keys::new(vec!["aa11".into()], &_dir);
@@ -3248,7 +3116,7 @@ mod tests {
         crate::sources::LOOPBACK_IS_OUTSIDE.set(false);
         // (And a key is kept only once it has signed the update asked for.)
         assert!(!keys.kept.exists());
-        said.map(|(armed, _)| armed)
+        said
     }
 
     /// Runs `test` where [`serving`] can spawn.
