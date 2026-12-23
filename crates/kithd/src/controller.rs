@@ -5238,6 +5238,51 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         assert!(slot.input_db.is_none());
     }
 
+    /// Two kithds of one user, each of a cluster of its own with a Workload of the same name (T-1842): a
+    /// Secret's files are never those of the other's, and what one of them has no use for it does not
+    /// take from under the other's container.
+    #[test]
+    fn two_kithds_of_one_user_never_share_a_secrets_files() {
+        let (one, other) = (
+            crate::scratch::Scratch::new("memory-one"),
+            crate::scratch::Scratch::new("memory-other"),
+        );
+        let (id, slot) = (
+            "kith-w_default_t1842_0_web",
+            slot_of("Workload/default/t1842", &[], "web"),
+        );
+        let secret = |value: &str| Files {
+            mount: 0,
+            secret: true,
+            data: [("key".to_string(), value.to_string())].into(),
+            mode: 0o444,
+        };
+        let (mine, theirs) = (secret("mine"), secret("theirs"));
+        let Ok(dir) = files_dir(&one, id, &slot, &mine) else {
+            return eprintln!("no directory in memory on this machine: not checked here");
+        };
+        write_files(&one, id, &slot, std::slice::from_ref(&mine)).unwrap();
+        write_files(&other, id, &slot, std::slice::from_ref(&theirs)).unwrap();
+        let read = |state: &Path, files: &Files| {
+            std::fs::read_to_string(files_dir(state, id, &slot, files).unwrap().join("key")).unwrap()
+        };
+        assert_eq!(std::fs::read_to_string(dir.join("key")).unwrap(), "mine");
+        assert_eq!(
+            (read(&one, &mine), read(&other, &theirs)),
+            ("mine".into(), "theirs".into())
+        );
+        // The other has nothing running any more, and clears up: its own.
+        let base = files_dir(&other, id, &slot, &theirs).unwrap();
+        let base = base
+            .ancestors()
+            .find(|at| at.ends_with("replicas"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        crate::files::sweep(&[base], &BTreeSet::new());
+        assert_eq!(std::fs::read_to_string(dir.join("key")).unwrap(), "mine");
+    }
+
     /// The database follows the input devices a unit has as they are plugged and taken: a device
     /// plugged in is listed at once and one taken out goes; a unit with no database of its own
     /// (`input_db` None) is written nothing.
