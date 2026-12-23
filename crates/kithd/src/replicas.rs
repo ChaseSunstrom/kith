@@ -47,8 +47,9 @@ fn receiving(state: &Path) -> PathBuf {
 
 /// The status field that names the Volume's primary epoch: new each time the primary changes.
 pub const EPOCH: &str = "primary-epoch";
-/// The handover fields of a Volume's status: a drain's ask, its answer, and its error.
-pub const HANDOVER: [&str; 3] = ["handover", "handover-done", "handover-error"];
+/// The handover fields of a Volume's status: an admin's request (`kith volume move`), the ask of the
+/// copy (a drain's too), its answer, and its error. The leader works handovers out while any is there.
+pub const HANDOVER: [&str; 4] = ["move", "handover", "handover-done", "handover-error"];
 /// What a Volume's status says of its copies (kept when the rest of it is worked out again).
 /// (`handover*`: a drain's request that a copy take the Volume over, and its answer: see
 /// [`handover_writes`].)
@@ -1969,7 +1970,7 @@ mod tests {
         assert_eq!(wanted(&late, "b"), Some((KEY.to_string(), 2000)));
         // `alone` is on one node (its replicas were lowered): what a handover left on it goes.
         let mut lowered = store(json!({ "primary": "a", "replicas": ["b"] }));
-        let left = json!({ "handover": { "to": "b", "at": 1 }, "handover-done": { "to": "b", "at": 1 },
+        let left = json!({ "move": "b", "handover": { "to": "b", "at": 1 }, "handover-done": { "to": "b", "at": 1 },
             "handover-error": { "to": "b", "at": 1, "why": "x" } });
         patch(
             &mut lowered,
@@ -1979,7 +1980,7 @@ mod tests {
         let alone: Vec<_> = writes.iter().filter(|(key, _)| key == "Volume/default/alone").collect();
         assert_eq!(alone.len(), 1, "{writes:?}");
         assert!(
-            alone[0].1.values().all(Value::is_null) && alone[0].1.len() == 3,
+            alone[0].1.values().all(Value::is_null) && alone[0].1.len() == 4,
             "{writes:?}"
         );
         patch(&mut lowered, writes);
