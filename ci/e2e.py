@@ -16,9 +16,10 @@ They are built as a plain `cargo test` builds them (KITH_E2E is set only to run 
 rebuilds nothing a gate has just built. It needs the network (images), a cgroup of the user's
 (a login's session or `systemd-run --user --scope`) and unprivileged user namespaces.
 
-A cluster is upgraded node by node, so one test stands the last release's kithd beside today's
-(KITH_OLDER_KITHD names it). It is built here from its tag (vN...; UNRELEASED while there is none),
-once: it stays in ~/.cache/kith/older/COMMIT. Where that cannot be, the test is skipped, and says why.
+A cluster is upgraded node by node, so some tests stand an older kithd beside today's (`OLD` says
+which: the last release's by its tag, vN..., or UNRELEASED while there is none, and builds of the
+store formats around a change). Each is built here once and stays in ~/.cache/kith/older/COMMIT.
+Where one cannot be, its test is skipped, and says why.
 """
 import argparse
 import json
@@ -56,8 +57,17 @@ TARGETS = {
 IGNORED = {"cluster"}
 # Programs with a main of their own: how they end is all they say.
 PLAIN = {"mesh"}
-# The test that needs the last release's kithd, where this checkout has it.
+# The tests of `cluster` that need an older kithd (where this checkout has them): what names it to the
+# test, and the commit it is a build of (`--older REV` for the first).
 OLDER = "an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back"
+OLD = {
+    OLDER: ("KITH_OLDER_KITHD", lambda rev: released(rev)),
+    "a_kithd_of_the_same_store_format_can_be_gone_back_to_after_the_upgrade": (
+        "KITH_SAME_FORMAT_KITHD",
+        lambda _: brought(format_of("HEAD")),
+    ),
+    "an_older_node_holds_back_what_it_cannot_read": ("KITHD_OLDER", lambda _: brought(11, "^")),
+}
 # What stands for the last release while no release has a tag: the recorded base of the three-node
 # rollout (T-1610), store format 4, so the oldest kithd an update is known to start from.
 UNRELEASED = "c89074def1385c48fac84ffc0d2dca3f1c89ed2b"
@@ -130,20 +140,40 @@ def git(*args):
     return out.stdout.strip() if out.returncode == 0 else None
 
 
-def older(rev):
-    """(the kithd of `rev`, or of the last release before this commit, None), or (None, why not)."""
-    if named := os.environ.get("KITH_OLDER_KITHD"):
-        return named, None
+def released(rev):
+    """(The commit `rev`, or the last release before this one, None), or (None, why there is none)."""
     # (From the parent: a commit that is a release itself stands beside the one before it.)
     rev = rev or git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD^") or UNRELEASED
     commit = git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
-    if not commit:
-        return None, f"{rev} is no commit here"
+    return commit, None if commit else f"{rev} is no commit here"
+
+
+def format_of(commit):
+    """The last store format a kithd of `commit` reads (`kith_store::FORMAT`)."""
+    said = git("grep", "-h", "^pub const FORMAT: u32 = ", commit, "--", "crates/kith-store/src") or ""
+    found = re.search(r"= (\d+);", said)
+    return int(found[1]) if found else None
+
+
+def brought(number, before=""):
+    """The commit that brought store format `number` (`before="^"`: the one before it), as `released`."""
+    line = f"^pub const FORMAT: u32 = {number};"
+    commits = (git("log", "--format=%H", f"-G{line}", "HEAD", "--", "crates/kith-store/src") or "").split()
+    if not commits:
+        return None, f"no commit here brought store format {number}"
+    commit = git("rev-parse", commits[-1] + before)
+    if commit == git("rev-parse", "HEAD"):
+        return None, f"this very commit brought store format {number}: there is no older kithd that reads it"
+    return commit, None
+
+
+def older(commit):
+    """(The kithd of `commit`, None), or (None, why it cannot be had)."""
     kept = os.path.join(CACHE, commit, "kithd")
     if os.path.exists(kept):
         return kept, None
     began = time.monotonic()
-    print(f"e2e: building the kithd of {rev} ({commit[:8]}), once", flush=True)
+    print(f"e2e: building the kithd of {commit[:8]} (store format {format_of(commit)}), once", flush=True)
     # (A folder of this process, renamed when whole: another run may build the same.)
     os.makedirs(CACHE, exist_ok=True)
     for name in os.listdir(CACHE):  # (Left by a run that was ended: none builds for six hours.)
@@ -162,7 +192,7 @@ def older(rev):
         os.makedirs(os.path.dirname(kept), exist_ok=True)
         os.replace(f"{work}/target/debug/kithd", kept)
     except (OSError, subprocess.CalledProcessError) as e:
-        return None, f"the kithd of {rev} does not build here: {e}"
+        return None, f"the kithd of {commit[:8]} does not build here: {e}"
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"e2e: built it in {time.monotonic() - began:.0f} s: {kept}", flush=True)
@@ -175,9 +205,27 @@ def has(program, *asked):
     return sum(line.endswith(": test") for line in said.splitlines())
 
 
-def run(name, program, folder, must, env, reasons):
-    """Run the target `name`: whether it passed. A skip of a test in `must` is a failure; `reasons`
-    says more of why a test was skipped than the test knows."""
+def olds(program, rev):
+    """What the tests of `cluster` that need an older kithd are told, and {test: why} of those that
+    cannot have theirs."""
+    env, without = {}, {}
+    for test, (variable, commit) in OLD.items():
+        if variable in os.environ or not has(program, "--exact", test):
+            continue
+        commit, why = commit(rev)
+        kithd, why = older(commit) if commit else (None, why)
+        if kithd:
+            env[variable] = kithd
+        else:
+            without[test] = why
+        if kithd and test == OLDER:
+            env["KITH_OLDER_FORMAT"] = str(format_of(commit))
+    return env, without
+
+
+def run(name, program, folder, must, env, without):
+    """Run the target `name`: whether it passed. A skip of a test in `must` is a failure. `without`:
+    the tests left out, and why."""
     _, _, before, args = TARGETS[name]
     args = args if "--test-threads" in args else ["--test-threads", str(THREADS), *args]
     ignored = ["--include-ignored"] if name in IGNORED else []
@@ -190,7 +238,7 @@ def run(name, program, folder, must, env, reasons):
     began = time.monotonic()
     with open(log, "wb") as out:
         code = subprocess.run(
-            [*before, program, *ignored, "--show-output", *args],
+            [*before, program, *ignored, *(arg for test in without for arg in ("--skip", test)), "--show-output", *args],
             cwd=folder,
             env={**os.environ, "KITH_E2E": "1", **env},
             stdin=subprocess.DEVNULL,
@@ -200,7 +248,7 @@ def run(name, program, folder, must, env, reasons):
     with open(log, encoding="utf-8", errors="replace") as said:
         text = said.read()
     took = time.monotonic() - began
-    skipped = [(test, reasons.get(test, why)) for test, why in skips(text)]
+    skipped = [*skips(text), *without.items()]
     for test, why in skipped:
         print(f"SKIPPED {name}: {test}: {why}")
     ran = counts(text) if name not in PLAIN else (int(code == 0), int(code != 0))
@@ -208,7 +256,7 @@ def run(name, program, folder, must, env, reasons):
     why += [f"no test is called `{part}` any more" for part in lost]
     if missed := left_out(text):
         why.append(f"{missed} tests were asked for and not run (`ignored`)")
-    if ran is not None and ran[0] + ran[1] - helpers <= len({test for test, _ in skipped if not test.startswith(HELPERS)}):
+    if ran is not None and ran[0] + ran[1] + len(without) - helpers <= len({test for test, _ in skipped if not test.startswith(HELPERS)}):
         why.append("nothing was tested")
     good = code == 0 and ran is not None and not why
     for said in why:
@@ -271,12 +319,10 @@ def main():
     began = time.monotonic()
     programs = built(names)
     print(f"e2e: built in {time.monotonic() - began:.0f} s", flush=True)
-    env, reasons, must = {}, {}, MUST | ({OLDER} if asked.release else set())
-    if "cluster" in names and has(programs[TARGETS["cluster"][:2]][0], "--exact", OLDER):
-        kithd, why = older(asked.older)
-        env, reasons = ({"KITH_OLDER_KITHD": kithd}, {}) if kithd else ({}, {OLDER: why})
+    must = MUST | ({OLDER} if asked.release else set())
+    env, without = olds(programs[TARGETS["cluster"][:2]][0], asked.older) if "cluster" in names else ({}, {})
     began = time.monotonic()
-    red = [name for name in names if not run(name, *programs[TARGETS[name][:2]], must, env, reasons)]
+    red = [name for name in names if not run(name, *programs[TARGETS[name][:2]], must, env, without if name == "cluster" else {})]
     took = time.monotonic() - began
     print(f"e2e: {len(names)} targets in {took:.0f} s" + (f", RED: {', '.join(red)}" if red else ", all green"))
     sys.exit(1 if red else 0)
