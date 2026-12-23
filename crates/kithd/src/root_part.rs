@@ -1221,10 +1221,6 @@ pub trait Hands {
     fn facts(&self, _: &Self::Made) -> Facts {
         Facts::default()
     }
-    /// Whether its process ended, and how is known: it is no unit that runs.
-    fn ended(&self, _: &Self::Made) -> bool {
-        false
-    }
     /// The units an earlier run left, but `kept`, removed; those that would not go, with their
     /// device nodes.
     fn sweep(&self, _: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Self::Made)> {
@@ -1616,10 +1612,6 @@ impl Hands for Today<'_> {
 
     fn facts(&self, made: &Made) -> Facts {
         made.facts()
-    }
-
-    fn ended(&self, made: &Made) -> bool {
-        made.is_reaped()
     }
 
     fn sweep(&self, kept: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Made)> {
@@ -2346,20 +2338,30 @@ pub struct Holding {
 /// The root part of this node on its end of one of the sockets: serves until the serving part's end
 /// is closed.
 pub fn serve_split(holding: &Holding, end: OwnedFd) {
-    let root = Direct::with(
-        Today {
-            pods: Some(&holding.pods),
-            runtime: holding.runtime.as_ref().ok(),
-            units: Some(&holding.units),
-            rest: Some(&holding.rest),
-        },
-        &BOOK,
-    );
     let limits = Limits {
         confined: true,
         ..Limits::default()
     };
-    socket::serve_units(&root, end, &limits, &holding.units);
+    socket::serve_units(&holding.root(), end, &limits, &holding.units);
+}
+
+impl Holding {
+    fn root(&self) -> Direct<'_, Today<'_>> {
+        Direct::with(
+            Today {
+                pods: Some(&self.pods),
+                runtime: self.runtime.as_ref().ok(),
+                units: Some(&self.units),
+                rest: Some(&self.rest),
+            },
+            &BOOK,
+        )
+    }
+
+    /// kithd is told to stop while no serving part runs, which would end what it runs: done here.
+    pub fn end_all(&self) {
+        socket::end_all(&self.root(), &self.units);
+    }
 }
 
 /// An image unpacked from its `manifest` and the layer `files`, as the root part of this node
@@ -2869,10 +2871,6 @@ mod tests {
         fn exec(&self, id: &str, _: &Unit, _: File, _: File) -> Result<String, String> {
             self.said("exec");
             Ok(id.into())
-        }
-
-        fn ended(&self, made: &String) -> bool {
-            self.failing.lock().unwrap().iter().any(|id| id == made)
         }
 
         fn adopt(&self) -> BTreeMap<String, (String, String)> {

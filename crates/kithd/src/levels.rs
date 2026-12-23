@@ -626,7 +626,7 @@ impl Part {
             ));
         }
         // (A range of the home's own would send what this node has for it to whom the asker chose.)
-        if let Some(card) = card_in(prefixes.1) {
+        if let Some(card) = card_in(prefixes.1)? {
             return Err(format!("{}/64: {card} of this node has an address in it", prefixes.1));
         }
         let table =
@@ -704,10 +704,11 @@ fn ask_once(w: &Wanted) -> Option<Vec<String>> {
 }
 
 /// The card of this node, but for the people's device, that has an address in the /64 of `range`.
-fn card_in(range: Ipv6Addr) -> Option<String> {
-    let all = nix::ifaddrs::getifaddrs().ok()?;
+fn card_in(range: Ipv6Addr) -> Result<Option<String>, String> {
+    let all = nix::ifaddrs::getifaddrs().map_err(|e| format!("{range}/64: this node's addresses: {e}"))?;
     let of = |at: Ipv6Addr| u128::from(at) >> 64;
-    all.filter(|card| card.interface_name != kith_mesh::people::DEVICE)
+    let found = all
+        .filter(|card| card.interface_name != kith_mesh::people::DEVICE)
         .find(|card| {
             let six = card
                 .address
@@ -715,7 +716,8 @@ fn card_in(range: Ipv6Addr) -> Option<String> {
                 .and_then(|at| at.as_sockaddr_in6().map(|at| at.ip()));
             six.is_some_and(|at| of(at) == of(range))
         })
-        .map(|card| card.interface_name)
+        .map(|card| card.interface_name);
+    Ok(found)
 }
 
 /// The node's own IPv4 networks, but not the people's device's: what a level's `-out` never reaches.
@@ -1580,9 +1582,9 @@ pub(crate) mod tests {
             .lines()
             .any(|line| line.starts_with("00000000000000000000000000000001 "))
         {
-            assert_eq!(card_in("::".parse().unwrap()).as_deref(), Some("lo"));
+            assert_eq!(card_in("::".parse().unwrap()).unwrap().as_deref(), Some("lo"));
         }
-        assert_eq!(card_in(ids().1), None);
+        assert_eq!(card_in(ids().1), Ok(None));
     }
 
     #[test]
