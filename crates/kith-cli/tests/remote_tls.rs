@@ -549,6 +549,15 @@ fn start_refusing(
             tls.read_exact(&mut body).unwrap();
             let node = r#"{"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"n2","revision":1},"spec":{}}"#;
             let (status, reply) = match path.split('?').next().unwrap() {
+                path @ ("/v1/store/backup/elm" | "/v1/store/backup/short") => {
+                    let mut contents = "X".repeat(129);
+                    let digest = ring::digest::digest(&ring::digest::SHA256, contents.as_bytes());
+                    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+                    if path.ends_with("/short") {
+                        contents.pop();
+                    }
+                    (200, format!("{hex}\n{contents}"))
+                }
                 "/v1/signing" => (status, said.clone()),
                 _ if why.is_some() && method != "GET" => (401, format!(r#"{{"error":"{}"}}"#, why.unwrap())),
                 // The volume of the Backup `far` is another node's, which takes no caller's word unsigned.
@@ -707,6 +716,51 @@ fn signs(tag: &str, args: &[&str], method: &str, path: &str) {
     assert!(is_admins(&cluster, change), "{change:?}");
     // (Nor is the passphrase, or anything but the signature it made, ever sent.)
     assert!(!format!("{asked:?}").contains(PASSPHRASE), "{asked:?}");
+}
+
+/// A laptop always signs this read, even in open mode. The digest belongs
+/// to the bytes received. A truncated copy must never reach the final path.
+#[test]
+fn remote_tls_store_copy_signs_even_under_open_and_checks_the_whole_reply() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "open"));
+    let identity = identity_dir("copy-open", &cluster);
+    let recipient = "ab".repeat(32);
+    let path = identity.join("backup");
+    let run = |node| {
+        kith_typed(
+            &identity,
+            server,
+            &[
+                "store",
+                "backup",
+                "--node",
+                node,
+                "--recipient",
+                &recipient,
+                "--output",
+                path.to_str().unwrap(),
+            ],
+            &format!("{PASSPHRASE}\n"),
+        )
+    };
+    assert!(!run("short").status.success());
+    assert!(!path.exists());
+    let out = run("elm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes, vec![b'X'; 129]);
+    let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), hex);
+    let requests = asked.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, node) in requests.iter().zip(["short", "elm"]) {
+        assert_eq!(request.0, "POST");
+        assert_eq!(request.1, format!("/v1/store/backup/{node}"));
+        assert_eq!(request.3, serde_json::to_string(&recipient).unwrap());
+        assert!(is_admins(&cluster, request));
+    }
 }
 
 #[test]

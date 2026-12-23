@@ -1764,6 +1764,7 @@ spec: { selector: { app: api }, ports: [{ port: 80 }], expose: { host: api.examp
             state.store.set_status("Node/w", Some(status)).unwrap();
         }
         let from_worker = || Peer {
+            comparison: None,
             addr: "127.0.0.1:1".parse().unwrap(),
             subject: Some(pki::Subject::Node("w".into(), vec![1; 32], None)),
         };

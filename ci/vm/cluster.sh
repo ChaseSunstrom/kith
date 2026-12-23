@@ -53,7 +53,7 @@
         # Three voters, and a fourth node that roams: a roaming node never votes, so it joins as a
         # learner, and the cluster says four nodes.)
         nodes=three four=''
-        [ "$test" != home ] || { more='--mesh --ingress' others='2 3 4' nodes=four four=',[^,? ]+'; }
+        [ "$test" != home ] || { more='--mesh --ingress' others='2 3 4' nodes=four four=',[^,?/ ]+'; }
         # (access: the nodes run the image tests.sh built with the forge feature; privilege: with the
         # confine-probe feature.)
         { vm_test_not_in "$test" access privilege; } || base=$osdir
@@ -311,12 +311,11 @@
         # verity tree was made for. The nodes fetch them from this machine.
         mkdir "$work/www"
         if [ "$test" = handover ]; then
-            # Three releases of the one system, built here (a build takes the node's time otherwise):
-            # a, which the image has nothing kept to compare with, so a full update; b, which only
-            # kithd differs in (a byte more at the end of the static executable: another file, the
-            # same program; the same kernel and root otherwise); c, with another kernel, which is
-            # b's pieces under a kernel digest that says so (os/update.sh is how a header is made,
-            # and the node decides on the signed header's digests alone).
+            # a starts a signed physical slot. b changes only kithd (one extra
+            # byte at the end of the executable). c keeps the kernel and rest
+            # of the root, but the physical slot is now below b's floor. Once
+            # c has booted, d exercises the separate kernel comparison with
+            # a different kernel digest in its signed header.
             musl=$(sh "$root/ci/musl.sh")
             mkdir "$work/bin"
             cp "$musl/kith" "$musl/kithd" "$work/bin/"
@@ -325,12 +324,13 @@
             KITH_RELEASE_KEY=$public KITH_OS_VERSION=9.0.0 sh "$root/os/build.sh" --out "$work/rel-a" >&2
             KITH_RELEASE_KEY=$public KITH_OS_VERSION=9.0.1 KITH_OS_BIN=$work/bin sh "$root/os/build.sh" --out "$work/rel-b" >&2
             KITH_RELEASE_KEY=$public KITH_OS_VERSION=9.0.2 sh "$root/os/build.sh" --out "$work/rel-c" >&2
+            KITH_RELEASE_KEY=$public KITH_OS_VERSION=9.0.3 sh "$root/os/build.sh" --out "$work/rel-d" >&2
             digests() { head -c 4096 "$1" | sed -n 's/.*"kithd":{"sha256":"\([0-9a-f]\{64\}\)","kernel":"\([0-9a-f]\{64\}\)","rest":"\([0-9a-f]\{64\}\)"}.*/\1 \2 \3/p'; }
             cp "$work/rel-a/kith-os.update" "$work/www/a.update"
             cp "$work/rel-b/kith-os.update" "$work/www/b.update"
-            { head -c 4096 "$work/rel-c/kith-os.update" | sed "s/\"kernel\":\"[0-9a-f]\{64\}\"/\"kernel\":\"$(printf '%064d' 7)\"/"; tail -c +4097 "$work/rel-c/kith-os.update"; } >"$work/www/c.update"
-            [ "$(stat -c %s "$work/www/c.update")" = "$(stat -c %s "$work/rel-c/kith-os.update")" ] || fail "the header of release c was not rewritten in place"
-            # What the test is about: b differs from a in kithd alone, c from b in the kernel (and a node running a is told so).
+            cp "$work/rel-c/kith-os.update" "$work/www/c.update"
+            { head -c 4096 "$work/rel-d/kith-os.update" | sed "s/\"kernel\":\"[0-9a-f]\{64\}\"/\"kernel\":\"$(printf '%064d' 7)\"/"; tail -c +4097 "$work/rel-d/kith-os.update"; } >"$work/www/d.update"
+            [ "$(stat -c %s "$work/www/d.update")" = "$(stat -c %s "$work/rel-d/kith-os.update")" ] || fail "the header of release d was not rewritten in place"
             read -r a_kithd a_kernel a_rest <<EOF
 $(digests "$work/www/a.update")
 EOF
@@ -340,15 +340,20 @@ EOF
             read -r c_kithd c_kernel c_rest <<EOF
 $(digests "$work/www/c.update")
 EOF
+            read -r d_kithd d_kernel d_rest <<EOF
+$(digests "$work/www/d.update")
+EOF
             # shellcheck disable=SC2015 # (a check: fail when any of them does not hold)
-            [ -n "$a_rest" ] && [ -n "$b_rest" ] && [ -n "$c_rest" ] || fail "a release's header holds no kithd digests"
+            [ -n "$a_rest" ] && [ -n "$b_rest" ] && [ -n "$c_rest" ] && [ -n "$d_rest" ] || fail "a release's header holds no kithd digests"
             # shellcheck disable=SC2015
             [ "$a_kithd" != "$b_kithd" ] && [ "$a_kernel" = "$b_kernel" ] && [ "$a_rest" = "$b_rest" ] || fail "release b does not differ from a in kithd alone: $a_kithd $a_kernel $a_rest / $b_kithd $b_kernel $b_rest"
             [ "$b_kithd" = "$(sha256sum "$work/bin/kithd" | cut -d ' ' -f 1)" ] || fail "release b's kithd digest is not the padded kithd's"
             # shellcheck disable=SC2015
-            [ "$c_kernel" != "$a_kernel" ] && [ "$c_rest" = "$a_rest" ] || fail "release c does not differ from a in its kernel: $a_kernel $a_rest / $c_kernel $c_rest"
+            [ "$c_kernel" = "$a_kernel" ] && [ "$c_rest" = "$a_rest" ] || fail "release c changed the kernel or the rest of the root"
+            # shellcheck disable=SC2015
+            [ "$d_kernel" != "$c_kernel" ] && [ "$d_rest" = "$c_rest" ] && [ "$d_kithd" = "$c_kithd" ] || fail "release d must differ from c in its kernel digest alone"
             [ "$(sha256sum "$work/rel-a/root.squashfs" | cut -d ' ' -f 1)" != "$(sha256sum "$work/rel-b/root.squashfs" | cut -d ' ' -f 1)" ] || fail "releases a and b have the same root"
-            echo "vm.sh: releases: b differs from a in kithd alone ($a_kithd, $b_kithd), c in its kernel digest" >&2
+            echo "vm.sh: releases: b differs from a in kithd alone ($a_kithd, $b_kithd), c keeps the kernel, d changes the kernel digest" >&2
         fi
         # (handover: its releases are the ones above.)
         if [ "$test" = rollout ]; then
@@ -419,6 +424,13 @@ print(status.get("phase", "-"), updating, versions or "-", status.get("reason", 
         until_says() { # WHAT, a pattern for see's line: wait for it; never two nodes updating at once
             waited=0
             until line=$(see) && printf '%s\n' "$line" | grep -Eq "$2"; do
+                if [ "${check_trials:-}" = yes ]; then
+                    # Boot counts are independent of what the controller reports.
+                    # At most one voter may be trying B without having accepted it.
+                    booted=$(logs_said G 'Kernel command line:.*kith.slot=b' "$work"/n?.log)
+                    accepted=$(logs_said F 'slot b is good' "$work"/n?.log)
+                    [ "$booted" -le $((accepted + 1)) ] || fail "a second voter booted before slot acceptance"
+                fi
                 case $line in '' | *' 0 '* | *' 1 '*) ;; *) fail "more than one node updating at once: $line" ;; esac
                 waited=$((waited + 1))
                 [ "$waited" -lt $((time / 2)) ] || fail "waited for $1; the cluster says: $line"
@@ -612,7 +624,7 @@ EOF
         if [ "$test" = share ]; then
             . "$root/ci/vm/share.sh"
         fi
-        until_says "$nodes nodes, each saying what it runs" "^- 0 [^,? ]+,[^,? ]+,[^,? ]+$four "
+        until_says "$nodes nodes, each saying what it runs" "^- 0 [^,?/ ]+,[^,?/ ]+,[^,?/ ]+$four "
         was=${line#- 0 } was=${was%% *}
         if [ "$test" = access ]; then
             . "$root/ci/vm/access.sh"
@@ -660,7 +672,8 @@ print(",".join(sorted(((n.get("status") or {}).get("os") or {}).get("releaseKeys
         # It hands its key over to a second one, which signs with the first that it is held.
         more=",\"handover\":{\"keys\":[\"$public2\"],\"signature\":\"$(handed key)\",\"proof\":\"$(handed key2)\"}"
         release next 9.0.0-next "$(sign next)"
-        until_says "all three on the release" "^Done 0 9.0.0-next,9.0.0-next,9.0.0-next "
+        check_trials=yes until_says "all three on the release" "^Done 0 9.0.0-next,9.0.0-next,9.0.0-next "
+        [ "$(logs_said F 'slot b is good' "$work"/n?.log)" = 3 ] || fail "the plan finished before every slot was accepted"
         [ "$(starts 1 b)$(starts 2 b)$(starts 3 b)" = 111 ] || fail "not every node started its other slot once"
         ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
         # (Each takes the keys handed over once it has called the release's slot good.)

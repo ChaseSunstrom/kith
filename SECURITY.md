@@ -1172,7 +1172,18 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     passed to the leader for an Identity) is refused unsigned, naming the node that passed
     it, and written in the audit log; the local socket unsigned is the node itself, which
     reads, and writes nothing. Over TLS, an Identity can carry the admin's signature
-    on apply, delete, rollback and restore. Format 10 adds drain and undrain.
+    on apply, delete, rollback, restore and direct voter backup. Format 10 adds
+    drain and undrain. A store backup contains Secrets and wrapped keys.
+    A personal certificate and the admin signature are both required over
+    TLS even on an open cluster. The signature binds the voter in the path
+    and the recipient public key in the body. A worker, relay or different
+    voter cannot provide the copy. The voter encrypts it in memory to that
+    recipient and requires a successful audit write before responding.
+    A sealed box alone cannot identify its sender. Keep the SHA-256 received
+    through the trusted connection separately and supply it at verification.
+    Verification writes plaintext into a private temporary directory on the
+    admin's computer. Use encrypted temporary storage and protect the private
+    key and any earlier copies after revoking access.
     The drain signature covers the operation, Node name, spec revision and
     creation entry. A change of spec or a replacement invalidates the request.
     Its body is empty. Whoever holds the admin passphrase and any Identity's certificate
@@ -1885,8 +1896,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   start for one an earlier version kept; a file that is not a store is left as it is
   and said on standard error), but a disk that took no write, or a copy or backup of
   that file from before, has what it had; a backup or a copy of a
-  control node's state taken before (kith's own backups are of Volumes and hold no
-  store), a worker's `view.json` (a worker is sent its own NodeKey) until the worker
+  control node's state taken before. **An encrypted store backup retains
+  wrapped keys forgotten after the copy was made.** Protect those copies and
+  the recipient private key. Volume backups do not contain the store. Other
+  places that can retain a wrapped key include a worker's `view.json` (a worker is sent its own NodeKey) until the worker
   hears of the change, and on a control node's disk the freed pages of the log file and
   the blocks of the snapshot it replaced, until something writes over them. Whoever
   reads those finds the node's key, wrapped under the secret that was on the erased
@@ -2084,6 +2097,13 @@ kith-lsp. The findings and what became of each are in
   fixed by moving to 0.4.4. One warning is ignored in `.cargo/audit.toml`, with the reason
   beside it: `paste`, which is unmaintained but has no known flaw and runs only while
   netlink-packet-core builds.
+- `regex` in Cargo.lock is a stand-in of this repository (`crates/regex`), which passes on
+  `regex-lite`. It has no registry source, so `cargo audit` matches no advisory for `regex` to it.
+  `regex-lite` is in the lock file under its own name, is matched and is updated as any other
+  dependency. An advisory for `regex` has to be read by hand: whether `regex-lite`, which comes
+  from the same project, has the flaw too. The patterns that reach it are eight fixed ones of
+  oci-spec and libcontainer; a test holds the exact versions they were read at, so an update of
+  either fails until its patterns have been read again.
 - Fuzzing: kith-yaml and kith-lang each have a test that feeds them 3,000 damaged files
   from a fixed seed. Neither may panic or exceed its limits. Not yet run this way: the DNS
   server, the tar and image readers, and the API's bodies.

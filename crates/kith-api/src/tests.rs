@@ -3454,3 +3454,18 @@ fn dns_zone_under_a_reserved_zone_is_refused_at_submission_not_at_check() {
         "a name that only ends in it is not under it"
     );
 }
+
+#[test]
+fn voter_backup_is_signed_directly_and_never_relayed() {
+    let path = "/v1/store/backup/elm";
+    assert!(signed_over_tls("POST", path));
+    assert!(!passed_on("POST", path));
+    assert!(!signed_over_tls("GET", path));
+    for other in [
+        "/v1/store/backup/",
+        "/v1/store/backup/elm/more",
+        "/v1/store/backup/elm?other",
+    ] {
+        assert!(!signed_over_tls("POST", other));
+    }
+}

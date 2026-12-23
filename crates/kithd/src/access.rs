@@ -218,6 +218,11 @@ const FOR_IDENTITIES: [&str; 31] = [
 
 /// Is `path` one an Identity can reach (one of [`FOR_IDENTITIES`], or under one)?
 pub fn for_identities(path: &str) -> bool {
+    // Only the direct voter route. Its handler also requires an admin
+    // signature on TLS, even if the cluster takes ordinary writes unsigned.
+    if kith_api::store_copy(path) {
+        return true;
+    }
     // (The forge route of a test build: the admin's, as it checks for itself.)
     if cfg!(feature = "forge") && path == "/v1/forge" {
         return true;
@@ -611,10 +616,18 @@ mod tests {
                     path,
                     "/v1/scan/{node}" | "/v1/restart/{*key}" | "/v1/volume-move/{namespace}/{name}"
                 );
-                assert_eq!(for_identities(path), !local, "{path}");
+                if path == "/v1/store/backup/{name}" {
+                    assert!(for_identities("/v1/store/backup/elm"));
+                    assert!(!for_identities("/v1/store"));
+                    assert!(!for_identities("/v1/store/backup/"));
+                    assert!(!for_identities("/v1/store/backup/elm/more"));
+                } else {
+                    assert_eq!(for_identities(path), !local, "{path}");
+                }
                 seen.insert(path);
             }
         }
+        assert!(seen.contains("/v1/store/backup/{name}"));
         assert!(seen.contains("/v1/volume-move/{namespace}/{name}"));
         assert!(!for_identities("/v1/volume-move/default/data"));
         assert!(seen.contains("/v1/seats/{name}/activity"));

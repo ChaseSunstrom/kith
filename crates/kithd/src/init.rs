@@ -1017,6 +1017,17 @@ pub struct Boot {
 /// it is, when it has been opened (crypt.rs), however long the key takes to come.
 pub static STATE_OPEN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// A staged daemon may still be replaced by the keeper even though the
+/// running boot entry has no counter. Delay both rollout and store format
+/// acceptance through that window. An unknown executable waits too.
+fn good_after(exe: Option<&std::path::Path>) -> std::time::Duration {
+    if exe.is_none_or(|path| path == std::path::Path::new(crate::keeper::STAGED)) {
+        crate::keeper::WINDOW.max(GOOD)
+    } else {
+        GOOD
+    }
+}
+
 /// Wait for `open`, then `wait` more. A system that cannot open the node's state is not a
 /// good one: marked good while it waited for a key, the boot loader would never go back to
 /// the one that could (T-0572).
@@ -1058,7 +1069,8 @@ impl Boot {
         // that). Whether the node is healthy in its cluster is the update plan's to judge
         // (T-0073).
         tokio::spawn(async move {
-            state_then(&STATE_OPEN, GOOD).await;
+            let wait = good_after(std::env::current_exe().ok().as_deref());
+            state_then(&STATE_OPEN, wait).await;
             // (An ESP that does not mount is tried again: the slot stays on trial until one reads it.)
             let settled = tokio::task::spawn_blocking(move || {
                 let every = std::time::Duration::from_secs(10);
@@ -3348,6 +3360,14 @@ mod tests {
         assert_eq!(vetted(config.clone(), Some(&both)), (config, Vec::new()));
         let none = words("--claim t --listen x");
         assert_eq!(vetted(none.clone(), None), (none, Vec::new()));
+    }
+
+    #[test]
+    fn slot_trial_covers_the_keepers_entire_rollback_window() {
+        let delay = |path| good_after(Some(std::path::Path::new(path)));
+        assert_eq!(delay("/sbin/init"), GOOD);
+        assert!(delay(crate::keeper::STAGED) >= crate::keeper::WINDOW);
+        assert!(good_after(None) >= crate::keeper::WINDOW);
     }
 
     /// A slot on trial is good only once the node has its state: however long it waits
