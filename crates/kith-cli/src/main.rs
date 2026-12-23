@@ -25,6 +25,7 @@ mod context;
 mod docker_store;
 mod import;
 mod launch;
+mod logins;
 mod machine;
 mod remote;
 mod signing;
@@ -593,6 +594,10 @@ enum PackageCommand {
         /// so quote text that looks like a number: `'tag="1.10"'`
         #[arg(long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
+        /// Let `lookup` see the resources that are in the namespace now, as kithd (or --store)
+        /// gives them to you [default: it finds nothing]
+        #[arg(long)]
+        live: bool,
     },
     /// Check a package: its files, its schema, and what it renders to with its default values
     Lint {
@@ -1058,6 +1063,24 @@ fn load_package(dir: &Path) -> Result<kith_packages::Package, String> {
     Ok(package)
 }
 
+/// Say what a KindDefinition's controller may do where that is everything: it acts as whoever applied
+/// the definition, and that was the admin.
+fn warn_of_admin_controller(change: &Change) {
+    let (kind, written) = (&change.after, &change.after.metadata.annotations);
+    let runs = kind.kind == "KindDefinition" && !kind.spec["controller"].is_null();
+    if runs
+        && written
+            .get("kith.dev/written-by")
+            .is_some_and(|who| who == "local socket")
+    {
+        eprintln!(
+            "warning: {}: its controller acts as the admin, who applied it: it may make and delete anything that is in \
+             a namespace. An Identity with fewer rights can apply the definition instead",
+            shown(&kind.key())
+        );
+    }
+}
+
 /// Where the resources live: kithd behind its socket, or a store file used directly.
 enum Backend {
     Daemon(Kithd),
@@ -1206,8 +1229,21 @@ impl Backend {
         }
     }
 
-    /// Have kithd do something with a registry: `kith` itself speaks to none.
-    fn registry<T: serde::de::DeserializeOwned>(&self, verb: &str, asked: &serde_json::Value) -> Result<T, String> {
+    /// Have kithd do something with the registry `url` is in: `kith` itself speaks to none. With the
+    /// login a container tool keeps for it here, if one does.
+    fn registry<T: serde::de::DeserializeOwned>(
+        &self,
+        verb: &str,
+        url: &str,
+        mut asked: serde_json::Value,
+    ) -> Result<T, String> {
+        if let Backend::Daemon(kithd) = self {
+            // (This machine's own registry is another one on the node that is asked.)
+            let there = matches!(kithd.route, Route::Node { .. }) && logins::on_this_machine(url);
+            if let Some(login) = (!there).then(|| logins::login(url)).flatten() {
+                asked["login"] = serde_json::json!(login);
+            }
+        }
         match self {
             Backend::Local(_) => fail("a registry is reached through kithd: not with --store"),
             Backend::Daemon(socket) => request(
@@ -2787,6 +2823,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 let revision = change.after.metadata.revision.unwrap_or(0);
                 let dry = if dry_run { " (dry run)" } else { "" };
                 println!("{} {what} (revision {revision}){dry}", change.after.key());
+                warn_of_admin_controller(&change);
             }
         }
         Command::RenewTls {
@@ -3743,8 +3780,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ));
             }
             definition.status = None;
-            backend.apply(vec![definition], false)?;
+            let changes = backend.apply(vec![definition], false)?;
             println!("{}", said.join("\n"));
+            changes.iter().for_each(warn_of_admin_controller);
         }
         Command::Ui { port } => {
             let Backend::Daemon(kithd) = backend()? else {
@@ -3851,6 +3889,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     namespace,
                     values,
                     set,
+                    live,
                 },
         } => {
             let package = load_package(&dir)?;
@@ -3867,7 +3906,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 name: name.as_deref().unwrap_or(&package.meta.name),
                 namespace: &namespace,
             };
-            let rendered = package.render(release, &layers).or_else(fail)?;
+            let rendered = match live {
+                false => package.render(release, &layers),
+                true => {
+                    let mut there = backend()?.list(None)?;
+                    there.retain(|resource| resource.metadata.namespace.as_deref() == Some(namespace.as_str()));
+                    let seen = kith_packages::Live {
+                        specs: there.into_iter().map(|there| (there.key(), there.spec)).collect(),
+                        refused: None,
+                    };
+                    package.render_live(release, &layers, &seen)
+                }
+            };
+            let rendered = rendered.or_else(fail)?;
             let documents: Vec<String> = rendered.resources.iter().map(kith_api::Resource::to_yaml).collect();
             print!("{}", documents.join("---\n"));
             if let Some(notes) = rendered.notes {
@@ -3902,7 +3953,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 };
                 let asked = serde_json::json!({ "to": to, "files": package.files, "signature": signature });
-                let pushed: String = backend()?.registry("push", &asked)?;
+                let pushed: String = backend()?.registry("push", &to, asked)?;
                 let signed = if signature.is_some() { "signed" } else { "not signed" };
                 println!("{pushed} pushed ({signed})");
                 return Ok(ExitCode::SUCCESS);
@@ -3930,7 +3981,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 },
         } => {
             let asked = serde_json::json!({ "from": from, "name": name, "version": version, "publicKey": public_key });
-            let files: std::collections::BTreeMap<String, String> = backend()?.registry("pull", &asked)?;
+            let files: std::collections::BTreeMap<String, String> = backend()?.registry("pull", &from, asked)?;
             // (Checked here too: what is written is what this kith takes for a package.)
             let package = kith_packages::Package::from_files(files).or_else(fail)?;
             let dir = output.unwrap_or_else(|| PathBuf::from(format!("{name}-{version}")));
@@ -4022,7 +4073,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let (name, tag) = name.split_once(':').unwrap_or((name, "latest"));
             let count = files.len();
             let asked = serde_json::json!({ "to": url, "files": files, "source": [name, tag] });
-            let pushed: String = backend()?.registry("push", &asked)?;
+            let pushed: String = backend()?.registry("push", url, asked)?;
             println!("{pushed} pushed ({count} files)");
         }
         Command::Schema { kind: None } => {

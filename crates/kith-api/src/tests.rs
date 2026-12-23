@@ -1438,6 +1438,63 @@ spec:
     - { name: Map, path: spec.map }
 ";
 
+/// A kind may be of several versions at once: each resource is held to the schema of the one it
+/// says it is of, may be written over as another, and what is stored outlives its version.
+#[test]
+fn a_kind_has_versions_side_by_side() {
+    let two = format!(
+        "{GAME}  versions:\n    - version: v2\n      schema: {{ type: object, required: [maps], additionalProperties: false, \
+         properties: {{ maps: {{ type: array, items: {{ type: string }} }} }} }}\n"
+    );
+    let game = |version: &str, spec: &str| {
+        one(&format!(
+            "apiVersion: games.example.com/{version}\nkind: GameServer\nmetadata: {{ name: one }}\nspec: {spec}\n"
+        ))
+    };
+    let mut store = Store::default();
+    store.apply(one(&two)).unwrap();
+    store.apply(game("v1", "{ map: dust }")).unwrap();
+    for (version, spec, why) in [
+        ("v2", "{ map: dust }", "spec.maps: is required"),
+        ("v1", "{ maps: [dust] }", "spec.map: is required"),
+        (
+            "v3",
+            "{ map: dust }",
+            "GameServer is `games.example.com/v1` or `games.example.com/v2`, not `games.example.com/v3`",
+        ),
+    ] {
+        let said = store.apply(game(version, spec)).unwrap_err().to_string();
+        assert!(said.contains(why), "{said}");
+    }
+    let made = store.apply(game("v2", "{ maps: [dust, ice] }")).unwrap().after;
+    assert_eq!(
+        (made.api_version.as_str(), made.metadata.revision),
+        ("games.example.com/v2", Some(2))
+    );
+    let back = store.rollback("GameServer/default/one", 1).unwrap().after;
+    assert_eq!(back.api_version, "games.example.com/v1");
+
+    // The version goes: what is stored of it stays, and its next write is told what there is.
+    store.apply(game("v2", "{ maps: [dust] }")).unwrap();
+    store.apply(one(GAME)).unwrap();
+    assert!(store.get("GameServer/default/one").is_some());
+    let gone = store.apply(game("v2", "{ maps: [ice] }")).unwrap_err().to_string();
+    assert!(gone.contains("GameServer is `games.example.com/v1`, not"), "{gone}");
+
+    for (bad, why) in [
+        (two.replace("version: v2", "version: v1"), "is there twice"),
+        (two.replace("version: v2", "version: two"), "must be like v1 or v1beta1"),
+        (two.replace("items:", "minContains:"), "minContains"),
+    ] {
+        let refused = Resource::from_source(&bad).unwrap().remove(0);
+        let said = match refused {
+            Err(why) => format!("{why:?}"),
+            Ok(read) => store.apply(read).unwrap_err().to_string(),
+        };
+        assert!(said.contains(why), "{said}");
+    }
+}
+
 #[test]
 fn custom_kinds_are_checked_by_the_store() {
     let mut store = Store::default();

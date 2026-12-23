@@ -29,6 +29,12 @@
                 command -v "$tool" >/dev/null 2>&1 || skip "no $tool for the second runtime inside a container"
             done
         fi
+        if [ "$test" = devpod ]; then
+            for tool in bash tmux mount switch_root cpio zstd socat ldd; do
+                command -v "$tool" >/dev/null 2>&1 || skip "no $tool for the development pod or the VM it starts"
+            done
+            [ -r /usr/lib/locale/C.utf8/LC_CTYPE ] || skip "no locale C.UTF-8 for the tmux of the development pod"
+        fi
         if vm_test_in "$test" \
             tunnel \
             access; then
@@ -56,7 +62,7 @@
         [ "$test" != home ] || { more='--mesh --ingress' others='2 3 4' nodes=four four=',[^,?/ ]+'; }
         # (access: the nodes run the image tests.sh built with the forge feature; privilege: with the
         # confine-probe feature.)
-        { vm_test_not_in "$test" access privilege; } || base=$osdir
+        { vm_test_not_in "$test" access privilege devpod; } || base=$osdir
       if [ "$test" = vms ]; then
         # One node. Its state disk supplies the nested guest's kernel, not a hypervisor.
         others='' base=$osdir
@@ -88,11 +94,14 @@
           nofile \
           handover \
           access \
+          devpod \
           latecard; then
         others=2 more=--mesh project=''
         # (access: three nodes on the mesh, pod's image in each; people on the first, below.)
         [ "$test" != access ] || others='2 3'
-        vm_test_not_in "$test" services compose outlive privilege nested nofile handover latecard || others=''
+        vm_test_not_in "$test" services compose outlive privilege nested nofile handover devpod latecard || others=''
+        # (devpod: a node with room for the VM its pod starts.)
+        [ "$test" != devpod ] || memory=2048
         # (latecard: a PCIe root port to plug a card into after the boot: the q35 root bus takes none. Hot-plug is
         # the kernel's own (pciehp): QEMU's ACPI says it supports none unless that is off, and with a power
         # controller the kernel waits 5 s after the "button press" a plug makes, which a power-less slot spares.)
@@ -137,6 +146,12 @@
                 fi
                 # The last partition is state. Grow this guest copy before filling it.
                 truncate -s +128M "$1"
+                sfdisk --relocate gpt-bak-std "$1" >/dev/null
+                echo ',+' | sfdisk -N 7 "$1" >/dev/null
+            fi
+            # (devpod: the pod's image, and a kernel and an initramfs for the VM it starts.)
+            if [ "$test" = devpod ]; then
+                truncate -s +256M "$1"
                 sfdisk --relocate gpt-bak-std "$1" >/dev/null
                 echo ',+' | sfdisk -N 7 "$1" >/dev/null
             fi
@@ -231,6 +246,66 @@
                     printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":[],"user":"1000"}' "$digest" >"$work/seed/runtime/refs/kith.test%2fnested:1"
                     touch -d '+1 day' "$work"/seed/runtime/images/*/config.json "$inner"/images/*/config.json
                 fi
+                if [ "$test" = devpod ]; then
+                    # DIRECTORY TOOL...: this machine's tools in its /bin, with the libraries they are linked to.
+                    tools_in() {
+                        into=$1
+                        shift
+                        mkdir -p "$into/bin"
+                        : >"$work/linked"
+                        for tool in "$@"; do
+                            path=$(command -v "$tool") || fail "no $tool on this machine"
+                            cp -L "$path" "$into/bin/$tool"
+                            ldd "$path" | awk '$2 == "=>" && $3 ~ /^\// { print ($1 ~ /^\// ? $1 : $3), $3 } $1 ~ /^\// && $2 != "=>" { print $1, $1 }' >>"$work/linked"
+                        done
+                        sort -u "$work/linked" | while read -r to from; do
+                            mkdir -p "$into${to%/*}"
+                            cp -L "$from" "$into$to"
+                        done
+                    }
+                    # The development pod's image: a shell, tmux and what it knows of terminals, and kith as it
+                    # calls a node. (The same kith is this machine's in devpod.sh.)
+                    musl=$(KITH_MUSL_REMOTE=1 sh "$root/ci/musl.sh")
+                    remote=$musl/kith-remote
+                    digest=$(printf dev | sha256sum | cut -d ' ' -f 1)
+                    image=$work/seed/runtime/images/$digest
+                    tools_in "$image/rootfs" bash tmux sleep cat
+                    ln "$image/rootfs/bin/bash" "$image/rootfs/bin/sh"
+                    cp "$remote" "$image/rootfs/bin/kith"
+                    for terminal in s/screen t/tmux-256color x/xterm; do
+                        for from in /usr/share/terminfo /lib/terminfo /etc/terminfo; do
+                            [ -r "$from/$terminal" ] || continue
+                            mkdir -p "$image/rootfs/usr/share/terminfo/${terminal%/*}"
+                            cp -L "$from/$terminal" "$image/rootfs/usr/share/terminfo/$terminal"
+                            break
+                        done
+                    done
+                    # (tmux does not start without a UTF-8 locale.)
+                    mkdir -p "$image/rootfs/usr/lib/locale/C.utf8"
+                    cp -L /usr/lib/locale/C.utf8/LC_CTYPE "$image/rootfs/usr/lib/locale/C.utf8/LC_CTYPE"
+                    mkdir -p "$image/rootfs/etc" "$image/rootfs/tmp"
+                    chmod 1777 "$image/rootfs/tmp"
+                    echo 'dev:x:1000:1000::/work:/bin/sh' >"$image/rootfs/etc/passwd"
+                    echo '{}' >"$image/config.json"
+                    printf '{"digest":"sha256:%s","entrypoint":[],"cmd":[],"env":["PATH=/bin"],"user":null}' "$digest" >"$work/seed/runtime/refs/kith.test%2fdev:1"
+                    # And the VM it starts: this image's own kernel, and an initramfs of a kithd and one
+                    # container image, whose /init is ci/vm/devpod-guest.sh.
+                    guestfs=$work/guestfs
+                    tools_in "$guestfs" bash mount switch_root mkdir cp sleep
+                    cp "$musl/kithd" "$musl/kith" "$guestfs/bin/"
+                    cp "$root/ci/vm/devpod-guest.sh" "$guestfs/init"
+                    chmod 755 "$guestfs/init"
+                    cp "$root/ci/vm/nested-job.json" "$guestfs/inner-job.json"
+                    digest=$(printf pod | sha256sum | cut -d ' ' -f 1)
+                    mkdir -p "$guestfs/seed/runtime/refs" "$guestfs/seed/runtime/images/$digest/rootfs/bin"
+                    cp "$work/pod" "$guestfs/seed/runtime/images/$digest/rootfs/bin/pod"
+                    echo '{}' >"$guestfs/seed/runtime/images/$digest/config.json"
+                    cp "$work/seed/runtime/refs/kith.test%2fpod:1" "$guestfs/seed/runtime/refs/"
+                    mkdir -p "$work/seed/tools"
+                    cp "$base/vmlinuz" "$work/seed/tools/guest"
+                    (cd "$guestfs" && find . | cpio -o -H newc -R 0:0 --quiet | zstd -q -6 >"$work/seed/tools/guest.initrd")
+                    touch -d '+1 day' "$work"/seed/runtime/images/*/config.json
+                fi
                 if vm_test_in "$test" pods policy; then
                     # And bubblewrap as this machine has it, with what it is linked to, beside
                     # pod, for a user who is not root: a sandbox started inside a container.
@@ -261,11 +336,11 @@
                 fi
                 sfdisk -l -o Start,Sectors,Name "$1" | awk '$3 == "state" { print $1, $2 }' >"$work/state.at"
                 read -r state_start state_sectors <"$work/state.at"
-                # (kube: the seed's directories are this user's, and a node's runtime directory is root's
-                # as kithd makes it: a tenant of `kubectl exec` joins a pod's user namespace, where this
+                # (kube, devpod: the seed's directories are this user's, and a node's runtime directory is root's
+                # as kithd makes it: a tenant of `kubectl exec` or `kith exec` joins a pod's user namespace, where this
                 # user's directory is not its own. `unshare -r` makes this user root, to mkfs.)
                 as_root=''
-                [ "$test" != kube ] || as_root='unshare -r'
+                { vm_test_not_in "$test" kube devpod; } || as_root='unshare -r'
                 if [ "$test" = share ] && [ -n "${KITH_VM_SAMBA_ROOT:-}" ]; then
                     digest=$(printf samba | sha256sum | cut -d ' ' -f 1)
                     image=$work/seed/runtime/images/$digest
@@ -388,7 +463,7 @@ EOF
             card="-netdev socket,id=lan,mcast=230.0.0.1:$lanport,localaddr=127.0.0.1 -device virtio-net-pci,netdev=lan,mac=52:54:00:00:09:0$1"
             [ -z "${leased:-}" ] || fixed='' at='' card=''
             # shellcheck disable=SC2086 # ($card, $dumps, $ports and $guest are lists of QEMU options: split on purpose)
-            timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m 512 -smp 2 -display none \
+            timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m "${memory:-512}" -smp 2 -display none \
                 -machine q35 -bios "$firmware" -drive "file=$work/n$1.raw,format=raw,if=virtio" -device qemu-xhci,id=usb \
                 $card \
                 -netdev "user,id=out,hostfwd=tcp:127.0.0.1:$((port + $1))-:7443,hostfwd=tcp:127.0.0.1:$((port + 4 + $1))-:$inside${https:+,hostfwd=tcp:127.0.0.1:$((port + 10 + $1))-:443}$guest${net_restrict-,restrict=on}${leased:+,dhcpstart=$leased}" -device "virtio-net-pci,netdev=out,mac=52:54:00:00:0a:0$1" $dumps ${ports-} \
@@ -593,6 +668,9 @@ EOF
         fi
         if [ "$test" = vms ]; then
             . "$root/ci/vm/vms.sh"
+        fi
+        if [ "$test" = devpod ]; then
+            . "$root/ci/vm/devpod.sh"
         fi
         if [ "$test" = latecard ]; then
             . "$root/ci/vm/latecard.sh"

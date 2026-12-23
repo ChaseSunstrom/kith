@@ -4,9 +4,9 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, unconfirmed, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, own, question, remembered, removed, resourceOf, scanPane, secretValue, shape, short, summary, unconfirmed, vanished, written } from './forms.js';
 import { installPart } from './install.js';
-import { packagesView, versionsView, rolloutView } from './views.js';
+import { overviewParts, packagesView, panelsView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
 import { PROTOCOL, shellPart, socketUrl } from './shell.js';
 
@@ -196,6 +196,30 @@ function drawPackages() {
   $('package-list').replaceChildren(packagesView({ h, packages: of('Package'), releases: of('Release') }));
 }
 
+/** The Overview's parts, by the name a layout gives each: the ids of what it is. */
+const PARTS = { tiles: 'tiles', pulse: 'pulse-part', charts: 'charts', activity: 'activity', panels: 'panels' };
+
+/** What packages and people add to the Overview, and its parts as the ConfigMap `kith-ui` of
+ *  `kith-system` lays them out: for everybody who may read it, and for the rest as they come. */
+function drawPanels() {
+  if (state.view !== 'dash') return;
+  // (Drawn again only when they say something else: a link in them keeps its focus.)
+  const said = panelsView({ h: (...what) => what, resources: state.resources });
+  const drawn = JSON.stringify(said);
+  if (drawn !== drawPanels.drawn) $('panels').replaceChildren(...panelsView({ h, resources: state.resources }));
+  drawPanels.drawn = drawn;
+  const layout = state.resources.find((r) => keyOf(r) === 'ConfigMap/kith-system/kith-ui')?.spec?.data?.overview;
+  const shown = overviewParts(layout, Object.keys(PARTS));
+  for (const [part, id] of Object.entries(PARTS)) {
+    $(id).hidden = !shown.includes(part) || (part === 'panels' && !said.length);
+  }
+  // (Moved only when the order is another: a part that is moved starts its animation again.)
+  const order = shown.join(' ');
+  if (order === drawPanels.order) return;
+  drawPanels.order = order;
+  $('dash').append(...shown.map((part) => $(PARTS[part])));
+}
+
 // ── Panel 02: pulse ─────────────────────────────────────────────────────────────────
 
 /** The nodes as a lit mesh, and a lamp for every replica of everything that runs. */
@@ -328,7 +352,7 @@ function drawTable() {
     const warning = unconfirmed(resource);
     const cell = (column) => {
       const value = column.path ? at(resource, column.path) : summary(resource);
-      return value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+      return value == null ? '' : short(value);
     };
     return h('tr', { class: [key === state.key && 'current', moved && 'flash'].filter(Boolean).join(' ') || null },
       kind.namespaced && h('td', { class: 'dim' }, resource.metadata.namespace ?? ''),
@@ -460,7 +484,8 @@ function control(node, root, value, change, { required = false, id, label, secre
 
 /** The fields of an object: a labelled control each; what holds more fields folds away. */
 function fields(schema, root, value, change, skip = []) {
-  const held = { ...(value ?? {}) };
+  // (With nothing of its own: a field may be called `constructor` or `__proto__`.)
+  const held = Object.assign(Object.create(null), value);
   const required = schema.required ?? [];
   const set = (key) => (next) => {
     if (next === undefined) delete held[key];
@@ -496,8 +521,10 @@ function fields(schema, root, value, change, skip = []) {
 /** The resource being edited, as a form drawn from its kind's schema. */
 function formPane() {
   const kind = kindNamed(state.kind);
-  const [root, draft] = [kind.schema, state.draft];
+  const draft = state.draft;
   const doc = draft.doc;
+  // (A kind of several versions: the schema of the one this resource says it is of.)
+  const root = own(kind.versions, doc.apiVersion) ?? kind.schema;
   // A reader normally opens YAML directly. For a Secret, start on the masked rows too.
   if (state.kind === 'Secret' && !may('apply')) {
     return h('div', { class: 'items' }, Object.entries(doc.spec.data ?? {}).map(([key, value]) =>
@@ -848,6 +875,7 @@ async function route() {
   $('events').hidden = view !== 'events';
   $('packages').hidden = view !== 'packages';
   drawPackages();
+  drawPanels();
   document.querySelector('.board').hidden = view !== 'board';
   dash.show(view === 'dash' || view === 'events' ? view : false);
   if (view !== 'board') return drawKinds();
@@ -918,6 +946,7 @@ async function watch() {
       $('warning').hidden = !warning;
       drawPulse();
       dash.redraw();
+      drawPanels();
       install.draw();
       if (!drawn) {
         await route();

@@ -15,6 +15,14 @@ mountPath: /work
 scratch: /var/tmp
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
+# What to go on with whenever the pod starts, after its node did too: a shell command, run from
+# mountPath in a tmux session named resume (the image has tmux and a UTF-8 locale). What the command
+# says it kept there is what comes back: `claude --continue`, an editor's session file. Not with a
+# command of your own.
+resume: ""
+# The Identity the pod calls the cluster as (its files are in /run/kith/identity). It is one you
+# apply yourself, with a Role that allows no more than this session is to do. None if empty.
+identity: ""
 # The Volume is encrypted on its node's disk, the key held by the other nodes (so the cluster has
 # 2 nodes or more, and runs kith OS), and then it has no copies on other nodes. By default it is
 # not encrypted and has one copy, plain on its node's disk, so no login token under HOME is spread

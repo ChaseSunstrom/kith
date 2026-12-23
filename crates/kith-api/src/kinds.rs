@@ -1377,6 +1377,10 @@ spec! {
         /// `status.pending`, as `kith source approve` puts here).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub approve: Option<String>,
+        /// The Secret whose `username` and `password` the git server (over `https://`) or the
+        /// registry is asked with. Read as whoever applied the Source may read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub credentials: Option<RegistryCredentials>,
     }
 
     pub struct GitSource {
@@ -1384,8 +1388,12 @@ spec! {
         /// Branch, tag or commit.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub rev: Option<String>,
+        /// Apply only a commit that one of `signers` signed with an SSH key.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub verify_signed_commits: Option<bool>,
+        /// The keys that may sign, each as a line of its `.pub` file (`ssh-ed25519 AAAA… name`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub signers: Option<Vec<String>>,
     }
 
     pub enum Approval { Auto, Manual }
@@ -1505,6 +1513,20 @@ spec! {
         /// it or refuses it.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub admission: Option<WasmModule>,
+        /// JSON Schema of the `status` its controller answers: an answer that does not fit is not
+        /// carried out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub status_schema: Option<serde_json::Value>,
+        /// Other versions its resources may be of, side by side with `version`: each says which it
+        /// is in its `apiVersion` and is held to that one's schema. Nothing is converted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub versions: Vec<KindVersion>,
+    }
+
+    pub struct KindVersion {
+        pub version: String,
+        /// JSON Schema of the `spec` in this version.
+        pub schema: serde_json::Value,
     }
 
     pub struct WasmModule {
@@ -2262,16 +2284,35 @@ impl Spec for KindDefinitionSpec {
                 self.group
             ));
         }
-        let digits = self.version.strip_prefix('v').unwrap_or_default();
-        let (number, stage) = digits.split_at(digits.bytes().take_while(u8::is_ascii_digit).count());
-        if number.is_empty() || !stage.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            return Err(format!("version: `{}` must be like v1 or v1beta1", self.version));
+        let mut seen = std::collections::BTreeSet::new();
+        for version in std::iter::once(&self.version).chain(self.versions.iter().map(|other| &other.version)) {
+            let digits = version.strip_prefix('v').unwrap_or_default();
+            let (number, stage) = digits.split_at(digits.bytes().take_while(u8::is_ascii_digit).count());
+            if number.is_empty() || !stage.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+                return Err(format!("version: `{version}` must be like v1 or v1beta1"));
+            }
+            if !seen.insert(version) {
+                return Err(format!("versions: `{version}` is there twice"));
+            }
         }
         let mut wrong = Vec::new();
+        for (n, other) in self.versions.iter().enumerate() {
+            let at = format!("versions[{n}].schema");
+            if !other.schema.is_object() {
+                wrong.push(format!("{at}: must be a mapping"));
+            }
+            crate::schema::unknown_keywords(&other.schema, &at, &mut wrong);
+        }
         if !self.schema.is_object() {
             wrong.push("schema: must be a mapping".to_string());
         }
         crate::schema::unknown_keywords(&self.schema, "schema", &mut wrong);
+        if let Some(status) = &self.status_schema {
+            if !status.is_object() {
+                wrong.push("statusSchema: must be a mapping".to_string());
+            }
+            crate::schema::unknown_keywords(status, "statusSchema", &mut wrong);
+        }
         for column in &self.columns {
             let part = |part: &str| {
                 !part.is_empty()

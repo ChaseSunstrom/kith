@@ -36,7 +36,7 @@ export function resolve(schema, root) {
     if (schema.$ref) {
       const { $ref, ...said } = schema;
       const name = $ref.replace(/^#\/\$defs\//, '');
-      schema = { ...(root?.$defs?.[name] ?? {}), ...said };
+      schema = { ...(own(root?.$defs, name) ?? {}), ...said };
       continue;
     }
     const either = schema.anyOf ?? schema.oneOf;
@@ -104,7 +104,7 @@ export function prune(value, base) {
     return kept.length ? kept : same([]);
   }
   if (typeof value === 'object') {
-    const kept = Object.entries(value).map(([key, item]) => [key, prune(item, base?.[key])]);
+    const kept = Object.entries(value).map(([key, item]) => [key, prune(item, own(base, key))]);
     const said = kept.filter(([, item]) => item !== undefined);
     return said.length ? Object.fromEntries(said) : same({});
   }
@@ -209,7 +209,41 @@ export function remembered(gone, key, at) {
 
 /** What is at a dotted `path` of `value` (`spec.map`), or undefined. */
 export function at(value, path) {
-  return path.split('.').reduce((inner, key) => (inner == null ? undefined : inner[key]), value);
+  const steps = path.length > PATH_LETTERS ? [] : path.split('.');
+  if (!steps.length || steps.length > PATH_STEPS) return undefined;
+  return steps.reduce(own, value);
+}
+const PATH_LETTERS = 256;
+const PATH_STEPS = 16;
+
+/** What `value` itself has under `key`, a name somebody else wrote: never what every object has
+ *  (`constructor`, `__proto__`). */
+export function own(value, key) {
+  return value != null && typeof value === 'object' && Object.hasOwn(value, key) ? value[key] : undefined;
+}
+
+/** `value` as text of at most `most` letters. A big one is not written out first to be cut. */
+export function short(value, most = 200) {
+  let left = most;
+  const say = (text) => {
+    left -= text.length;
+    return text;
+  };
+  const write = (inner) => {
+    if (typeof inner === 'string') return say(JSON.stringify(inner.slice(0, left)));
+    if (inner === null || typeof inner !== 'object') return say(String(inner));
+    const list = Array.isArray(inner);
+    let text = say(list ? '[' : '{');
+    for (const key of Object.keys(inner)) {
+      if (left <= 0) return text;
+      if (text.length > 1) text += say(',');
+      if (!list) text += say(JSON.stringify(key.slice(0, left)) + ':');
+      if (left > 0) text += write(inner[key]);
+    }
+    return text + say(list ? ']' : '}');
+  };
+  const text = typeof value === 'string' ? value : write(value);
+  return text.length > most ? text.slice(0, most) + '…' : text;
 }
 
 const firstLine = (text) => String(text).split('\n')[0];

@@ -281,13 +281,15 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
         .iter()
         .filter(|resource| unconfined(resource))
         .map(|_| (Verb::Apply, kith_api::kinds::UNCONFINED.to_string(), None, None));
-    // A Repository that names a Secret for a registry login has it read by kithd as its writer:
-    // whoever writes one must be allowed to get that Secret (credentials() asks again when it reads).
+    // A Repository or a Source that names a Secret for a login has it read by kithd as its writer:
+    // whoever writes one must be allowed to get that Secret (`registry::login` asks again when it reads).
     let logins = resources
         .iter()
-        .filter(|resource| resource.kind == "Repository")
-        .filter_map(|resource| serde_json::from_value::<kith_api::kinds::RepositorySpec>(resource.spec.clone()).ok())
-        .filter_map(|spec| spec.credentials)
+        .filter(|resource| ["Repository", "Source"].contains(&resource.kind.as_str()))
+        .filter_map(|resource| {
+            let named = resource.spec["credentials"].clone();
+            serde_json::from_value::<kith_api::kinds::RegistryCredentials>(named).ok()
+        })
         .map(|login| {
             (
                 Verb::Get,
@@ -649,6 +651,8 @@ pub(crate) async fn plan(
             .and_then(|()| api_asks(&state.store, &resources))
             .and_then(|()| admissible(&state.store, &resources, cluster_prefix(shared)))
     };
+    // (And what `Shared::proposal` asks of an apply once the store is let go.)
+    let claimed = claimed.and_then(|()| kith_store::fields::by_name(&resources));
     claimed.map_err(|why| ApiError::Store(Error::Invalid(why)))?;
     // (Admission is asked as it would be: a dry run that passes where the apply is refused says nothing.)
     let resources = shared.admitted(resources).await.map_err(ApiError::Store)?;
@@ -686,6 +690,8 @@ pub(crate) fn admissible(
     resources: &[Resource],
     prefix: Option<std::net::Ipv6Addr>,
 ) -> Result<(), String> {
+    kith_store::fields::known(store, resources)?;
+    crate::blobs::references_kept(store, resources)?;
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;
     crate::pods::unshared(store, resources)?;
@@ -1895,6 +1901,19 @@ spec: {}
         assert!(reach(&shared, &bob, &repo("")).is_ok());
         assert!(reach(&shared, &bob, &repo(login)).is_err(), "bob may not read Secrets");
         assert!(reach(&shared, &Caller::Admin, &repo(login)).is_ok());
+        // And a Source's, for a private repository or registry (T-0055).
+        let source = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: {name: r}\n";
+            one(&format!(
+                "{head}spec: {{git: {{url: 'https://git.example/r'}}{more}}}\n"
+            ))
+        };
+        assert!(reach(&shared, &bob, &source("")).is_ok());
+        assert!(
+            reach(&shared, &bob, &source(login)).is_err(),
+            "bob may not read Secrets"
+        );
+        assert!(reach(&shared, &Caller::Admin, &source(login)).is_ok());
         assert!(reach(&shared, &Caller::Admin, &share).is_ok());
         assert!(reach(&shared, &Caller::Admin, &backup).is_ok());
         shared.store.lock().unwrap().store.apply(backup[0].clone()).unwrap();
@@ -2052,6 +2071,61 @@ spec: {size: 1Gi}
         assert_eq!(done.after.metadata.revision, Some(5));
         assert_eq!(done.after.spec, first.spec);
         assert_eq!(head(&shared).metadata.revision, Some(5));
+    }
+
+    /// The fields that came with a format are refused until its mark, however they come in and with what
+    /// to wait for: a member that is not updated refuses them at apply, and would keep another store.
+    #[tokio::test]
+    async fn new_fields_wait_for_every_node_to_be_updated() {
+        let dir = crate::scratch::Scratch::new("kithd-new-fields");
+        let shared = crate::replica(None, &dir, Duration::from_secs(300)).await.unwrap();
+        shared.write_at(Command::MarkDrain).await.unwrap();
+        let read = |text: &str| vec![kith_api::Resource::from_source(text).unwrap().remove(0).unwrap()];
+        let source = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n";
+            read(&format!(
+                "{head}spec: {{ git: {{ url: 'https://git.example/r', verifySignedCommits: true{more} }} }}\n"
+            ))
+        };
+        let kind = |more: &str| {
+            let head = "apiVersion: kith.dev/v1\nkind: KindDefinition\nmetadata: { name: g }\n";
+            read(&format!(
+                "{head}spec: {{ group: g.example.com, version: v1, kind: G, schema: {{ type: object }}{more} }}\n"
+            ))
+        };
+        let login = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: s }\n\
+                     spec: { git: { url: 'https://git.example/r' }, credentials: { namespace: a, secret: b } }\n";
+        let new = [
+            (source(", signers: [k]"), "spec.git.signers"),
+            (read(login), "spec.credentials"),
+            (kind(", statusSchema: { type: object }"), "spec.statusSchema"),
+            (
+                kind(", versions: [{ version: v2, schema: { type: object } }]"),
+                "spec.versions",
+            ),
+        ];
+        // (What was there before the format is taken all the while.)
+        applied(&shared, &Caller::Admin, [source(""), kind("")].concat())
+            .await
+            .ok()
+            .unwrap();
+        for (resources, field) in &new {
+            let dry = plan(&shared, &Caller::Admin, resources.clone()).await.map(drop);
+            let done = applied(&shared, &Caller::Admin, resources.clone()).await.map(drop);
+            for said in [dry, done] {
+                let Err(ApiError::Store(Error::Invalid(why))) = said else {
+                    panic!("{field} was taken in format 10");
+                };
+                assert!(
+                    why.contains(field) && why.contains("after every node is updated"),
+                    "{why}"
+                );
+            }
+        }
+        shared.write_at(Command::MarkFields).await.unwrap();
+        for (resources, field) in new {
+            assert!(applied(&shared, &Caller::Admin, resources).await.is_ok(), "{field}");
+        }
     }
 
     /// Below the guarded format a Delete of a Release with delete hooks removes it, as it did before
@@ -4005,6 +4079,8 @@ struct Push {
     signature: Option<String>,
     /// Not a package but files for a Source to sync: the name and tag to push them as.
     source: Option<(String, String)>,
+    /// The user name and password the registry is to be asked with, where it wants one.
+    login: Option<crate::registry::Login>,
 }
 
 /// Put a package (or a Source's files) in a registry, from here: kithd has what it
@@ -4032,7 +4108,8 @@ async fn push(
     let what = vec![format!("{name}:{version} to {}", asked.to)];
     // (As a pull: an Identity names only registries outside this node and its networks.)
     let outward = !matches!(caller, Caller::Admin);
-    let pushed = crate::registry::push(&asked.to, &name, &version, blob, asked.signature, outward).await;
+    let pushed = crate::registry::push(&asked.to, &name, &version, blob, asked.signature, outward, asked.login);
+    let pushed = pushed.await;
     shared
         .audit
         .record(&caller, "push", what, pushed.as_ref().map(drop).map_err(String::clone));
@@ -4047,6 +4124,8 @@ struct Pull {
     version: String,
     /// The key the package must be signed with; none: it is taken as it comes.
     public_key: Option<String>,
+    /// As a push's.
+    login: Option<crate::registry::Login>,
 }
 
 /// A package's files from a registry, its signature checked when a key is given.
@@ -4058,8 +4137,9 @@ async fn pull(
     permit(&shared, &caller, Verb::Apply, |_| vec![("Package".into(), None)])?;
     // (An Identity names any registry it likes: only outside ones, as a namespace's Source.)
     let outward = !matches!(caller, Caller::Admin);
-    let fetched = crate::registry::pull(&asked.from, &asked.name, &asked.version, outward).await;
-    let (blob, signature) = fetched.map_err(|e| ApiError::Store(Error::Io(e)))?;
+    let login = asked.login.as_ref();
+    let fetched = crate::registry::pull_as(&asked.from, &asked.name, &asked.version, outward, login).await;
+    let (blob, signature) = fetched.map_err(|e| ApiError::Store(Error::Io(e.into())))?;
     let package = crate::registry::checked(
         &blob,
         signature.as_deref(),

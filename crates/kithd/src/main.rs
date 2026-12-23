@@ -18,6 +18,7 @@ mod by_fd;
 mod claims;
 mod clock;
 mod cluster;
+mod commits;
 mod confine;
 mod continuity;
 mod controller;

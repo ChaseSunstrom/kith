@@ -1043,6 +1043,7 @@ async fn write(
                 | Command::MarkHooks
                 | Command::MarkRegistration
                 | Command::MarkDrain
+                | Command::MarkFields
                     if format < kith_store::came_in(&command) =>
                 {
                     Some("the store's format: only the leader changes it")
@@ -1129,10 +1130,11 @@ async fn write(
             if who.is_none() {
                 shared.check_endpoint_report(&proposed).await?;
             }
+            let (proposed, spilled) = crate::blobs::spill(&shared, proposed).await.map_err(Error::Invalid)?;
             let written = tokio::time::timeout(PATIENCE, shared.raft.client_write(proposed)).await;
             drop(turn);
             Ok(match written {
-                Ok(Ok(written)) => Some((written.data, written.log_id.index)),
+                Ok(Ok(written)) => Some((written.data.map(|done| spilled.told(done)), written.log_id.index)),
                 _ => None,
             })
         }));
@@ -1254,6 +1256,10 @@ pub(crate) fn is_unavailable(error: &Error) -> bool {
     matches!(error, Error::Io(why) if why.starts_with(UNAVAILABLE))
 }
 
+/// How often a write a module judged is judged again because another came first ([`Shared::judged`]):
+/// more than there are likely to be at once on one resource.
+const JUDGED_AGAIN: usize = 16;
+
 impl Shared {
     /// Make a change to the store, on every node. Returns once this node has applied it.
     //
@@ -1312,6 +1318,10 @@ impl Shared {
                         .and_then(|()| crate::kube::hijacks(&state.store, resources))
                 })
             }
+            Command::Delete { key } => {
+                let state = self.store.lock().expect("a handler panicked holding the store");
+                crate::blobs::deletable(&state.store, key)
+            }
             _ => Ok(()),
         };
         if let Err(why) = asked {
@@ -1340,6 +1350,14 @@ impl Shared {
     /// ([`Command::check_depth`]), which is asked of every proposal, whichever way it came in.
     fn proposal(&self, mut command: Command) -> Result<Command, String> {
         command.check_depth()?;
+        // (Asked again of what another node passed on: one that is not updated yet knows of no format.)
+        let applied = command.applied();
+        if !applied.is_empty() {
+            let state = self.store.lock().expect("a handler panicked holding the store");
+            kith_store::fields::known(&state.store, applied)?;
+            drop(state);
+            kith_store::fields::by_name(applied)?;
+        }
         if matches!(command, Command::Register { .. }) {
             return Err("a roaming registration needs the CA node's signature".into());
         }
@@ -1506,7 +1524,25 @@ impl Shared {
     /// its answer, and the entry is in the log); it did not when it was turned away before that.
     async fn write_as(&self, command: Command, who: Option<&Caller>) -> (Result<(Done, u64), Error>, bool) {
         let mut logged = false;
-        let done = self.write_logged(command, who, &mut logged).await;
+        // What a module judges is written only over what it judged it against (`Shared::judged`): if
+        // another write came between, it is judged again. (Not where the writer named a revision: a
+        // conflict with that is their answer.)
+        let custom = |resource: &kith_api::Resource| kith_api::kind(&resource.kind).is_none();
+        let again = match &command {
+            Command::Apply { resources, .. } | Command::Install { resources, .. } => {
+                resources.iter().any(custom) && resources.iter().all(|resource| resource.metadata.revision.is_none())
+            }
+            Command::Rollback { key, .. } => kith_api::kind(key.split('/').next().unwrap_or_default()).is_none(),
+            _ => false,
+        };
+        for _ in 0..if again { JUDGED_AGAIN } else { 0 } {
+            let mut judged = false;
+            let done = self.write_logged(command.clone(), who, &mut logged, &mut judged).await;
+            if !(judged && matches!(done, Err(Error::Conflict(_)))) {
+                return (done, logged);
+            }
+        }
+        let done = self.write_logged(command, who, &mut logged, &mut false).await;
         (done, logged)
     }
 
@@ -1515,11 +1551,16 @@ impl Shared {
         command: Command,
         who: Option<&Caller>,
         logged: &mut bool,
+        judged: &mut bool,
     ) -> Result<(Done, u64), Error> {
+        // (Not what somebody signed: it is written as they signed it, which names no revision.)
+        let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
+        let held = !relay.as_ref().is_some_and(|(_, relay)| relay.signs(&command));
         // Whoever applies, here is where a kind's admission module is asked.
         let command = match command {
             Command::Apply { resources, at } => {
-                let resources = self.admitted(resources).await?;
+                let resources = self.judged(resources, held).await?;
+                *judged = resources.iter().any(|resource| resource.metadata.revision.is_some());
                 Command::Apply { resources, at }
             }
             Command::Install {
@@ -1527,16 +1568,26 @@ impl Shared {
                 at,
                 release,
                 record,
-            } => Command::Install {
-                resources: self.admitted(resources).await?,
-                at,
-                release,
-                record,
-            },
-            Command::Rollback { key, to, at } => {
-                self.restorable(&key, to).await?;
-                Command::Rollback { key, to, at }
+            } => {
+                let resources = self.judged(resources, held).await?;
+                *judged = resources.iter().any(|resource| resource.metadata.revision.is_some());
+                Command::Install {
+                    resources,
+                    at,
+                    release,
+                    record,
+                }
             }
+            // (An entry that goes back names no revision it is judged over: what a module was asked about
+            // goes in as the apply of that revision, which does.)
+            Command::Rollback { key, to, at } => match self.restorable(&key, to, held).await? {
+                Some(was) => {
+                    *judged = true;
+                    let resources = vec![was];
+                    Command::Apply { resources, at }
+                }
+                None => Command::Rollback { key, to, at },
+            },
             other => other,
         };
         // A worker that runs from a view has no Raft: the control node it follows is asked.
@@ -1560,7 +1611,6 @@ impl Shared {
         // Register always binds the first pin to the CA node's signature.
         let own = OWN.try_with(|_| ()).is_ok() && checking && (required || matches!(command, Command::Register { .. }));
         let own = self.cluster.as_ref().filter(|_| own);
-        let relay = access_sign::current().and_then(|signed| Some((signed.header, signed.relay?)));
         let plain = match relay {
             Some((header, relay)) if checking && relay.signs(&command) => Command::Signed {
                 proposed_at: None,
@@ -1589,13 +1639,15 @@ impl Shared {
             if HERE.try_with(|_| ()).is_ok() && OWN.try_with(|_| ()).is_ok() {
                 self.check_endpoint_report(&proposed).await?;
             }
+            // (A Package's big files are blobs in the entry the leader makes; `command` is what is sent on.)
+            let (proposed, spilled) = crate::blobs::spill(self, proposed).await.map_err(Error::Invalid)?;
             let written = tokio::time::timeout(PATIENCE, self.raft.client_write(proposed)).await;
             // (Let go before the leader is asked: it holds its own.)
             drop(turn);
             let leader = match written {
                 Ok(Ok(written)) => {
                     *logged = true;
-                    return written.data.map(|done| (done, written.log_id.index));
+                    return written.data.map(|done| (spilled.told(done), written.log_id.index));
                 }
                 Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(to)))) => {
                     // (Planned from this node's view as the leader: not sent on, nor waited for.)
@@ -1995,6 +2047,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkHooks
         | Command::MarkRegistration
         | Command::MarkDrain
+        | Command::MarkFields
         | Command::Register { .. } => false,
     }
 }
@@ -2217,6 +2270,7 @@ fn mark_for(wanted: u32) -> Option<Command> {
         Command::MarkHooks,
         Command::MarkRegistration,
         Command::MarkDrain,
+        Command::MarkFields,
     ]
     .into_iter()
     .find(|mark| kith_store::came_in(mark) == wanted)
@@ -4662,6 +4716,101 @@ mod tests {
         assert!(!holds(&shared, "ConfigMap/default/via-4") && holds(&shared, "ConfigMap/default/via-1"));
     }
 
+    /// A field that came with a format is refused until its mark whichever way it comes in, with a value
+    /// or with null: over the API and in a dry run, from a controller, a Source or a Release, as a node's
+    /// own write, and passed on by another node, which may be one that is not updated yet. So is a mapping
+    /// written as a list, which has no names, before the mark and after it.
+    #[tokio::test]
+    async fn every_way_in_refuses_a_field_before_its_format() {
+        use crate::cluster::pinned_peer::{at, node};
+        use crate::cluster::{Cluster, listen, node_router};
+        let (shared, ca) = leading("new-field", &["new-field-f"]).await;
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = listen(tcp, pki::server_config(&node(&ca, "new-field-c")).unwrap()).unwrap();
+        let app = node_router(shared.clone()).into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(node(&ca, "new-field-f"), None).unwrap();
+        let client = client.to(&at("new-field-c", &address, None)).unwrap();
+        let passed = async |command: Command| {
+            let call = client.post(format!("https://{address}/v1/raft/write")).json(&command);
+            let said = call.header(access::FOR, "local socket").send().await.unwrap();
+            let said = said.text().await.unwrap();
+            match serde_json::from_str::<Option<(Reply, u64)>>(&said).unwrap().unwrap() {
+                (Ok(_), _) => "taken".to_string(),
+                (Err(why), _) => why.to_string(),
+            }
+        };
+        shared.write_at(Command::MarkDrain).await.unwrap();
+        let api = |said: Result<Vec<kith_api::store::Change>, crate::api::ApiError>| match said {
+            Ok(_) => "taken".to_string(),
+            Err(crate::api::ApiError::Store(why)) => why.to_string(),
+            Err(_) => "refused for something else".to_string(),
+        };
+        let log = |said: Result<Done, Error>| said.map_or_else(|why| why.to_string(), |_| "taken".to_string());
+        let ways = async |resource: serde_json::Value| {
+            let resources: Vec<kith_api::Resource> = vec![serde_json::from_value(resource).unwrap()];
+            let apply = || Command::Apply {
+                resources: resources.clone(),
+                at: 1,
+            };
+            let here = shared.submit_node_here(apply()).await;
+            let alone = shared.write_here(apply()).await;
+            [
+                (
+                    "API",
+                    api(crate::api::applied(&shared, &Caller::Admin, resources.clone()).await),
+                ),
+                (
+                    "dry run",
+                    api(crate::api::plan(&shared, &Caller::Admin, resources.clone()).await),
+                ),
+                ("controller", log(shared.submit(apply()).await)),
+                ("node", log(shared.submit_node(apply()).await)),
+                ("Source", here.map_or_else(|why| why.to_string(), |_| "taken".into())),
+                ("leader", alone.map_or_else(|why| why, |_| "taken".into())),
+                ("log", log(shared.write(apply()).await)),
+                ("another node", passed(apply()).await),
+            ]
+        };
+        let by_position = serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Source", "metadata": { "name": "n" },
+            "spec": { "git": ["https://git.example/r", null, null, ["k"]] },
+        });
+        let mut asked = 0;
+        for field in kith_store::fields::NEW {
+            for kind in field.kinds {
+                for value in [serde_json::json!(null), serde_json::json!([])] {
+                    let resource = serde_json::json!({
+                        "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": "n" },
+                        "spec": field.around(value),
+                    });
+                    for (way, said) in ways(resource).await {
+                        let sentence = format!("spec.{} can be used only after every node is updated", field.at);
+                        assert!(said.contains(&sentence), "{kind}, {way}: {said}");
+                        asked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(asked % 16, 0);
+        assert!(asked >= 64);
+        for mark in [Command::MarkDrain, Command::MarkFields] {
+            shared.write_at(mark).await.unwrap();
+            for (way, said) in ways(by_position.clone()).await {
+                assert!(
+                    said.contains("spec.git is a mapping: write its fields by name"),
+                    "{way}: {said}"
+                );
+            }
+        }
+        assert!(!holds(&shared, "Source/default/n") && !holds(&shared, "KindDefinition/n"));
+        let source = "apiVersion: kith.dev/v1\nkind: Source\nmetadata: { name: n }\n\
+                      spec: { git: { url: 'https://git.example/r', signers: [k] } }\n";
+        let resources = vec![kith_api::Resource::from_source(source).unwrap().remove(0).unwrap()];
+        assert_eq!(passed(Command::Apply { resources, at: 1 }).await, "taken");
+    }
+
     /// The store's format is changed only by the leader's own `tend_format`, and a signed entry is
     /// written only by the leader that checked the request: a mark another node sends is taken
     /// only once the store is in its format (a no-op then), and a Signed entry is refused
@@ -4720,6 +4869,7 @@ mod tests {
             (8, Some(Command::MarkHooks)),
             (9, Some(Command::MarkRegistration)),
             (10, Some(Command::MarkDrain)),
+            (11, Some(Command::MarkFields)),
         ] {
             if let Some(mark) = mark {
                 shared.write(mark).await.unwrap();
@@ -4750,6 +4900,7 @@ mod tests {
                     (8, Command::MarkHooks),
                     (9, Command::MarkRegistration),
                     (10, Command::MarkDrain),
+                    (11, Command::MarkFields),
                 ] {
                     let said = send(mark, headers).await;
                     match (made <= now, n) {

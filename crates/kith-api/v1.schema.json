@@ -2471,7 +2471,18 @@
           "type": [
             "boolean",
             "null"
-          ]
+          ],
+          "description": "Apply only a commit that one of `signers` signed with an SSH key."
+        },
+        "signers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "The keys that may sign, each as a line of its `.pub` file (`ssh-ed25519 AAAA… name`)."
         }
       },
       "required": [
@@ -2827,12 +2838,38 @@
             }
           ],
           "description": "Run by kithd before a resource of the kind is written: lets it be, changes\nit or refuses it."
+        },
+        "statusSchema": {
+          "description": "JSON Schema of the `status` its controller answers: an answer that does not fit is not\ncarried out."
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KindVersion"
+          },
+          "description": "Other versions its resources may be of, side by side with `version`: each says which it\nis in its `apiVersion` and is held to that one's schema. Nothing is converted."
         }
       },
       "required": [
         "group",
         "version",
         "kind",
+        "schema"
+      ]
+    },
+    "KindVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "schema": {
+          "description": "JSON Schema of the `spec` in this version."
+        }
+      },
+      "required": [
+        "version",
         "schema"
       ]
     },
@@ -4157,6 +4194,17 @@
             "null"
           ],
           "description": "With `approval: manual`: the revision that may be applied (the one in\n`status.pending`, as `kith source approve` puts here)."
+        },
+        "credentials": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RegistryCredentials"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Secret whose `username` and `password` the git server (over `https://`) or the\nregistry is asked with. Read as whoever applied the Source may read it."
         }
       },
       "description": "Exactly one of `git` or `oci`."
