@@ -2330,7 +2330,11 @@ mod moves {
             spec["template"] = json!({ "containers": [{ "name": "c", "image": "example.org/c" }] });
         });
         let status = mv.lead(&[]);
-        assert_eq!((&status["nodes"]["0"], &status[RECORDS]), (&json!("b"), &json!({})), "{status}");
+        assert_eq!(
+            (&status["nodes"]["0"], &status[RECORDS]),
+            (&json!("b"), &json!({})),
+            "{status}"
+        );
         assert_eq!((part(&status, 0, "a"), part(&status, 0, "b")), (None, None));
     }
 

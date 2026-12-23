@@ -630,7 +630,9 @@ hosts can restore stopped directories from before the upgrade.
 says how far a virtual machine's move is (`status.migrations` of a Workload) and
 the leader which machines switched themselves off (`status.off`), and these
 fields are taken: `ports` of a `vms` unit, a Source's `credentials` and
-`git.signers`, and a KindDefinition's `statusSchema` and `versions`. Until then
+`git.signers`, a KindDefinition's `statusSchema` and `versions`, a Backup's
+`incremental` and `encryptedWith`, an Image's `from` and a Service's
+`expose.link`. Until then
 a drain stops and starts VMs, and the fields are refused, whichever node is
 asked, for a node that is not updated does not know them. After the mark, use a
 build that reads format 11. Only service hosts can restore stopped directories
