@@ -279,8 +279,8 @@ EOF
                 # shellcheck disable=SC2086 # (a list)
                 wait $vms || true
                 cp "$work/n1.log" "$work/n1-before-$2.log"
-                vms='' more=$1
-                node 1 --claim
+                vms=''
+                more=$1 node 1 --claim
                 waited=0
                 until api 1 GET /v1/resources >/dev/null 2>&1; do
                     waited=$((waited + 1))
