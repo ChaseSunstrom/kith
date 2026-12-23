@@ -260,7 +260,7 @@ EOF
             ! said_in "$work/n2.log" 'the encrypted volume default/vault: it is open and smaller than its' || fail "the encrypted volume was not grown to its new size"
             any GET "/v1/logs/Job/default/sealed-again?stderr=true" >"$work/sealed.err" 2>/dev/null || true
             grep -q '/vault/key: File exists' "$work/sealed.err" || fail "what was written in the encrypted volume was not there after the restart: $(cat "$work/sealed.err")"
-            read -r state_start state_sectors <"$work/state.at"
+            read -r state_start _ <"$work/state.at"
             # (To the end of the disk, which the state has grown to since: it is the last partition.)
             ! dd if="$work/n2.raw" bs=512 skip="$state_start" status=none | grep -aq kith-volume || fail "the encrypted volume's file system is in the clear on its node's disk"
             # NOT RUN: written with the batch, to be run on the VM box, which must confirm it. A key
