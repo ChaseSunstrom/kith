@@ -67,8 +67,13 @@ impl Daemon {
     }
 
     fn spawn(dir: &Path, args: &[&str], runtime: Option<&Path>) -> Child {
+        // (One place says it: said twice, a folder of its own took the place of the one a test shares.)
+        let memory = match runtime {
+            Some(shared) => Some(("XDG_RUNTIME_DIR", shared.to_path_buf())),
+            None => memory::own(dir),
+        };
         Command::new(env!("CARGO_BIN_EXE_kithd"))
-            .envs(runtime.map(|dir| ("XDG_RUNTIME_DIR", dir)))
+            .envs(memory)
             // A relative state directory has to work too.
             .current_dir(dir)
             .args(["--state", "state"])
@@ -80,7 +85,6 @@ impl Daemon {
             })
             .args(["--socket", "kithd.sock"])
             .args(args)
-            .envs(memory::own(dir))
             .stdin(Stdio::null())
             .spawn()
             .unwrap()
@@ -3785,9 +3789,10 @@ spec:
     let mut other = start("two-other");
     reads(&other, "of-two-other");
     reads(&one, "of-two-one");
+    let folders = || std::fs::read_dir(runtime.0.join("kith/of")).map_or(0, Iterator::count);
+    assert_eq!(folders(), 2, "the two do not share the runtime directory");
     other.stop();
     reads(&one, "of-two-one");
-    let folders = || std::fs::read_dir(runtime.0.join("kith/of")).map_or(0, Iterator::count);
     assert_eq!(folders(), 1, "the one that was stopped left something");
     // Killed, and started again on what it left.
     one.child.kill().unwrap();
