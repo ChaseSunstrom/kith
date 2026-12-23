@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "common/inside.rs"]
 mod inside;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -41,6 +43,7 @@ impl Node {
             .args(["--state", "state", "--socket", "kithd.sock", "--name", name])
             .args(["--listen", &format!("{address}:7443"), "--mesh"])
             .args(args)
+            .envs(memory::own(&dir))
             .stdin(Stdio::null())
             .spawn()
             .unwrap();

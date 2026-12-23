@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "common/inside.rs"]
 mod inside;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 // Cargo sets the test attribute at build time. A separately invoked binary
@@ -171,6 +173,7 @@ impl Node {
                 vec!["--registry-port", "0"]
             })
             .args(args)
+            .envs(memory::own(dir))
             .stdin(Stdio::null())
             // (To a file the test can read: [`Node::console`].)
             .stderr(
