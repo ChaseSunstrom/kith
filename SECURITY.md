@@ -2077,6 +2077,13 @@ kith-lsp. The findings and what became of each are in
   fixed by moving to 0.4.4. One warning is ignored in `.cargo/audit.toml`, with the reason
   beside it: `paste`, which is unmaintained but has no known flaw and runs only while
   netlink-packet-core builds.
+- `regex` in Cargo.lock is a stand-in of this repository (`crates/regex`), which passes on
+  `regex-lite`. It has no registry source, so `cargo audit` matches no advisory for `regex` to it.
+  `regex-lite` is in the lock file under its own name, is matched and is updated as any other
+  dependency. An advisory for `regex` has to be read by hand: whether `regex-lite`, which comes
+  from the same project, has the flaw too. The patterns that reach it are eight fixed ones of
+  oci-spec and libcontainer; a test holds the exact versions they were read at, so an update of
+  either fails until its patterns have been read again.
 - Fuzzing: kith-yaml and kith-lang each have a test that feeds them 3,000 damaged files
   from a fixed seed. Neither may panic or exceed its limits. Not yet run this way: the DNS
   server, the tar and image readers, and the API's bodies.

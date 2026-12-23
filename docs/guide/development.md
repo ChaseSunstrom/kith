@@ -19,6 +19,7 @@
 | `crates/kith-mesh` | The mesh: addresses and peers worked out from the nodes, and the kernel's WireGuard set up over netlink |
 | `crates/kith-kube` | Kubernetes objects read as the kith resources they mean, with a table of what becomes of every field: carried over, taken and said to change nothing, or refused |
 | `crates/kith-docker` | The Docker Engine API over a Unix socket, for `kith docker serve` (cargo feature `docker`): std only, a thread per connection |
+| `crates/regex` | What stands in for the `regex` crate that two dependencies ask for: `regex-lite`, which makes `kithd` 839 kB smaller |
 | `crates/kithd` | The daemon: API server, store replica, scheduler, mesh, DNS and Workload controller |
 | `sdk/kith-controller` | The SDK for controllers and admission hooks in WebAssembly, with an example (its own workspace: it builds for wasm32) |
 | `os/` | kith OS: what builds its image (`build.sh`), an update (`update.sh`) and the installer for a rented machine (`vps.sh`), and the kernel's configuration |
@@ -235,7 +236,7 @@ no credentials. If you need them, put them in a Secret and add it to the pod.
 
 - **After its node restarts** the pod starts again with the Volume's files, and nothing that ran in
   it. Name what goes on from there: `--set 'resume="claude --continue"'` runs that command from
-  `mountPath` in a tmux session (`resume`; the image has tmux) each time the pod starts, and
+  `mountPath` in a tmux session (`resume`; the image has tmux and a UTF-8 locale, as `C.UTF-8`) each time the pod starts, and
   `kith exec dev-kith-dev-0 -- tmux attach -t resume` is that session. What the command
   itself kept on the Volume is what comes back.
 - **To update the cluster from it** give the pod an Identity of its own (`--set identity=dev-roller`)
@@ -264,8 +265,13 @@ metadata: { name: rolls-dev }
 spec: { role: rolls-dev, subjects: [dev-roller] }
 ```
 
-**Not there yet:** the container tests inside a kith VM Workload. Run them with
-`sh ci/remote.sh --vm` or `sh ci/vm.sh` (below), not from the pod's own kernel.
+**Containers of a test's own** need a kernel and a kithd of their own, not the pod's. The pod can start
+them: a Job with a [`vms` unit](hardware.md#virtual-machines), applied as its Identity, boots a machine
+whose first process starts a kithd and what runs under it, and `kith logs` in the pod reads what that
+wrote. `sh ci/vm.sh --test devpod` does it, on a node whose image has QEMU: `ci/vm/devpod.sh` has the Job
+and its Role, `ci/vm/devpod-guest.sh` is that first process. The kernel and the initramfs are files on
+the node. **Not there yet:** kith's own container tests (`KITH_E2E=1`) as such a Job. Run them with
+`sh ci/remote.sh --vm` or `sh ci/vm.sh` (below).
 
 Render, then apply, as two steps: a refused render (an empty node, a name too long) stops the
 line, where a pipe into `kith apply` would not.
@@ -298,7 +304,7 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
   namespace (`default`, say) the label must name that one too
   ([who may claim what](hardware.md#claiming-hardware)). The pod runs on that node, so
   `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
-- **The container tests are not run by the package or from the pod.** They start containers, so
+- **kith's own container tests are not run by the package.** They start containers, so
   they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
   `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
 - **What the Volume holds, and what it costs.** It has **one plain copy by default**
@@ -337,6 +343,7 @@ sh ci/vm.sh --test access                               # three nodes: a RoleBin
 sh ci/vm.sh --test fido2                                # a test-build kithd's FIDO2 client against its software key (uhid, hidraw): the hmac-secret each seed says, a withheld touch timed out
 sh ci/vm.sh --test pods                                 # two nodes: pods with a network, an address and a root each
 sh ci/vm.sh --test quota                                # pods' storage limits held at the write, across a restart
+sh ci/vm.sh --test devpod                               # kith-dev's pod: its session after a restart, its Identity's rights, a container in a VM it starts
 sh ci/kube.sh                                           # the real kubectl and helm (fetched once, by hash) against kithd
 sh ci/kube.sh --vm                                      # and against two nodes, where what they make runs (sh ci/vm.sh --test kube)
 KITH_E2E=1 cargo test -q -p kithd init_dhcp             # an address from a real DHCP server (dnsmasq)

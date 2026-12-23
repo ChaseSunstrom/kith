@@ -50,6 +50,9 @@
 #                               stays up, kithd serves again and takes them back as they ran; ten
 #                               kills in a minute restart the machine
 #   sh ci/vm.sh --test vms      one node runs a VM unit using QEMU and nested KVM on kith OS
+#   sh ci/vm.sh --test devpod   one node: packages/kith-dev's pod goes on in its tmux session after the
+#                               node starts again, its Identity rolls one OSRelease and nothing else, and
+#                               a container test it starts runs in a VM of its own (needs nested KVM)
 #   sh ci/vm.sh --test latecard one node: a network card plugged in after the boot comes up and takes a
 #                               DHCP lease within 10 s; the card that asks gets SLAAC and the DHCP name server
 #   sh ci/vm.sh --test handover one node: a kithd-only release taken with no restart (boot id and pod
@@ -262,6 +265,13 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    the machine restarts
   --test vms       instead: boot the vms image, start a Job with a VM unit and check its kernel's
                    serial output in the Job log (needs nested KVM)
+  --test devpod    instead: one node of the vms image with the pod packages/kith-dev renders
+                   (its image made of this machine's bash and tmux): its tmux session and its
+                   Volume's files are there after the node starts again; as its Identity it
+                   changes the one OSRelease the guide's Role names, the owner's UpdatePlan
+                   turns to it, and it is refused the plan, another release, a delete and a
+                   Node; and a Job it applies boots a VM (nested KVM) whose own kithd runs a
+                   container, whose output the pod reads
   --test latecard  instead: one node with ci/pod.rs on its disk and a PCIe root port free:
                    a second user-network card is added through the monitor after the
                    boot (netdev_add, device_add); kithd brings it up and it takes a
@@ -496,6 +506,7 @@ vm_test_known='
     nested
     nofile
     latecard
+    devpod
     vms
     alone
     disk

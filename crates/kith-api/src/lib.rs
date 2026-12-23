@@ -199,10 +199,11 @@ struct Typed<S> {
     status: Option<Value>,
 }
 
-/// Every kind's JSON Schema, as `v1.schema.json` has them (build.rs took its indentation off).
+/// Every kind's JSON Schema, as `v1.schema.json` has them (build.rs took its indentation off and
+/// deflated it: 83 kB of text that is read now and then).
 /// A binary reads schemas from here; what makes them from the code is in the tests only, which
 /// fail when the two differ.
-const SCHEMAS: &str = include_str!(concat!(env!("OUT_DIR"), "/schemas.json"));
+const SCHEMAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/schemas.deflate"));
 
 /// Puts the definitions `schema` points at into `defs`, each before the ones it uses in turn:
 /// the order the generator writes them in.
@@ -245,9 +246,10 @@ pub struct Schemas(std::cell::OnceCell<Value>);
 impl Schemas {
     /// Return an independent schema, including the definitions it references.
     pub fn get(&self, kind: &KindInfo) -> Value {
-        let all = self
-            .0
-            .get_or_init(|| serde_json::from_str(SCHEMAS).expect("the tests read v1.schema.json"));
+        let all = self.0.get_or_init(|| {
+            let text = miniz_oxide::inflate::decompress_to_vec(SCHEMAS).expect("build.rs deflated it");
+            serde_json::from_slice(&text).expect("the tests read v1.schema.json")
+        });
         let mut schema = all["kinds"][kind.kind].clone();
         // With the definitions it uses, and the ones those use.
         let mut defs = serde_json::Map::new();

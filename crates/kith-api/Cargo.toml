@@ -19,6 +19,11 @@ serde_json.workspace = true
 # What writes v1.schema.json from the kinds: for the tests that keep that file as the code is.
 schemars = { workspace = true, optional = true }
 similar.workspace = true
+# The schemas are deflated in the binaries. (In kithd already, under gzip and SPDY.)
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+
+[build-dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 # (Its own tests are the one build with the generator in it.)

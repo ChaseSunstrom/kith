@@ -1253,9 +1253,12 @@ impl Shared {
     fn proposal(&self, mut command: Command) -> Result<Command, String> {
         command.check_depth()?;
         // (Asked again of what another node passed on: one that is not updated yet knows of no format.)
-        if !command.applied().is_empty() {
+        let applied = command.applied();
+        if !applied.is_empty() {
             let state = self.store.lock().expect("a handler panicked holding the store");
-            kith_store::fields::understood(&state.store, command.applied())?;
+            kith_store::fields::known(&state.store, applied)?;
+            drop(state);
+            kith_store::fields::by_name(applied)?;
         }
         if matches!(command, Command::Register { .. }) {
             return Err("a roaming registration needs the CA node's signature".into());

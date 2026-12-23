@@ -651,6 +651,8 @@ pub(crate) async fn plan(
             .and_then(|()| api_asks(&state.store, &resources))
             .and_then(|()| admissible(&state.store, &resources, cluster_prefix(shared)))
     };
+    // (And what `Shared::proposal` asks of an apply once the store is let go.)
+    let claimed = claimed.and_then(|()| kith_store::fields::by_name(&resources));
     claimed.map_err(|why| ApiError::Store(Error::Invalid(why)))?;
     // (Admission is asked as it would be: a dry run that passes where the apply is refused says nothing.)
     let resources = shared.admitted(resources).await.map_err(ApiError::Store)?;
@@ -688,7 +690,7 @@ pub(crate) fn admissible(
     resources: &[Resource],
     prefix: Option<std::net::Ipv6Addr>,
 ) -> Result<(), String> {
-    kith_store::fields::understood(store, resources)?;
+    kith_store::fields::known(store, resources)?;
     crate::blobs::references_kept(store, resources)?;
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;
