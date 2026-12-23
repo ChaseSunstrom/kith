@@ -976,7 +976,10 @@ fn crypt_writes_at_a_follower() {
     wait_for("gamma to follow alpha", || gamma.nodes().len() == 3);
     let other = "b2".repeat(32);
     own_key(&alpha, &gamma, "gamma", &other, &"5ea1ed02".repeat(8)); // pragma: allowlist secret
-    wait_for("beta to hold gamma's key", || named_at(&beta, "gamma").is_some());
+    // (And that its recovery key was shown, which beta is asked about next: a write after the key's own.)
+    wait_for("beta to hold gamma's key, its recovery key shown", || {
+        named_at(&beta, "gamma").is_some_and(|key| key["status"]["recoverySeen"] == true)
+    });
     let shown = beta.ok(&["node", "duress", "--all"]);
     let code = duress_key_of(&shown);
     let public: String = code
