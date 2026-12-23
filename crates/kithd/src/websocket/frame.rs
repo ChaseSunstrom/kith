@@ -53,6 +53,30 @@ pub(crate) fn decode_with(
     max: usize,
     stream: bool,
 ) -> Result<Option<(Frame, usize)>, FrameError> {
+    let Some(Bounds { op, body_at, end }) = inspect(buf, from_client, max, stream)? else {
+        return Ok(None);
+    };
+    let mut payload = buf[body_at..end].to_vec();
+    if from_client {
+        let key: [u8; 4] = buf[body_at - 4..body_at].try_into().expect("4 bytes");
+        apply_mask(&mut payload, key);
+    }
+    if op == Op::Close {
+        check_close(&payload)?;
+    }
+    Ok(Some((Frame { op, payload }, end)))
+}
+
+pub(crate) struct Bounds {
+    pub(crate) op: Op,
+    body_at: usize,
+    pub(crate) end: usize,
+}
+
+/// Check the header and wait for the whole frame. Exec can look ahead for a
+/// Close without copying or unmasking queued data. Only the decoder that
+/// consumes the frame checks the Close payload.
+pub(crate) fn inspect(buf: &[u8], from_client: bool, max: usize, stream: bool) -> Result<Option<Bounds>, FrameError> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -122,16 +146,11 @@ pub(crate) fn decode_with(
     if buf.len() < body_at || buf.len() - body_at < len as usize {
         return Ok(None);
     }
-    let end = body_at + len as usize;
-    let mut payload = buf[body_at..end].to_vec();
-    if masked {
-        let key: [u8; 4] = buf[head..head + 4].try_into().expect("4 bytes");
-        apply_mask(&mut payload, key);
-    }
-    if op == Op::Close {
-        check_close(&payload)?;
-    }
-    Ok(Some((Frame { op, payload }, end)))
+    Ok(Some(Bounds {
+        op,
+        body_at,
+        end: body_at + len as usize,
+    }))
 }
 
 fn apply_mask(payload: &mut [u8], key: [u8; 4]) {
@@ -210,6 +229,33 @@ mod tests {
     /// True when `buf` is refused as malformed (not merely too long, not merely incomplete).
     fn refused(buf: &[u8], from_client: bool) -> bool {
         matches!(decode(buf, from_client, MAX), Err(FrameError::Malformed(_)))
+    }
+
+    #[test]
+    fn websocket_probe_waits_for_the_exact_frame_boundary() {
+        for len in [0, 1, 125, 126, 65535, 65536, MAX] {
+            let mut wire = encode(Op::Binary, &vec![1; len], Some(KEY));
+            let end = wire.len();
+            let close = encode(Op::Close, &[], Some(KEY));
+            wire.extend_from_slice(&close);
+            for short in [0, 1, end - 1] {
+                assert!(inspect(&wire[..short], true, MAX, false).unwrap().is_none());
+            }
+            let first = inspect(&wire, true, MAX, false).unwrap().unwrap();
+            assert_eq!((first.op, first.end), (Op::Binary, end));
+            assert_eq!(first.end, decode(&wire, true, MAX).unwrap().unwrap().1);
+            let next = inspect(&wire[first.end..], true, MAX, false).unwrap().unwrap();
+            assert_eq!((next.op, next.end), (Op::Close, close.len()));
+        }
+        let header = [0x82, 0x80 | 12];
+        assert!(matches!(
+            inspect(&header, true, 10, false),
+            Err(FrameError::TooLong { .. })
+        ));
+        assert!(matches!(
+            inspect(&header, false, MAX, false),
+            Err(FrameError::Malformed(_))
+        ));
     }
 
     #[test]
