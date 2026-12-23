@@ -6,7 +6,7 @@ metadata: { name: desktop }
 apiVersion: kith.dev/v1
 kind: Volume
 metadata: { name: app-home, namespace: desktop }
-spec: { node: desk, path: /var/lib/kith/app-home, size: 20Gi }
+spec: { node: desk, path: app-home, size: 20Gi }
 ---
 apiVersion: kith.dev/v1
 kind: DeviceClaim
