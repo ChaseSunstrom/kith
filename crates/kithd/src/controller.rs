@@ -4728,6 +4728,9 @@ async fn prepare(
         }
         Run::Exec(e) => {
             unit.command = e.command.clone();
+            if crate::vm::is_qemu(&unit.command) && crate::split::serving() {
+                return Err(crate::split::lacks("a VM"));
+            }
             if let Some(port) = crate::vm::port_taken(&unit.command) {
                 let me = shared.cluster.as_ref().map(|cluster| cluster.me.name.as_str());
                 let state = shared.store.lock().expect("a handler panicked holding the store");

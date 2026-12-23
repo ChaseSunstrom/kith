@@ -1970,8 +1970,12 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
                 apart(renewing)
             )
         };
-        // (Asked once: a QEMU put in later is said from the next start. The program is run off this thread.)
+        // (Asked once: a QEMU put in later is said from the next start. The program is run off this thread. A
+        // serving part runs no program, and its node no machine: it says that it has none to be moved to.)
         let vms = tokio::task::spawn_blocking(|| {
+            if split::serving() {
+                return serde_json::json!({});
+            }
             let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
             vm::says(std::path::Path::new("/sys"), &cpuinfo, vm::qemu_version())
         });
