@@ -114,13 +114,29 @@ with its other voters after restart or a long loss of contact. This check gives
 a warning. Requests, replication, snapshot installation, leader work and worker
 views continue. Two healthy voters can still serve while the third is under repair.
 
+Check `kith get node` or the Node list in the web UI. A machine that
+reports `status.accessUnconfirmed: true` is still checking access or has
+found a difference. This is the machine's own report. A disconnected
+machine may leave a stale report, and older versions omit it. Neither
+a missing warning nor a cleared one proves agreement.
+
 Run `kith node status` on the returning host. A message saying **not current**
 names any voter that has yet to answer or explains what differed. The daemon
 also logs the warning. A laptop asking for signing status gets `current: false`
 while confirmation is pending. A brief delay can mean another voter is still
-applying the log. An older voter can also lack the comparison route. Update
-one voter at a time. Keep `continuity.json` with the matching state during a
-restore. The first copy of a store still needs a trusted source.
+applying the log. A voter serves at most two comparisons at a time, one
+per requesting control node. Two busy callers can delay everyone else.
+The caller waits up to three seconds. If the server is still sending
+the comparison after ten seconds, it closes that connection to free the
+place. The check retries automatically. Older voters can lack the
+comparison route. Update one voter at a time.
+
+Keep `continuity.json` with the matching state during a restore. If that
+file is missing or damaged, the node loses its record of earlier peer keys.
+It must rely on the voter list in its local store. In a two-voter cluster
+only one other machine confirms that list, so a compromised peer could
+confirm a false record. Check it against trusted independent records.
+The first copy of a store still needs a trusted source.
 
 If a warning persists, compare live Nodes and access rules with independent
 records on a trusted machine. Check names, certificates, trust settings and

@@ -4067,12 +4067,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
 fn table_row(r: &Resource) -> [String; 5] {
     let m = &r.metadata;
+    let mut status = status_summary(r);
+    if r.kind == "Node" && r.status.as_ref().is_some_and(|s| s["accessUnconfirmed"] == true) {
+        if !status.is_empty() {
+            status.push_str(", ");
+        }
+        status.push_str("node reports unconfirmed access");
+    }
     [
         r.kind.clone(),
         m.namespace.clone().unwrap_or_default(),
         m.name.clone(),
         m.revision.unwrap_or(0).to_string(),
-        status_summary(r),
+        status,
     ]
 }
 
@@ -5030,6 +5037,16 @@ mod drain_tests {
             });
             serde_json::from_value::<Resource>(node).unwrap()
         };
+        let warning = |value: serde_json::Value| {
+            let n = node(
+                json!({}),
+                json!({"state":"ready","address":"local","accessUnconfirmed":value}),
+            );
+            table_row(&n)[4].clone()
+        };
+        assert_eq!(warning(json!(true)), "ready at local, node reports unconfirmed access");
+        assert_eq!(warning(json!(false)), "ready at local");
+        assert_eq!(warning(json!("untrusted")), "ready at local");
         let lan = node(
             json!({}),
             json!({ "address": "192.0.2.7:7443", "state": "ready", "serves": { "dns": 53, "ingress": true } }),

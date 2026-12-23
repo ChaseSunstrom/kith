@@ -5034,11 +5034,33 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
     wait_for("all voters to confirm the access history", || {
         [&alpha, &beta, &gamma].iter().all(|n| pins(n).is_file() && current(n))
     });
+    // With exactly the same membership and endpoints, successful comparison
+    // must still repair a file that exists but could not be read on startup.
+    let repair = !relay && listed.is_some_and(|members| !members.is_empty());
+    if repair {
+        let saved = std::fs::read(pins(&beta)).unwrap();
+        beta.stop();
+        std::fs::write(pins(&beta), b"broken").unwrap();
+        beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+        wait_for("the restarted voter to confirm unchanged pins", || current(&beta));
+        assert_eq!(std::fs::read(pins(&beta)).unwrap(), saved);
+    }
+    let reported = |from: &Node, who: &str| {
+        let (rc, out, _) = from.kith(&["get", "node", "-o", "json"]);
+        if rc != 0 {
+            return None;
+        }
+        let nodes: serde_json::Value = serde_json::from_str(&out).ok()?;
+        nodes.as_array()?.iter().find(|n| n["metadata"]["name"] == who)?["status"]["accessUnconfirmed"].as_bool()
+    };
     gamma.stop();
     beta.stop();
     alpha.stop();
     // Reconstruct one replica's missing pins from the applied membership.
     std::fs::remove_file(pins(&alpha)).unwrap();
+    if repair {
+        std::fs::write(pins(&beta), b"broken").unwrap();
+    }
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
     beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
     wait_for("both survivors to elect a leader", || {
@@ -5069,6 +5091,16 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
             rc == 0 && why.contains("not current") && why.contains("gamma")
         })
     });
+    wait_for("both machines to see the other voter's warning", || {
+        reported(&alpha, "beta") == Some(true) && reported(&beta, "alpha") == Some(true)
+    });
+    if repair {
+        assert_eq!(
+            std::fs::read(pins(&beta)).unwrap(),
+            b"broken",
+            "no repair without agreement"
+        );
+    }
     let leader = if status(&alpha).1.contains("leader:    alpha") {
         &alpha
     } else {
@@ -5110,6 +5142,9 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
         [&alpha, &beta]
             .iter()
             .all(|node| current(node) && status(node).1.lines().any(|line| line == "voters:    alpha, beta"))
+    });
+    wait_for("each machine to see the other voter clear its warning", || {
+        reported(&alpha, "beta") == Some(false) && reported(&beta, "alpha") == Some(false)
     });
     let mut after = cluster(&["alpha", "beta"]);
     after[0]["metadata"]["annotations"] = serde_json::json!({"checked":"after"});

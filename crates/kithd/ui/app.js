@@ -4,7 +4,7 @@
 //
 // What is shown is other people's text (names, messages, logs): it goes into the page as
 // text nodes only, and the page's policy allows no script or style but its own files.
-import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, vanished, written } from './forms.js';
+import { absorbed, at, blank, diffLines, entriesCheck, health, imageOf, keyOf, lamps, merged, question, remembered, removed, resourceOf, scanPane, secretValue, shape, summary, unconfirmed, vanished, written } from './forms.js';
 import { installPart } from './install.js';
 import { packagesView, versionsView, rolloutView } from './views.js';
 import { dashPart } from './dash.js';
@@ -325,6 +325,7 @@ function drawTable() {
   const body = rows.slice(0, rowsShown).map((resource) => {
     const key = keyOf(resource);
     const moved = !first && drawnRevisions.get(key) !== resource.metadata.revision;
+    const warning = unconfirmed(resource);
     const cell = (column) => {
       const value = column.path ? at(resource, column.path) : summary(resource);
       return value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
@@ -333,7 +334,7 @@ function drawTable() {
       kind.namespaced && h('td', { class: 'dim' }, resource.metadata.namespace ?? ''),
       h('td', {}, h('span', { class: `lamp-text ${health(resource)}`, 'aria-hidden': 'true' }, '●'), ' ',
         h('a', { href: `#/${path(key)}` }, resource.metadata.name)),
-      columns.map((column) => h('td', {}, cell(column))),
+      columns.map((column) => h('td', { class: warning && !column.path ? 'access-warning' : null }, cell(column))),
       h('td', { class: 'num dim' }, String(resource.metadata.revision ?? '')),
     );
   });

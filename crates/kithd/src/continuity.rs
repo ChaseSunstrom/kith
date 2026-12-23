@@ -30,6 +30,53 @@ fn control(store: &kith_api::store::Store, peer: &Peer) -> bool {
     })
 }
 
+// The transport may hold a frame or a slice after dropping the HTTP body.
+// Give the reservation to the bytes so only the last slice releases it.
+struct ReplyBytes {
+    active: Arc<Mutex<Vec<NodeId>>>,
+    deadline: Option<Arc<crate::cluster::ComparisonDeadline>>,
+    who: NodeId,
+    data: Vec<u8>,
+}
+
+impl ReplyBytes {
+    fn reserve(active: &Arc<Mutex<Vec<NodeId>>>, who: NodeId, peer: &Peer) -> Option<Self> {
+        let mut peers = active.lock().expect("comparison reservations");
+        if peers.len() >= 2 || peers.contains(&who) {
+            return None;
+        }
+        peers.push(who);
+        // A single HTTP/1 reply owns this connection's deadline. Neither
+        // progress nor a second, refused request can extend it.
+        let deadline = peer.comparison.clone();
+        if let Some(timer) = &deadline {
+            timer.set(Some(Duration::from_secs(10)));
+        }
+        Some(Self {
+            active: active.clone(),
+            deadline,
+            who,
+            data: Vec::new(),
+        })
+    }
+}
+impl AsRef<[u8]> for ReplyBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+impl Drop for ReplyBytes {
+    fn drop(&mut self) {
+        if let Some(timer) = &self.deadline {
+            timer.set(None);
+        }
+        self.active
+            .lock()
+            .expect("comparison reservations")
+            .retain(|id| *id != self.who);
+    }
+}
+
 /// A request for corroboration never waits for the replica to become current.
 /// Two returning voters may each need the other one's independent answer.
 pub(crate) async fn serve(
@@ -37,20 +84,24 @@ pub(crate) async fn serve(
     ConnectInfo(peer): ConnectInfo<Peer>,
     Query(At { cut }): Query<At>,
 ) -> Response {
-    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-    let Ok(_slot) = READS.try_acquire() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, [(VERSION, "1")]).into_response();
+    let Some(pki::Subject::Node(name, ..)) = &peer.subject else {
+        return StatusCode::FORBIDDEN.into_response();
     };
-    let (applied, data) = {
+    let (applied, data, mut reply) = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
         if !control(&state.store, &peer) {
             return StatusCode::FORBIDDEN.into_response();
         }
-        (state.index(), state.continuity(cut))
+        let Some(reply) = ReplyBytes::reserve(&shared.recovery.replies, kith_store::node_id(name), &peer) else {
+            return (StatusCode::SERVICE_UNAVAILABLE, [(VERSION, "1")]).into_response();
+        };
+        (state.index(), state.continuity(cut), reply)
     };
     let mut response = match data.and_then(|access| access.encode(LIMIT)) {
-        Ok(bytes) => bytes.into_response(),
+        Ok(bytes) => {
+            reply.data = bytes;
+            axum::body::Bytes::from_owner(reply).into_response()
+        }
         Err(_) => StatusCode::CONFLICT.into_response(),
     };
     let headers = response.headers_mut();
@@ -169,21 +220,29 @@ impl Pin {
                     .filter(|a| *a != self.address)
                     .map(str::to_owned)
             };
+            // Bound the wait for headers to leave time for a changed
+            // address. A slow body can use the rest of the three seconds.
             let send = |address: &str| {
-                client
-                    .get(format!("https://{address}{PATH}?cut={cut}"))
-                    .timeout(Duration::from_millis(950))
-                    .send()
+                let request = client.get(format!("https://{address}{PATH}?cut={cut}"));
+                async move {
+                    tokio::time::timeout(Duration::from_millis(950), request.send())
+                        .await
+                        .ok()?
+                        .ok()
+                }
             };
             let mut reply = match send(&self.address).await {
-                Ok(reply) => reply,
-                Err(_) => {
+                Some(reply) => reply,
+                None => {
                     let address = current.ok_or("no pinned answer")?;
-                    send(&address).await.map_err(|_| "no pinned answer")?
+                    send(&address).await.ok_or("no pinned answer")?
                 }
             };
             if !reply.headers().get(VERSION).is_some_and(|h| h == "1") {
                 return Err("no access comparison route, update this voter".into());
+            }
+            if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
+                return Err("access comparison busy".into());
             }
             let applied = reply
                 .headers()
@@ -219,6 +278,7 @@ impl Pin {
 pub struct Recovery {
     me: NodeId,
     path: PathBuf,
+    replies: Arc<Mutex<Vec<NodeId>>>,
     // Keep the base Raft freshness signal separate. Advisory comparisons,
     // wall-clock corrections and quorum sampling cannot change this Instant.
     last_append: Mutex<Option<Instant>>,
@@ -277,6 +337,9 @@ fn same_warning(a: &str, b: &str) -> bool {
 }
 
 struct Session {
+    // A damaged file can exist and still need a rewrite even if the fallback
+    // from the local store matches the independently confirmed peers.
+    repair: bool,
     // Keep these unchanged for the whole return, including across an install.
     pins: Option<Pins>,
     generation: u64,
@@ -326,11 +389,13 @@ impl Recovery {
         Self {
             me,
             path,
+            replies: Arc::default(),
             last_append: Mutex::new(None),
             inner: Mutex::new(Session {
                 sample: guard::Sample::now(),
                 heard_boot: Duration::ZERO,
                 leader: None,
+                repair: warning.is_some(),
                 returning: pins.is_some() || warning.is_some(),
                 pins,
                 generation: 0,
@@ -478,10 +543,10 @@ impl Recovery {
             self.expire(&mut s);
             return Ok(());
         }
-        let (pending, generation, before, through) = {
+        let (pending, generation, before, through, repair) = {
             let mut s = self.session();
             self.expire(&mut s);
-            (s.returning, s.generation, s.pins.clone(), s.through)
+            (s.returning, s.generation, s.pins.clone(), s.through, s.repair)
         };
         let (at, observed, retained, access, mut gaps) = {
             let state = shared.store.lock().expect("nothing panics holding the store");
@@ -554,7 +619,7 @@ impl Recovery {
                 return Ok(());
             }
         }
-        if observed != before || (observed.is_some() && !self.path.is_file()) {
+        if observed != before || (observed.is_some() && (repair || !self.path.is_file())) {
             self.save(observed.as_ref())?;
         }
         let state = shared.store.lock().expect("nothing panics holding the store");
@@ -564,6 +629,7 @@ impl Recovery {
         let mut s = self.session();
         if s.generation == generation && s.through <= state.index() {
             *retry = Retry::default();
+            s.repair = false;
             s.pins = observed;
             s.returning = false;
             s.through = 0;
@@ -572,6 +638,32 @@ impl Recovery {
             }
         }
         Ok(())
+    }
+}
+
+/// A Node can describe only its own comparison. Keep the details local.
+/// Nobody uses this report to grant access or decide who is current.
+async fn report(shared: &Shared) {
+    let pending = shared.recovery.session().returning;
+    let key = format!("Node/{}", crate::access_sign::me(shared));
+    {
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        let Some(status) = state.store.get(&key).and_then(|n| n.status.as_ref()) else {
+            return;
+        };
+        if (status["accessUnconfirmed"] == true) == pending {
+            return;
+        }
+    }
+    if crate::raft::current(shared) {
+        let patch = kith_store::Command::Patch {
+            statuses: vec![(
+                key,
+                serde_json::Map::from_iter([("accessUnconfirmed".into(), pending.into())]),
+            )],
+        };
+        // A missed transition is picked up against the applied state next pass.
+        let _ = tokio::time::timeout(Duration::from_secs(2), shared.submit(patch)).await;
     }
 }
 
@@ -585,6 +677,7 @@ pub(crate) async fn tend(shared: Arc<Shared>, mut stop: tokio::sync::watch::Rece
         if let Err(why) = recovery.poll(&shared, &mut retry).await {
             retry.failed(recovery.warn(&why), Instant::now());
         }
+        report(&shared).await;
         let delay = Duration::from_secs(2);
         tokio::select! {
             _=stop.changed()=>return,
@@ -635,6 +728,178 @@ mod tests {
         let worker = Cluster::new(c, None).unwrap().to(&server).unwrap();
         assert_eq!(worker.get(&url).send().await.unwrap().status(), 403);
         serving.abort();
+        shared.raft.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn comparison_accepts_a_slow_body_inside_the_round_deadline() {
+        use axum::{Router, body::Body, routing::get};
+        use futures_util::stream::{self, StreamExt};
+
+        let ca = pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = cluster::listen(tcp, pki::server_config(&a).unwrap()).unwrap();
+        let pin = super::Pin {
+            name: "a".into(),
+            certificate: pki::print_of(&a.cert).unwrap(),
+            address,
+        };
+        let app = Router::new().route(
+            super::PATH,
+            get(|| async {
+                let start = stream::once(async { Ok::<_, std::io::Error>("one") });
+                let tail = stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1250)).await;
+                    Ok::<_, std::io::Error>("two")
+                });
+                (
+                    [(super::VERSION, "1"), (crate::raft::APPLIED, "7")],
+                    Body::from_stream(start.chain(tail)),
+                )
+            }),
+        );
+        let serving = tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let shared = shared_with("slow-body", b, &[]).await;
+        let result = pin.ask(&shared, 7, b"onetwo").await;
+        serving.abort();
+        shared.raft.shutdown().await.unwrap();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn comparison_capacity_on_the_tls_listener_expires_after_a_stalled_write() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let ca = pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+        tcp.set_send_buffer_size(32 << 10).unwrap();
+        tcp.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = cluster::listen(tcp.listen(8).unwrap(), pki::server_config(&a).unwrap()).unwrap();
+        let server = at("a", &address, Some(pki::print_of(&a.cert).unwrap()));
+        let member = at("b", "", Some(pki::print_of(&b.cert).unwrap()));
+        let shared = shared_with("reply-tls", a, &[member]).await;
+        // A real comparison larger than the listener and client buffers.
+        let cut = {
+            let mut state = shared.store.lock().unwrap();
+            let mut role = kith_api::Resource::from_source(
+                "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: sample}\nspec: {rules: [{kinds: [Seat], verbs: [get]}]}\n",
+            ).unwrap().remove(0).unwrap();
+            role.metadata
+                .annotations
+                .insert("description".into(), "x".repeat(2 << 20));
+            state.store.apply(role).unwrap();
+            state.index()
+        };
+        let app = cluster::node_router(shared.clone())
+            .route("/download", axum::routing::get(|| async { vec![7u8; 4 << 20] }))
+            .into_make_service_with_connect_info::<Peer>();
+        let serving = tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let client = Cluster::new(b, None).unwrap().to(&server).unwrap();
+        let get = || client.get(format!("https://{address}{}?cut={cut}", super::PATH)).send();
+        // Pause an unrelated node download for longer than the comparison
+        // deadline on a second connection to the same listener.
+        let download = client.get(format!("https://{address}/download")).send().await.unwrap();
+        assert_eq!(download.content_length(), Some(4 << 20));
+        let resume = tokio::time::Instant::now() + Duration::from_secs(11);
+        let held = get().await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert!(held.content_length().unwrap() > 2 << 20);
+        let busy = get().await.unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[super::VERSION], "1");
+
+        // Keep the first reader alive while the server frees its place.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !shared.recovery.replies.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("stalled response retained its comparison");
+        let next = get().await.unwrap();
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(next.bytes().await.unwrap().len() as u64, held.content_length().unwrap());
+        drop(held);
+
+        tokio::time::sleep_until(resume).await;
+        let data = download.bytes().await.expect("ordinary download was cut short");
+        assert_eq!(data.len(), 4 << 20);
+        assert!(data.iter().all(|b| *b == 7));
+        serving.abort();
+        shared.raft.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn comparison_capacity_follows_the_last_bytes_and_is_shared_fairly() {
+        use axum::{
+            body::HttpBody,
+            extract::{ConnectInfo, Query, State},
+            http::StatusCode,
+        };
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+        let ca = pki::Ca::create().unwrap();
+        let mut members = Vec::new();
+        let [b, c, d] = ["b", "c", "d"].map(|name| {
+            let id = node(&ca, name);
+            members.push(at(name, "", Some(pki::print_of(&id.cert).unwrap())));
+            let cert = CertificateDer::from_pem_slice(id.cert.as_bytes()).unwrap();
+            Peer {
+                comparison: None,
+                addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                subject: pki::subject_of(&cert),
+            }
+        });
+        let shared = shared_with("reply-slots", node(&ca, "a"), &members).await;
+        let cut = shared.store.lock().unwrap().index();
+        let ask = |peer: &Peer| {
+            super::serve(
+                State(shared.clone()),
+                ConnectInfo(peer.clone()),
+                Query(super::At { cut }),
+            )
+        };
+        let first = ask(&b).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let mut body = first.into_body();
+        let frame = std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(!frame.is_empty());
+        let last = frame.clone();
+        drop(body);
+        drop(frame);
+        let busy = ask(&b).await;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers()[super::VERSION], "1");
+        let second = ask(&c).await;
+        assert_eq!(second.status(), StatusCode::OK);
+        assert_eq!(ask(&d).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(last);
+        let third = ask(&d).await;
+        assert_eq!(third.status(), StatusCode::OK);
+        drop(second);
+        assert_eq!(ask(&b).await.status(), StatusCode::OK);
+        drop(third);
+        // A failed comparison does not hold a reservation.
+        let failed = super::serve(
+            State(shared.clone()),
+            ConnectInfo(b.clone()),
+            Query(super::At { cut: cut + 1 }),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::CONFLICT);
+        assert_eq!(ask(&b).await.status(), StatusCode::OK);
         shared.raft.shutdown().await.unwrap();
     }
 
