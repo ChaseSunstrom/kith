@@ -22,7 +22,7 @@
 //! and PXE has no way to prove who asks, so a host that sends a question with the machine's MAC
 //! is answered with the name, as one that listens is. Whoever gets it reads the token and could
 //! join one node in the machine's place. It is good once. (The answer to a question with a MAC
-//! that is not named is none.) Open: T-1637's follow-up (ANDON.md).
+//! that is not named is none.) Open: SECURITY.md, "What is not defended".
 //
 // ponytail: the file (38 MB) is held in memory while this is on, and TFTP sends one block
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).

@@ -20,8 +20,8 @@ does not defend against, in [SECURITY.md](SECURITY.md).
 ## First run
 
 On one Linux machine, as you: no root, an existing distribution (it needs
-cgroup v2 and a systemd user session, which a current desktop or server has)
-and a Rust toolchain. Most of the time it takes is the build.
+cgroup v2 and a systemd user session, which a current desktop or server has),
+a Rust toolchain by way of rustup and a C compiler. Most of the time it takes is the build.
 
 1. Build the two programs and put them on your path.
 

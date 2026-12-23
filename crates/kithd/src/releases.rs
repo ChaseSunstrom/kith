@@ -1241,7 +1241,7 @@ fn refused_post(store: &Store, key: &str, at: &str, why: &str) -> Option<Map<Str
 /// The next step of the deletion of `release`, from the store alone: so a leader that comes new to it, or
 /// a kithd that starts again, goes on where it is. In this order: its pre-delete hooks, each made and
 /// waited for; all it made, once every one of them ended well; its post-delete hooks; the hooks' Jobs;
-/// the Release. notes/K-38.md has every state and event as a table, and the tests follow it.
+/// the Release. releases/tests/deletion.rs has every state and event as a table.
 ///
 /// What it holds never goes before that: a hook that failed, is late, may not be made or finds its name
 /// taken, and a record that is not there, hold the deletion with nothing removed, and the status says why
