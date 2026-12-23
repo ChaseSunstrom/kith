@@ -524,6 +524,13 @@ fn readme_first_run_is_what_happens() {
     if !e2e() {
         return;
     }
+    // (What the page asks of the machine besides the toolchain.)
+    let scope = ["--user", "--scope", "--quiet"];
+    let session = Command::new("systemd-run").args(scope).arg("true").status();
+    if !session.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: the first run needs a systemd user session (`systemd-run --user --scope true` fails here)");
+        return;
+    }
     let readme = include_str!("../../../README.md");
     let part = readme
         .split("\n## First run\n")
@@ -579,14 +586,20 @@ fn readme_first_run_is_what_happens() {
             let mut said = String::new();
             match words.as_slice() {
                 // (Where the page's kithd keeps its socket and state is this user's own: here, the directory.)
-                ["kithd", "&"] => {
+                // (`systemd-run --scope` becomes what it runs: the child is kithd itself.)
+                ["systemd-run", "--user", "--scope", "--quiet", "kithd", "&"] => {
                     let log = std::fs::File::create(dir.join("kithd.log")).unwrap();
-                    let mut command = Command::new(kithd);
-                    command
-                        .current_dir(&dir)
-                        .args(["--state", "state", "--registry-port", "0", "--socket"]);
+                    let mut command = Command::new("systemd-run");
+                    command.args(scope).arg(kithd).current_dir(&dir).args([
+                        "--state",
+                        "state",
+                        "--registry-port",
+                        "0",
+                        "--socket",
+                    ]);
+                    // (With a folder before it, as the page's socket has.)
                     let child = command
-                        .arg("kithd.sock")
+                        .arg("./kithd.sock")
                         .stdin(Stdio::null())
                         .stderr(log)
                         .spawn()
