@@ -64,6 +64,11 @@ pub struct Contradiction {
     pub ours: LogId<u64>,
 }
 
+/// May `id` be another than what a log with `committed` in it has? (One ahead of it, and in order, is not known yet.)
+fn doubtful(id: &LogId<u64>, committed: &LogId<u64>) -> bool {
+    id != committed && (id.index <= committed.index || apart(id, committed))
+}
+
 /// Can no log hold both? (See [`Log::contradicts`].)
 fn apart(a: &LogId<u64>, b: &LogId<u64>) -> bool {
     let leaders = a.leader_id.cmp(&b.leader_id);
@@ -175,9 +180,7 @@ impl Log {
         ids: impl IntoIterator<Item = LogId<u64>>,
     ) -> Result<Option<Contradiction>, String> {
         let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
-        let ids = ids.into_iter().filter(|id| *id != committed);
-        let doubtful = |id: &LogId<u64>| id.index <= committed.index || apart(id, &committed);
-        let ids: Vec<_> = ids.filter(doubtful).collect();
+        let ids: Vec<_> = ids.into_iter().filter(|id| doubtful(id, &committed)).collect();
         if ids.is_empty() {
             return Ok(None);
         }
@@ -192,20 +195,29 @@ impl Log {
             let entry = log.get(id.index).map_err(|e| read(&e))?;
             let entry = entry.map(|entry| serde_json::from_slice::<Entry<TypeConfig>>(entry.value()));
             let held = entry.transpose().map_err(|e| read(&e))?.map(|entry| entry.log_id);
-            if held == Some(id) {
-                continue;
-            }
-            // (What is held ahead of `committed` is not committed: it says nothing against `id`.)
-            let held = held.filter(|held| held.index <= committed.index).or(purged);
-            let ours = [held, Some(committed)]
-                .into_iter()
-                .flatten()
-                .find(|ours| apart(&id, ours));
+            let ours = Log::against(id, committed, held, purged);
             if let Some(ours) = ours {
                 return Ok(Some(Contradiction { theirs: id, ours }));
             }
         }
         Ok(None)
+    }
+
+    /// [`Log::contradicts`] for one: what is against `id` in a log that has `held` at its place, and ends its purged
+    /// part with `purged`.
+    pub fn against(
+        id: LogId<u64>,
+        committed: LogId<u64>,
+        held: Option<LogId<u64>>,
+        purged: Option<LogId<u64>>,
+    ) -> Option<LogId<u64>> {
+        if held == Some(id) || !doubtful(&id, &committed) {
+            return None;
+        }
+        // (What is held ahead of `committed` is not committed: it says nothing against `id`.)
+        let held = held.filter(|held| held.index <= committed.index).or(purged);
+        let mut ours = [held, Some(committed)].into_iter().flatten();
+        ours.find(|ours| apart(&id, ours))
     }
 
     /// Does this log hold the entry `id`, or end its purged part with it? (A log that cannot be read holds none.)

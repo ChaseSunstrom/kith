@@ -329,9 +329,10 @@ async fn agrees(
 }
 
 /// How far a message that says `commit` is committed, and whose own entries go to `end`, may move what is committed
-/// here, `ours`. By place, and only forward. openraft takes the lesser of the two as [`LogId`]s are ordered, by
-/// leader first: with an entry of a later term than what came after it (see [`fits`]) that is one behind `ours`, or
-/// one ahead of `end`. What is held back here comes with a later message.
+/// here, `ours`. By place, and only forward. openraft takes the lesser of `commit` and the greatest it accepted of
+/// this leader, `end` among them, as [`LogId`]s are ordered, by leader first: with an entry of a later term than what
+/// came after it (see [`fits`]) that may be behind `ours`, or ahead of `commit` or of `end`. What is given here is no
+/// greater than `end`, so it is that lesser one itself. What is held back comes with a later message.
 fn commits(
     ours: Option<LogId<NodeId>>,
     commit: Option<LogId<NodeId>>,
@@ -340,7 +341,13 @@ fn commits(
     let (commit, end) = (commit?, end?);
     let to = if end.index <= commit.index { end } else { commit };
     let on = ours.is_none_or(|ours| to.index > ours.index && to > ours);
-    (on && to <= commit).then_some(to)
+    (on && to <= commit && to <= end).then_some(to)
+}
+
+/// Is a snapshot that ends with `end` of nothing this node lacks, where `committed` is? By place: openraft would
+/// install one of a later leader wherever it ends.
+fn covers(committed: Option<LogId<NodeId>>, end: Option<LogId<NodeId>>) -> bool {
+    committed.is_some_and(|committed| end.is_none_or(|end| end.index <= committed.index))
 }
 
 async fn append(
@@ -553,6 +560,19 @@ async fn vote(
     Ok(Json(shared.raft.vote(rpc).await))
 }
 
+/// [`fits`] and [`agrees`] for a snapshot that ends with `ends`: its last entry, and its membership's. Whether this
+/// node has all of it. An entry of a later term than the sender's is let through where that is so, and else not, held
+/// here or not: installed, it would be what is committed.
+async fn installs(
+    shared: &Shared,
+    vote: &Vote<NodeId>,
+    ends: [Option<LogId<NodeId>>; 2],
+) -> Result<bool, (StatusCode, String)> {
+    let covered = covers(agrees(shared, vote, [ends[0]]).await?, ends[0]);
+    fits(shared, vote, ends[0].filter(|_| !covered), ends)?;
+    Ok(covered)
+}
+
 async fn snapshot(
     State(shared): State<Arc<Shared>>,
     Json(rpc): Json<InstallSnapshotRequest<TypeConfig>>,
@@ -560,8 +580,7 @@ async fn snapshot(
     use kith_store::openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
     let ends = [rpc.meta.last_log_id, *rpc.meta.last_membership.log_id()];
     // (Asked again once it is whole. This spares what is refused anyway from being received.)
-    fits(&shared, &rpc.vote, None, ends)?;
-    agrees(&shared, &rpc.vote, [ends[0]]).await?;
+    installs(&shared, &rpc.vote, ends).await?;
     let vote = match shared.raft.with_raft_state(|state| *state.vote_ref()).await {
         Ok(vote) => vote,
         Err(fatal) => return Ok(Json(Err(fatal.into()))),
@@ -587,11 +606,9 @@ async fn snapshot(
                     .map_err(|why| (StatusCode::FORBIDDEN, why))?;
                 // No append commits anything between this and the install.
                 let appends = shared.append_turn.clone().lock_owned().await;
-                fits(&shared, &from, None, ends)?;
                 // One that ends where this node is already is held. (openraft would go back to it, were its last
                 // entry of a later term than what came after it here.)
-                let committed = agrees(&shared, &from, [ends[0]]).await?;
-                if committed.is_some_and(|committed| ends[0].is_none_or(|end| end.index <= committed.index)) {
+                if installs(&shared, &from, ends).await? {
                     return Ok(Json(Ok(InstallSnapshotResponse { vote })));
                 }
                 let installed = tokio::spawn(async move {
@@ -2719,6 +2736,13 @@ mod tests {
                 past,
                 None,
             ),
+            (
+                "the entry, by a message that goes on after it",
+                at(3, 5),
+                past,
+                at(3, 9),
+                None,
+            ),
             ("on from it, of an earlier term", past, at(3, 9), at(3, 9), None),
             (
                 "on from it, of a later",
@@ -2730,6 +2754,102 @@ mod tests {
         ] {
             assert_eq!(commits(ours, commit, end), to, "{what}");
         }
+    }
+
+    /// Every small order, with an entry of a much later term among them (2^62): what openraft 0.9.26 makes of what
+    /// [`commits`] gives it. It keeps the greatest it `accepted` of this leader, and commits the lesser of that and
+    /// what it is given, where that is greater than what it has.
+    #[test]
+    fn in_every_small_order_a_message_commits_no_further_than_it_says_and_never_back() {
+        type Id = Option<LogId<NodeId>>;
+        let at = |term: u64, index: u64| Some(LogId::new(kith_store::openraft::CommittedLeaderId::new(term, 1), index));
+        let ids: Vec<Id> = [1, 3, 1 << 62]
+            .into_iter()
+            .flat_map(|term| (1..=4).map(move |index| at(term, index)))
+            .chain([None])
+            .collect();
+        let place = |id: Id| id.map_or(0, |id| id.index);
+        let openraft = |ours: Id, accepted: Id, given: Id| ours.max(accepted.min(given));
+        let next = at((1 << 62) + 1, 5);
+        for &ours in &ids {
+            for &commit in &ids {
+                for &prev in &ids {
+                    for &last in ids.iter().filter(|last| last.is_none() || place(**last) > place(prev)) {
+                        let end = last.or(prev);
+                        let given = commits(ours, commit, end);
+                        for &before in &ids {
+                            let now = openraft(ours, before.max(prev.max(last)), given);
+                            let what =
+                                format!("{ours:?}, says {commit:?}, {prev:?} to {last:?}, had {before:?}: {now:?}");
+                            assert!(place(now) >= place(ours), "back: {what}");
+                            let on = now != ours;
+                            assert!(!on || place(now) <= place(commit), "past what it says: {what}");
+                            assert!(!on || place(now) <= place(end), "past where it reaches: {what}");
+                            // With no such entry it is as ever: the nearer of the two.
+                            let near = if place(end) < place(commit) { end } else { commit };
+                            let mut sound = [ours, commit, prev, end];
+                            sound.sort_by_key(|id| place(*id));
+                            let sound = sound
+                                .windows(2)
+                                .all(|two| two[0] <= two[1] && (two[0] == two[1] || place(two[0]) < place(two[1])));
+                            if sound {
+                                assert_eq!(now, ours.max(near), "held up: {what}");
+                            }
+                            // And whatever it was, the next leader's own first entry moves it on.
+                            assert_eq!(
+                                openraft(now, end.max(next), commits(now, next, next)),
+                                next,
+                                "stuck: {what}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for a snapshot, over every short log with such an entry in it: one that is not refused never takes this
+    /// node back, and is called held only where it is.
+    #[test]
+    fn over_every_short_log_a_snapshot_never_takes_a_node_back() {
+        let at = |term: u64, index: u64| LogId::new(kith_store::openraft::CommittedLeaderId::new(term, 1), index);
+        let terms = [1, 3, 1 << 62, (1 << 62) + 1];
+        let mut seen = [0; 4];
+        for (n, len) in (1..=4u32).flat_map(|len| (0..3usize.pow(len)).map(move |n| (n, len))) {
+            let log: Vec<_> = (0..len)
+                .map(|i| at(terms[n / 3usize.pow(i) % 3], u64::from(i) + 1))
+                .collect();
+            let sound = log.windows(2).all(|two| two[0] <= two[1]);
+            for committed in 1..=log.len() {
+                let ours = log[committed - 1];
+                for gone in 0..=committed {
+                    let purged = gone.checked_sub(1).map(|last| log[last]);
+                    for end in terms.iter().flat_map(|term| (1..=6).map(move |index| at(*term, index))) {
+                        let held = log[gone..].iter().find(|held| held.index == end.index).copied();
+                        let what = format!("{log:?}, {gone} purged, {ours} committed, up to {end}");
+                        let known = log.get(end.index as usize - 1) == Some(&end);
+                        if kith_store::Log::against(end, ours, held, purged).is_some() {
+                            let gone = end.index <= gone as u64;
+                            assert!(!known || gone && !sound, "one of this very log is refused: {what}");
+                            let ahead = end.index > ours.index && end >= ours;
+                            assert!(!ahead, "one that is only ahead is refused: {what}");
+                            seen[0] += 1;
+                        } else if covers(Some(ours), Some(end)) {
+                            assert!(known || end.index < gone as u64, "another is called held: {what}");
+                            seen[1] += 1;
+                        } else if end > ours {
+                            assert!(end.index > ours.index, "back: {what}");
+                            seen[2] += 1;
+                        } else {
+                            // (openraft does nothing, and answers that it is held.)
+                            assert!(known, "another is called held: {what}");
+                            seen[3] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|times| *times > 0), "{seen:?}");
     }
 
     /// A refusal that says no words still says its status, and a 5xx says to look before it is tried

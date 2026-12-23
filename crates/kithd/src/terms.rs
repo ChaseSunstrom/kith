@@ -99,6 +99,7 @@ mod tests {
     use crate::cluster::{Cluster, Peer, listen, node_router};
     use crate::pki::Identity;
     use crate::{Shared, pki};
+    use kith_store::openraft::RaftLogReader;
     use kith_store::openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
     use kith_store::openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
     use kith_store::openraft::storage::RaftLogStorage;
@@ -492,8 +493,53 @@ mod tests {
                 assert_eq!((committed(shared).await, applied(shared)), (ends, ends), "{what}");
                 assert_eq!(end(shared).await, ends, "{what}");
             }
+            // It is before the entries sent, and they are of an earlier term: what openraft accepted is the entry then.
+            let mut log = shared.local_log.clone();
+            let mut entries = log.try_get_log_entries(past.index + 1..=ends.index).await.unwrap();
+            entries.extend((1..=4).map(|more| Entry {
+                log_id: LogId::new(ends.leader_id, ends.index + more),
+                payload: EntryPayload::Blank,
+            }));
+            let mut more = append(Vote::new_committed(term, id));
+            (more.prev_log_id, more.leader_commit) = (Some(past), Some(at(term, ends.index + 2)));
+            more.entries = entries;
+            let (code, said) = voters.send(n, "append", json!(more)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            assert_eq!((committed(shared).await, applied(shared)), (ends, ends));
+            assert_eq!(end(shared).await.index, ends.index + 4);
         }
         assert!(voters.go_on("later").await);
+    }
+
+    /// Nor does it commit more than the leader says: that it is committed, in a message that ends after it.
+    #[tokio::test]
+    async fn such_an_entry_does_not_commit_what_comes_after_it() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let (voters, past) = holding("term-ahead").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let before = committed(shared).await;
+            assert!(before.index < past.index);
+            let at = |index: u64| LogId::new(CommittedLeaderId::new(term, id), index);
+            let last = at(past.index + 3);
+            let mut told = append(Vote::new_committed(term, id));
+            told.prev_log_id = Some(past);
+            let blank = |index: u64| Entry {
+                log_id: at(index),
+                payload: EntryPayload::Blank,
+            };
+            told.entries = (past.index + 1..=last.index).map(blank).collect();
+            let (code, said) = voters.send(n, "append", json!(told)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            let mut beat = append(Vote::new_committed((1 << 62) + 1, id));
+            (beat.prev_log_id, beat.leader_commit) = (Some(last), Some(past));
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            assert_eq!((committed(shared).await, end(shared).await), (before, last));
+        }
+        assert!(voters.go_on("after").await);
     }
 
     /// One voter was told that the entry is committed, and the other went on after it. The first may lead next: its
@@ -561,6 +607,14 @@ mod tests {
             beat.leader_commit = last;
             let (code, said) = voters.send(n, "append", json!(beat)).await;
             assert!(code == 403 && said.contains("of a later term"), "{code} {said}");
+            // Nor as the end of a snapshot, which would be committed with it.
+            let shared = &voters.nodes[n].0;
+            let before = committed(shared).await;
+            let mut ends = whole(shared, Vote::new_committed(term, id)).await;
+            ends.meta.last_log_id = last;
+            let (code, said) = voters.send(n, "snapshot", json!(ends)).await;
+            assert!(code == 403 && said.contains("of a later term"), "{code} {said}");
+            assert_eq!(committed(shared).await, before);
         }
         let past = end(&voters.nodes[0].0).await;
         assert_eq!(past.leader_id.term, 1 << 62);
