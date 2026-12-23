@@ -377,13 +377,15 @@ EOF
             [ -f "$work/n$1.raw" ] || { cp "$base/kith-os.raw" "$work/n$1.raw" && seed "$work/n$1.raw"; }
             lanport=$((port + 8))
             [ "$test$1" != home4 ] || lanport=$((port + 9)) # (the bridge's other side)
-            # ($leased: no address of its own, but this one by DHCP, on the card out to this machine.)
+            # ($leased: no address of its own, but this one by DHCP, on the card out to this machine, its only one:
+            # one with a link and no DHCP server is waited for as long as it has the link.)
             fixed="kith.ip=10.9.0.$1/24$gateway" at="--advertise 10.9.0.$1:7443"
-            [ -z "${leased:-}" ] || fixed='' at=''
-            # shellcheck disable=SC2086 # ($dumps, $ports and $guest are lists of QEMU options: split on purpose)
+            card="-netdev socket,id=lan,mcast=230.0.0.1:$lanport,localaddr=127.0.0.1 -device virtio-net-pci,netdev=lan,mac=52:54:00:00:09:0$1"
+            [ -z "${leased:-}" ] || fixed='' at='' card=''
+            # shellcheck disable=SC2086 # ($card, $dumps, $ports and $guest are lists of QEMU options: split on purpose)
             timeout --foreground "$time" qemu-system-x86_64 -enable-kvm -cpu host -m 512 -smp 2 -display none \
                 -machine q35 -bios "$firmware" -drive "file=$work/n$1.raw,format=raw,if=virtio" -device qemu-xhci,id=usb \
-                -netdev "socket,id=lan,mcast=230.0.0.1:$lanport,localaddr=127.0.0.1" -device "virtio-net-pci,netdev=lan,mac=52:54:00:00:09:0$1" \
+                $card \
                 -netdev "user,id=out,hostfwd=tcp:127.0.0.1:$((port + $1))-:7443,hostfwd=tcp:127.0.0.1:$((port + 4 + $1))-:$inside${https:+,hostfwd=tcp:127.0.0.1:$((port + 10 + $1))-:443}$guest${net_restrict-,restrict=on}${leased:+,dhcpstart=$leased}" -device "virtio-net-pci,netdev=out,mac=52:54:00:00:0a:0$1" $dumps ${ports-} \
                 -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=kith.hostname=n$1 $fixed${nolink:+ KITH_NO_LINK=1} -- --listen ${listen:-0.0.0.0:7443} $at $more $lan ${2:-}" \
                 -serial "file:$work/n$1.log" -monitor "unix:$work/keys$1,server,nowait" </dev/null >/dev/null 2>&1 8>&- &
