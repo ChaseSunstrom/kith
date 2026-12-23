@@ -1211,8 +1211,9 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     hand, which kith OS has no way to do yet: there, set the machines up anew. What it cannot do is use up Raft's terms with one message, after which no
     election or no commit could follow: a node takes no term above a ceiling that rises with the
     time, and no log position of a later term than its sender's. All voters need a kithd that
-    has this, and clocks that are about right; a taken leader can set the clock of a kith OS
-    node far ahead. While it is connected it can also disturb elections: shut the machine out.
+    has this, and clocks that are about right; a taken leader moves the clocks of kith OS
+    nodes that are set by about 80 minutes in a year at the most. It sets one that is not set yet, and any, where it
+    can answer in the place of the time server you named. While it is connected it can also disturb elections: shut the machine out.
     At format 7 with required signing, access changes need an admin
     signature and an Identity certificate request must include its public key.
     A returning machine cannot tell from a snapshot or the log alone whether
