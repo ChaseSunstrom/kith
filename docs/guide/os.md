@@ -341,6 +341,19 @@ KITH_OS_VERSION=1.0.1 sh os/build.sh   # also writes target/os/kith-os.update (3
 sh ci/vm.sh --test update              # a node updates itself in QEMU, and goes back when it must
 ```
 
+**On a cluster, the last node you update is where the way back ends.**
+
+1. Take a [store backup](#back-up-a-running-voter) of every voter first.
+2. Update one node at a time. Check the first two before you start the third: each answers, its
+   peers see its new version, and its workloads run.
+3. While one node that keeps the store still runs the old version, an updated one can go back to it.
+   Once the last is updated, the store moves to the new format within about half a minute. The
+   old kithd then refuses to start on it, changes nothing, and says so (`… is in format 10 and this
+   kithd reads up to format 4: start the kithd that wrote it, or a newer one`).
+4. From then on only a store backup leads back, and not on Kith OS: it cannot restore a copy to a
+   node yet. A host with a service manager can put back the stopped copies described in
+   [the format of the store](#what-an-update-keeps-the-format-of-the-store).
+
 A node runs from one slot (`root-a` or `root-b`); an update is written into the other:
 
 1. kithd checks each piece against the SHA-256 in the update's header as it writes it: the root,
