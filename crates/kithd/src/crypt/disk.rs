@@ -41,7 +41,7 @@ pub(super) fn from_disk(disk: &File, at: u64) -> &File {
 }
 
 /// Whether `path` holds an ext4 at its start (the magic is at byte 1080).
-pub(super) fn ext4_at(path: &Path) -> bool {
+fn ext4_at(path: &Path) -> bool {
     let mut magic = [0; 2];
     File::open(path)
         .and_then(|file| file.read_exact_at(&mut magic, 1080))

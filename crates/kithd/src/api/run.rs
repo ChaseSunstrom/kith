@@ -520,6 +520,8 @@ struct App {
     /// VIA's process group (VIA leads it): the app and whatever it started are in it.
     group: Option<i32>,
     child: Child,
+    /// Until VIA is waited for its number is its own: the controller's `reap_orphans` leaves it.
+    _awaited: kith_runtime::Awaited,
     listener: UnixListener,
     leaf: Option<Leaf>,
     _dir: Dir,
@@ -560,7 +562,7 @@ impl App {
             if let Some(procs) = procs {
                 kith_dm_sys::join_cgroup_before_exec(command.as_std_mut(), procs)?;
             }
-            command.spawn()
+            kith_runtime::spawn_awaited(|| command.spawn(), Child::id)
         };
         // In the cgroup before its exec (so nothing it forks is outside). If that fails the
         // program is not started, and it is started again without: the process group still ends it.
@@ -575,13 +577,14 @@ impl App {
             }
             other => other,
         };
-        let child = spawned.map_err(|e| match e.kind() {
+        let (child, awaited) = spawned.map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => format!("{via} is not installed on node {node} (kith does not ship it)"),
             _ => format!("cannot start {via} on node {node}: {e}"),
         })?;
         Ok(App {
             group: child.id().and_then(|pid| i32::try_from(pid).ok()),
             child,
+            _awaited: awaited,
             listener,
             leaf,
             _dir: dir,

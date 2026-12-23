@@ -664,14 +664,16 @@ fn fresh_fs(
 /// reads that). A mkfs still running at the limit is killed, and reaped by a thread of its own: a
 /// process stuck in device I/O may not die, and the boot path does not wait for it.
 fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<(), String> {
-    let mut child = std::process::Command::new(mkfs)
+    let mut command = std::process::Command::new(mkfs);
+    command
         .env_clear()
         .args(["-q", "-F", "-E", "nodiscard"])
         .arg(device)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .stderr(std::process::Stdio::piped());
+    // (Awaited until it is collected: the controller's `reap_orphans` would else take how it ended.)
+    let (mut child, awaited) = kith_runtime::spawn_awaited(|| command.spawn(), |child| Some(child.id()))
         .map_err(|e| format!("mkfs.ext4 on PATH could not be run: {}", e.kind()))?;
     // (Read on a thread of its own: a full pipe would stop mkfs, and the wait below has the limit.)
     let (words, read) = std::sync::mpsc::channel();
@@ -687,12 +689,12 @@ fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<()
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= limit => {
-                stop(child);
+                stop(child, awaited);
                 return Err(format!("mkfs.ext4 took longer than {limit:?}"));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
             Err(e) => {
-                stop(child);
+                stop(child, awaited);
                 return Err(format!("mkfs.ext4 could not be waited for: {}", e.kind()));
             }
         }
@@ -708,7 +710,7 @@ fn run_mkfs(mkfs: &Path, device: &Path, limit: std::time::Duration) -> Result<()
 /// Kill a mkfs.ext4 and wait a moment for it to go (review 2), so that its mapping can be removed after it.
 /// One that does not go in that moment (stuck in device I/O) is left to a thread that reaps it: the boot
 /// path does not wait for it.
-fn stop(mut child: std::process::Child) {
+fn stop(mut child: std::process::Child, awaited: kith_runtime::Awaited) {
     let _ = child.kill();
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < until {
@@ -719,6 +721,7 @@ fn stop(mut child: std::process::Child) {
     }
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(awaited);
     });
 }
 
@@ -1742,6 +1745,50 @@ mod tests {
     /// The erase of the key copy at `path`, which has nothing to close.
     fn forget(state: &Path, path: &Path) -> std::io::Result<bool> {
         forget_with(state, path, &|_| unreachable!(), &|_| unreachable!())
+    }
+
+    /// The controller collects every child nobody waits for, in the same process: a mkfs that ended just
+    /// before is still this one's to hear of. (In a process of its own: what it reaps would else be
+    /// another test's.)
+    #[test]
+    fn encrypted_mkfs_is_heard_of_while_orphans_are_reaped() {
+        use std::os::unix::fs::PermissionsExt;
+        const ALONE: &str = "KITH_TEST_REAPS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args([
+                "--exact",
+                "encrypted::tests::encrypted_mkfs_is_heard_of_while_orphans_are_reaped",
+                "--nocapture",
+            ]);
+            again
+                .env(ALONE, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let (child, _awaited) = kith_runtime::spawn_awaited(|| again.spawn(), |child| Some(child.id())).unwrap();
+            let done = child.wait_with_output().unwrap();
+            let said = [done.stdout, done.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let dir = crate::scratch::Scratch::new("kithd-mkfs-reaped");
+        let mkfs = dir.join("mkfs.ext4");
+        std::fs::write(&mkfs, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::spawn(|| {
+            loop {
+                kith_runtime::reap_orphans(&[]);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        for n in 0..20 {
+            assert_eq!(
+                run_mkfs(&mkfs, &dir, std::time::Duration::from_secs(10)),
+                Ok(()),
+                "the {n}th"
+            );
+        }
     }
 
     /// A kept key file is raw bytes in format 1 (what a kithd before the stamp wrote, and still
