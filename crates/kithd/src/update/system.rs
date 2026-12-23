@@ -303,7 +303,7 @@ impl System {
             // (The first release this node takes, signed and the version asked for: its key is the
             // one it takes from now on.)
             if let (true, Some(public)) = (first, public) {
-                let keep = crate::pki::write_whole(&keys.kept, keys.first_kept(public).as_bytes());
+                let keep = crate::split::write_own(&keys.kept, keys.first_kept(public).as_bytes());
                 keep.map_err(|e| format!("keeping the release's key ({}): {e}", keys.kept.display()))?;
             }
             only = kithd;
@@ -664,6 +664,7 @@ mod tests {
     #[test]
     fn what_a_serving_part_put_at_a_name_of_roots_is_not_taken() {
         let state = scratch("planted");
+        std::fs::create_dir(state.join("os")).unwrap();
         let others = |mode| std::fs::set_permissions(&*state, PermissionsExt::from_mode(mode)).unwrap();
         others(0o1770);
         let (next, theirs) = (
@@ -698,6 +699,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&away).unwrap(), "as it was");
         assert_eq!(std::fs::read_to_string(&before).unwrap(), "aa11\n");
         assert_eq!(keys.mine().unwrap().0, ["ee".repeat(32)]);
+        // A directory of the serving part's beside the floor does not keep it from rising.
+        std::fs::create_dir_all(state.join("os-release-floor.new/full")).unwrap();
+        raise(&keys.floor, "7").unwrap();
+        assert_eq!(floor(&keys.floor), Ok(Some("7".into())));
         // And the names are not free after it, for the serving part to take: they say nothing.
         assert!(next.is_file());
         assert_eq!(keys.taken("1"), Ok(false));
@@ -753,6 +758,7 @@ mod tests {
     #[test]
     fn keys_that_wait_are_roots_own_however_often_what_is_there_is_swapped() {
         let state = scratch("swapped");
+        std::fs::create_dir(state.join("os")).unwrap();
         std::fs::set_permissions(&*state, PermissionsExt::from_mode(0o1770)).unwrap();
         let keys = Keys::new(Vec::new(), &state);
         std::fs::write(&keys.kept, "aa11\n").unwrap();

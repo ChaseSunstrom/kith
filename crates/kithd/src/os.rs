@@ -762,7 +762,7 @@ pub fn keep_signed(
     let mut bytes = format!("{signature}\n{public}\n").into_bytes();
     bytes.extend_from_slice(block);
     let file = state.join(format!("os-release-signed-{slot}"));
-    crate::pki::write_whole(&file, &bytes)
+    crate::split::write_own(&file, &bytes)
         .map_err(|e| format!("keeping the release's header ({}): {e}", file.display()))
 }
 

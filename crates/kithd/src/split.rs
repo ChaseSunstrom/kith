@@ -437,9 +437,39 @@ pub fn let_go(path: &Path) -> std::io::Result<()> {
         .iter()
         .find(|(name, _)| path.file_name().and_then(|its| its.to_str()) == Some(*name));
     match nothing {
-        Some((_, nothing)) if beside_others(path) => crate::pki::write_whole(path, nothing.as_bytes()),
+        Some((_, nothing)) if beside_others(path) => write_own(path, nothing.as_bytes()),
         _ => std::fs::remove_file(path),
     }
+}
+
+/// `bytes` into root's own file at `path`, right under the state directory, whole or not at all
+/// (`pki::write_whole`). Where the serving part makes files beside it, what is written first is in a directory
+/// of root's: a directory at that name beside it would keep the floor from rising, or a key that was handed
+/// over from being let go.
+pub fn write_own(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (Some(state), Some(name), true) = (path.parent(), path.file_name(), beside_others(path)) else {
+        return crate::pki::write_whole(path, bytes);
+    };
+    let mut new = name.to_os_string();
+    new.push(".new");
+    // (`os` is one of [`ROOTS`].)
+    let new = state.join("os").join(new);
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&new, path)?;
+    kith_api::sync_parent(path)
 }
 
 /// Whether a file is root's own (kithd's, where it is not root): nobody else can have written what is in
@@ -642,7 +672,7 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
         let path = state.join(name);
         let there = std::fs::symlink_metadata(&path).is_ok();
         if to.is_some() && !there {
-            crate::pki::write_whole(&path, nothing.as_bytes()).map_err(top.failed(name))?;
+            write_own(&path, nothing.as_bytes()).map_err(top.failed(name))?;
         }
         // (A kithd that is one process has the file, or none, as before.)
         if to.is_none() && std::fs::read_to_string(&path).is_ok_and(|text| text == nothing) {
@@ -2297,7 +2327,17 @@ mod tests {
         assert_eq!(crate::update::keys_in(&keys), Ok(Vec::new()));
         assert_eq!(crate::update::above(&floor, "0.1"), Ok(()));
         // Each of root's names is taken for as long as a serving part runs, and what was at one going frees none:
-        // it could put there what looks like root's own, a container's log.
+        // it could put there what looks like root's own, a container's log. Nor does what it puts beside one keep
+        // root from writing it: the floor rises all the same.
+        std::fs::set_permissions(&*dir, PermissionsExt::from_mode(0o1770)).unwrap();
+        for (name, _) in SAY_NOTHING {
+            for beside in [
+                Path::new(name).with_extension("new"),
+                PathBuf::from(format!("{name}.new")),
+            ] {
+                std::fs::create_dir_all(dir.join(beside).join("full")).unwrap();
+            }
+        }
         for (name, nothing) in SAY_NOTHING {
             std::fs::write(dir.join(name), "says something").unwrap();
             let_go(&dir.join(name)).unwrap();

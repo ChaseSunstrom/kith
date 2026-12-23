@@ -1282,7 +1282,7 @@ struct Tried {
 
 impl Tried {
     fn write(&self, state: &Path) -> std::io::Result<()> {
-        crate::pki::write_whole(&tried(state), &serde_json::to_vec(self).expect("text"))
+        crate::split::write_own(&tried(state), &serde_json::to_vec(self).expect("text"))
     }
 
     // Keep the attempt until the plan has settled it. The old "updating"
@@ -1676,7 +1676,7 @@ impl Keys {
             return Err(crate::os::TOO_EARLY.into());
         }
         match handed {
-            Some(text) => crate::pki::write_whole(&next, text.as_bytes()).map_err(failed),
+            Some(text) => crate::split::write_own(&next, text.as_bytes()).map_err(failed),
             None => match crate::split::let_go(&next) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(failed(e)),
                 _ => Ok(()),
@@ -1701,10 +1701,10 @@ impl Keys {
             match std::fs::read(&self.kept) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 had => had
-                    .and_then(|had| crate::pki::write_whole(&self.kept.with_extension("before"), &had))
+                    .and_then(|had| crate::split::write_own(&self.kept.with_extension("before"), &had))
                     .map_err(failed)?,
             }
-            crate::pki::write_whole(&self.kept, next.as_bytes()).map_err(failed)?;
+            crate::split::write_own(&self.kept, next.as_bytes()).map_err(failed)?;
         }
         crate::split::let_go(&self.next()).map_err(failed)?;
         Ok(true)
@@ -1789,7 +1789,7 @@ fn raise(file: &Path, version: &str) -> Result<(), String> {
         Some(floor) if !before(&floor, version) => Ok(()),
         // (A version that is no number is no floor: `above` could not compare with it.)
         _ if !version.starts_with(|c: char| c.is_ascii_digit()) => Ok(()),
-        _ => crate::pki::write_whole(file, format!("{version}\n").as_bytes())
+        _ => crate::split::write_own(file, format!("{version}\n").as_bytes())
             .map_err(|e| format!("keeping this node's floor ({}): {e}", file.display())),
     }
 }
