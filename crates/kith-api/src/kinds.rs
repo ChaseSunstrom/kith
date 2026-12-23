@@ -897,7 +897,7 @@ spec! {
         #[serde(skip_serializing_if = "Option::is_none")]
         pub issuer: Option<ExposeIssuer>,
         /// Only who has the link opens it, and only until then (what `kith share` makes).
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub link: Option<ExposeLink>,
     }
 
@@ -1152,7 +1152,7 @@ spec! {
         pub copies: Option<u32>,
         /// An Image, in this namespace, to put the volume's files on: they are added to its own, or
         /// take the place of the same path. Its entrypoint, variables and the like stay unless said here.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub from: Option<String>,
     }
 
@@ -1178,10 +1178,10 @@ spec! {
         pub s3: Option<S3>,
         /// Keep only what changed since the last whole copy, where that is half of it or less
         /// [default: false: each is whole].
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub incremental: Option<bool>,
         /// Encrypt them with the `passphrase` of this Secret, in this namespace, as `age` does.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub encrypted_with: Option<String>,
     }
 
