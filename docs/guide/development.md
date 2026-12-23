@@ -15,11 +15,16 @@
 | `crates/kith-packages` | Packages: templates and values rendered into resources |
 | `crates/kith-lang` | kith's own language: its parser and its evaluator, from a `.kith` file to resources |
 | `crates/kith-lsp` | `kith-lsp`, the language server for `.kith` files |
-| `crates/kith-dm-sys` | The one crate of the workspace with `unsafe`: device-mapper, loop devices, growing a file system and a partition's new length, by ioctl, for encrypted volumes and kith OS's state |
+| `crates/kith-dm-sys` | The crate of the workspace with the `unsafe` code: device-mapper, loop devices, growing a file system and a partition's new length, by ioctl, for encrypted volumes and kith OS's state |
 | `crates/kith-mesh` | The mesh: addresses and peers worked out from the nodes, and the kernel's WireGuard set up over netlink |
 | `crates/kith-kube` | Kubernetes objects read as the kith resources they mean, with a table of what becomes of every field: carried over, taken and said to change nothing, or refused |
 | `crates/kith-docker` | The Docker Engine API over a Unix socket, for `kith docker serve` (cargo feature `docker`): std only, a thread per connection |
 | `crates/regex` | What stands in for the `regex` crate that two dependencies ask for: `regex-lite`, which makes `kithd` 839 kB smaller |
+| `crates/unicode-normalization` | What stands in for the `unicode-normalization` crate that `oci-client` asks for: the tables `kithd` already has, which makes it 82 kB smaller |
+| `crates/kith-axum` | `axum`, with a `Json` that reads a body by the same code as the rest of `kithd` |
+| `crates/kith-tokio` | `tokio`, with a `spawn` that compiles the code around a task once, not for each task |
+| `crates/kith-sort` | One compiled sort for short lists |
+| `crates/kith-unwind-sys` | The unwinder of the release binaries, which have nothing to unwind by: `unsafe` names for functions that do nothing |
 | `crates/kithd` | The daemon: API server, store replica, scheduler, mesh, DNS and Workload controller |
 | `sdk/kith-controller` | The SDK for controllers and admission hooks in WebAssembly, with an example (its own workspace: it builds for wasm32) |
 | `os/` | kith OS: what builds its image (`build.sh`), an update (`update.sh`) and the installer for a rented machine (`vps.sh`), and the kernel's configuration |
