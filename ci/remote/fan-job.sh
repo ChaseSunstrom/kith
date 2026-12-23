@@ -6,10 +6,15 @@ cache=${CACHE:-/cache} work=${WORK:-/work}
 mkdir -p "$cache" "$work" && exec 9>"$cache/lock" || exit 1
 # (Another run's Job holds this node's cache: say so, then wait for it.)
 flock -n 9 || { echo "remote.sh: $(hostname): waiting for another run's Job on this node's cache"; flock 9 || exit 1; }
-cd "$cache" && mkdir -p cargo in src || exit 1
+cd "$cache" || exit 1
+# (The caches only grow, and --vm runs keep theirs in this Volume too: each is dropped at CAP_MB.)
+for d in target os src/target cargo apt xdg; do
+    mb=$(du -sm "$d" 2>/dev/null | cut -f1)
+    [ "${mb:-0}" -lt "$CAP_MB" ] || rm -rf "$d"
+done
+mkdir -p cargo in src || exit 1
 warm=cold; [ ! -d target ] || warm=warm
 find in -type f -mtime +1 -delete
-mb=$(du -sm target 2>/dev/null | cut -f1); [ "${mb:-0}" -lt "$CAP_MB" ] || { rm -rf target; warm=cold; }
 export CARGO_HOME=$cache/cargo CARGO_TARGET_DIR=$cache/target HOME=$work
 t0=$(date +%s)
 cd src && { [ -d .git ] || git init -q; } || exit 1

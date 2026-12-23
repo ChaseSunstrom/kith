@@ -60,8 +60,9 @@ DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
   VM tools may still need network access.
 - **The cache.** The same Volume keeps the node's cargo registry, its target folder and the
   checkout, so only what changed builds on a second run. A node whose target folder is over
-  `KITH_REMOTE_CACHE_MB` (30000) drops it at the start of a run; a `--vm` run drops its `os`
-  and `src/target` folders at the same size. The Volume stays; its folder
+  `KITH_REMOTE_CACHE_MB` (30000) drops it at the start of a run, and each other cache in the
+  Volume at the same size by itself: `os`, `src/target`, `cargo`, `apt` and `xdg`. The copy of the
+  image with the VM tests' tools (`vmroot`) has no limit. The Volume stays; its folder
   `volumes/ci/ci-NODE` in the node's state is what to remove to free the disk.
 - **The namespace.** CI runs in namespace `ci`, and /dev/kvm is granted only there: every
   Volume, Job and claim the script applies is in `ci`.

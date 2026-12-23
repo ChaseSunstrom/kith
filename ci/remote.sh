@@ -23,7 +23,9 @@
 # With KITH_REMOTE unset, or no node answering, it runs `cargo test ARGS` here instead and exits
 # as it does (ARGS is `--workspace` unless given; COMMIT is then the working tree, not named).
 # KITH_REMOTE_REPO (a clone URL or bundle), KITH_REMOTE_TIMEOUT (a Job's seconds, 3600) and
-# KITH_REMOTE_CACHE_MB (the size at which a node's target, os and src/target folders are each dropped, 30000) are settable.
+# KITH_REMOTE_CACHE_MB (30000) are settable: the size at which a run, --fan or --vm, drops a folder of the node's
+# Volume, for each of target, os, src/target, cargo, apt and xdg by itself. vmroot, the copy of the image with the
+# VM tests' tools, has no limit: it is made anew when the image or the list of tools changes.
 # A run prints each Job's state as it changes, with the seconds it took; a connection reset is sent again.
 # --vm runs each named test of ci/vm.sh (sh ci/vm.sh --test TEST) in a Job of its own, one at a
 # time on each node, with the node's /dev/kvm: a Device ci-kvm-NODE of it, granted to namespace ci

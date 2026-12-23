@@ -106,6 +106,22 @@ EOF
     [ "$(sort "$t/ran")" = "$(cat "$t/uniq")" ] || die "the three nodes did not run each test once: $(sort "$t/ran" | tr '\n' ' ')"
     grep -Eq '^SUMMARY exit=[0-9]+ .* build=[0-9]+ test=[0-9]+ secs=[0-9]+$' "$t/dir/0.log" || die "the SUMMARY does not split build from test seconds: $(cat "$t/dir/0.log")"
     ok "a Job on each of 3 nodes checked out the unpushed commit and ran its share: each test once; its SUMMARY splits build and test seconds"
+    # a --fan Job drops each cache folder over CAP_MB too, --vm's as well, and says that it built cold; under it all stay
+    for cap in 100 1; do
+        for d in target os cargo apt xdg; do mkdir -p "$t/cache0/$d" && head -c 2097152 /dev/zero >"$t/cache0/$d/big"; done
+        out=$(
+            export CACHE="$t/cache0" WORK="$t/work-cap$cap" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" ARGS="--workspace" \
+                IDX=0 N=3 PART="$part" CAP_MB="$cap" PATH="$t/bin:$PATH" FAKE_LIST="$t/list" FAKE_RAN="$t/ran-cap" FAKE_FAIL=''
+            sh -c "$script" 2>&1
+        ) || die "--fan with CAP_MB=$cap failed: $out"
+        case $cap in 100) want=warm ;; *) want=cold ;; esac
+        echo "$out" | grep -q "^SUMMARY exit=0 .* cache=$want " || die "--fan with CAP_MB=$cap does not say cache=$want: $out"
+        for d in target os cargo apt xdg; do
+            if [ "$cap" = 100 ]; then [ -e "$t/cache0/$d/big" ] || die "--fan: $d under CAP_MB was dropped"
+            else [ ! -e "$t/cache0/$d/big" ] || die "--fan: $d over CAP_MB was kept"; fi
+        done
+    done
+    ok "--fan: each cache folder is dropped over CAP_MB and kept under it"
     : >"$t/dir/failures.txt"
     rep=$(report "$t/dir" 3) && die "a failing test gave exit 0"
     echo "$rep" | grep -qE '^FAILED: n[123]: mod::case_2$' || die "the report does not name node and test: $rep"
@@ -303,7 +319,7 @@ EOF
     : >"$t/ran" && : >"$t/vm/failures.txt"
     # (2 MB in each cache folder, over the cap of 1 MB the first run gives: all gone before the test runs)
     mkdir -p "$t/vc/target" "$t/vc/os" "$t/vc/src/target"
-    for d in target os src/target; do head -c 2097152 /dev/zero >"$t/vc/$d/big"; done
+    for d in target os src/target cargo apt xdg; do mkdir -p "$t/vc/$d" && head -c 2097152 /dev/zero >"$t/vc/$d/big"; done
     i=0
     for x in alone skipme broken; do
         echo "n$((i + 1))" >"$t/vm/$i.node" && echo succeeded >"$t/vm/$i.state"
@@ -326,7 +342,7 @@ EOF
     done
     ! echo "$rep" | grep -q '^FAILED: n1' || die "the test that passed is named failed: $rep"
     ok "--vm: a skipped test fails the run as a failed one does, named with its node; the tools installed once and kept; tar leaves owners be"
-    for d in target os src/target; do [ ! -e "$t/vc/$d/big" ] || die "--vm: $d over CAP_MB was kept"; done
+    for d in target os src/target cargo apt xdg; do [ ! -e "$t/vc/$d/big" ] || die "--vm: $d over CAP_MB was kept"; done
     [ -s "$t/vc/ci-nocow.so" ] || die "--vm: no shim was built"
     [ -z "$(ls "$t"/vc/ci-nocow.so.* 2>/dev/null)" ] || die "--vm: the shim's temporary file was left: $(ls "$t"/vc)"
     # (under the cap, or with no CAP_MB, it stays; src/target is not in this check, as this test's checkout has no .gitignore and git clean takes it)

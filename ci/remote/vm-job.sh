@@ -4,7 +4,7 @@
 # the Job's user, 1000) chrooted into CACHE/vmroot: a copy of the image's root (FROM) with PKGS,
 # owned by 1000, so apt can install into it (`tools`) and the test runs in it (`run`). It takes
 # CACHE (the node's Volume), WORK (scratch), REPO, COMMIT, BASES, PKGS and CAP_MB (the size in MB
-# at which each of the cache's target, os and src/target folders is dropped, 30000 unless given). The checkout is as
+# at which each of the cache's folders but vmroot is dropped, 30000 unless given). The checkout is as
 # ci/remote.sh's Jobs make it; KITH_OS_CACHE, cargo's registry and target folder stay in the
 # Volume, so a second run is warm. A test that ci/vm.sh skips exits 3 with why=skipped: ..., as a
 # failure. Its last line is SUMMARY.
@@ -66,16 +66,18 @@ mkdir -p "$cache" "$work" && exec 9>"$cache/lock" || exit 1
 flock -n 9 || { echo "remote.sh: $(hostname): waiting for another run's Job on this node's cache"; flock 9 || exit 1; }
 t0=$(date +%s)
 end() { [ "$1" = 0 ] || echo "FAILED $TEST"; echo "SUMMARY exit=$1 test=$TEST host=$(hostname) secs=$(($(date +%s) - t0)) $2"; exit "$1"; }
-cd "$cache" && mkdir -p in src cargo os apt/archives/partial apt/lists/partial
-find in -type f -mtime +1 -delete
+cd "$cache" || exit 1
 # (The caches only grow: each of these is dropped at CAP_MB, as ci/remote.sh's own Jobs drop theirs.
 # src/target is git-ignored, and the clean below does not remove ignored files, so it is capped here.)
 case ${CAP_MB:-30000} in '' | *[!0-9]*) end 2 why=CAP_MB ;; esac
-for d in target os src/target; do
+for d in target os src/target cargo apt xdg; do
     mb=$(du -sm "$d" 2>/dev/null | cut -f1)
     [ "${mb:-0}" -lt "${CAP_MB:-30000}" ] || rm -rf "$d"
 done
-cd src && { [ -d .git ] || git init -q; }
+mkdir -p in src cargo os apt/archives/partial apt/lists/partial || end 2 why=folders
+find in -type f -mtime +1 -delete
+# (Without the exit git's checkout and clean would run in the folder the Job is in.)
+cd src && { [ -d .git ] || git init -q; } || end 2 why=src
 [ "$REPO" = bundle ] || git fetch -q --depth 1 "$REPO" $BASES || end 2 why=fetch
 [ ! -f "../in/$COMMIT.bundle" ] || git bundle unbundle "../in/$COMMIT.bundle" >/dev/null || end 2 why=bundle
 { git checkout -q -f --detach "$COMMIT" && git clean -fdq; } || end 2 why=checkout
