@@ -591,17 +591,19 @@ fn readme_first_run_is_what_happens() {
             let mut said = String::new();
             match words.as_slice() {
                 // (Where the page's kithd keeps its socket and state is this user's own: here, the directory.)
-                // (`systemd-run --scope` becomes what it runs: the child is kithd itself.)
+                // (`systemd-run --scope`, and `env`, become what they run: the child is kithd itself.)
                 ["systemd-run", "--user", "--scope", "--quiet", "kithd", "&"] => {
                     let log = std::fs::File::create(dir.join("kithd.log")).unwrap();
                     let mut command = Command::new("systemd-run");
-                    command.args(scope).arg(kithd).current_dir(&dir).args([
-                        "--state",
-                        "state",
-                        "--registry-port",
-                        "0",
-                        "--socket",
-                    ]);
+                    // (With a folder in memory of its own, or it would clear away what a kithd of this user's
+                    // keeps there. Told to kithd alone: systemd-run finds the user's session by the real one.)
+                    if let Some((name, own)) = memory::own(&dir) {
+                        command.args(scope).arg("env").arg(format!("{name}={}", own.display()));
+                    } else {
+                        command.args(scope);
+                    }
+                    let state = ["--state", "state", "--registry-port", "0", "--socket"];
+                    command.arg(kithd).current_dir(&dir).args(state);
                     // (With a folder before it, as the page's socket has.)
                     let child = command
                         .arg("./kithd.sock")
