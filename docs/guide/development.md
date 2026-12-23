@@ -303,6 +303,8 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
 
 ```sh
 KITH_E2E=1 cargo test -q -p kithd --test cluster rig_   # 3 nodes: one behind a NAT, a partition, a heal
+# An earlier kithd beside this one, through an upgrade node by node and one back (without the name: skipped):
+KITH_E2E=1 KITH_OLDER_KITHD=/path/to/kithd cargo test -q -p kithd --test cluster an_older_kithd
 sh ci/vm.sh                                             # the host's kernel, booted with kithd as init
 sh ci/vm.sh --test init                                 # and: it serves, then restarts when told
 sh ci/vm.sh --test image                                # kith OS's image: UEFI, verity root, DHCP, state, tampering

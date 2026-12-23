@@ -59,6 +59,16 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+thread_local! {
+    /// The kithd that the nodes a test starts run from here on; none: the one just built.
+    static RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The nodes this test starts from here on run `kithd` (none: the one just built).
+fn run_from_here_on(kithd: Option<&Path>) {
+    RUNS.with(|runs| *runs.borrow_mut() = kithd.map(Path::to_path_buf));
+}
+
 struct Node {
     child: Child,
     dir: PathBuf,
@@ -134,7 +144,8 @@ impl Node {
     }
 
     fn spawn_in(ns: Option<&str>, host: &str, dir: &Path, name: &str, port: u16, args: &[&str]) -> Child {
-        let kithd = env!("CARGO_BIN_EXE_kithd");
+        let built = Path::new(env!("CARGO_BIN_EXE_kithd"));
+        let kithd = RUNS.with(|runs| runs.borrow().clone()).unwrap_or(built.to_path_buf());
         let mut command = match ns {
             // (nsenter, not `ip netns exec`: that hides the cgroups kithd puts its units in.)
             Some(ns) => {
@@ -336,6 +347,13 @@ fn nodes_join_over_mutual_tls() {
     assert!(beta.ok(&["get", "ConfigMap/shared"]).contains("shared"));
 }
 
+/// Stops `node` and starts it again, on the kithd the test runs now ([`run_from_here_on`]).
+fn start_again(node: &mut Node, name: &str) {
+    node.stop();
+    node.child = Node::spawn(&node.dir, name, node.port, &[]);
+    wait_for("it to answer again", || node.kith(&["get", "node"]).0 == 0);
+}
+
 /// [`wait_for`], for what a node looks for once a minute.
 fn wait_minutes(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + deadline_for(Duration::from_secs(200));
@@ -358,6 +376,60 @@ fn written_everywhere(name: &str, through: &Node, nodes: &[&Node]) {
             .iter()
             .all(|node| node.kith(&["get", &format!("ConfigMap/{name}")]).0 == 0)
     });
+}
+
+/// (T-1413) A cluster of an older kithd, brought to this one node by node, and one of them back again:
+/// each serves and writes beside the others throughout. And (T-0731) nobody has a short certificate
+/// while one of them knows none. The older one is named by KITH_OLDER_KITHD (a build of an earlier main).
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
+    require_e2e();
+    let Some(older) = std::env::var_os("KITH_OLDER_KITHD").map(PathBuf::from) else {
+        return eprintln!("skipped: KITH_OLDER_KITHD names no kithd to stand beside this one");
+    };
+    run_from_here_on(Some(&older));
+    let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("mixed");
+    written_everywhere("all-older", &beta, &[&alpha, &beta, &gamma]);
+    let said = |node: &Node| node.kith(&["node", "status"]).1;
+
+    run_from_here_on(None);
+    start_again(&mut beta, "beta");
+    written_everywhere("one-newer", &beta, &[&alpha, &beta, &gamma]);
+    written_everywhere("one-newer-too", &alpha, &[&alpha, &beta, &gamma]);
+    start_again(&mut gamma, "gamma");
+    written_everywhere("two-newer", &gamma, &[&alpha, &beta, &gamma]);
+    // alpha makes the certificates, and its kithd knows no short ones: ten years, and who it waits for.
+    let waits = "for ten years for now: node alpha runs a kithd that knows no short ones";
+    wait_for("beta to say whom the certificates wait for", || {
+        said(&beta).contains(waits)
+    });
+    assert!(!said(&beta).contains("beta ends in 14 days"), "{}", said(&beta));
+
+    start_again(&mut alpha, "alpha");
+    written_everywhere("all-newer", &alpha, &[&alpha, &beta, &gamma]);
+    for (node, name) in [(&alpha, "alpha"), (&beta, "beta"), (&gamma, "gamma")] {
+        wait_minutes("a short certificate each", || {
+            said(node).contains(&format!("certificate of {name} ends in 14 days"))
+        });
+    }
+
+    // beta goes back. (The store's format did not move: a kithd that cannot read it says so and stops.)
+    run_from_here_on(Some(&older));
+    start_again(&mut beta, "beta");
+    written_everywhere("one-back", &beta, &[&alpha, &beta, &gamma]);
+    written_everywhere("one-back-too", &alpha, &[&alpha, &beta, &gamma]);
+    let waits = "for ten years for now: node beta runs a kithd that knows no short ones";
+    wait_for("alpha to say that it makes them for ten years again", || {
+        said(&alpha).contains(waits)
+    });
+    // And with gamma, which has a short one and is started again, all three still go on.
+    run_from_here_on(None);
+    start_again(&mut gamma, "gamma");
+    written_everywhere("at-the-end", &gamma, &[&alpha, &beta, &gamma]);
+    for node in [&mut alpha, &mut beta, &mut gamma] {
+        node.stop();
+    }
 }
 
 /// The node's certificate on its disk made again by the cluster's CA (alpha's), over since `days` ago.
