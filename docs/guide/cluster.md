@@ -67,25 +67,10 @@ join token": update the joiner first.)
 - **If a node says that its log begins after its store ends**, it stopped, by a power cut say, while it
   took over a snapshot, with a kithd of before the log was kept until that is saved. It does not
   start again, and what is missing is not on it. With a majority of the others up, delete its Node
-  and join the machine again with an empty state. If it is the only control node, or no majority is
-  left, keep its state as it is: only a copy of the store from before helps then.
-- **When the voters cannot go on together**: a leader is there and no change is ever taken, or
-  none is elected, for minutes, with a majority of them on. The log of one voter then says that
-  another node `names` an entry and that another `is committed here`. No restart helps. There are
-  two causes:
-  - *An old copy of the store was put back beside a newer one.* No machine was taken. With a
-    majority of the voters on the old copy, give each other node an empty state and rejoin it,
-    one at a time: step 5 of
-    [Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store).
-  - *A machine that was taken led*, and told two voters different things. Raft trusts its leader
-    and has no defence against that. Keep that machine off.
-
-  In the second case reads still work: save what each remaining control node shows
-  (`kith get KIND -o yaml`), as they may differ. Then:
-  - where you can log in to the machines and saved each voter's `raft/` before, put it back on
-    a majority of them ([Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store));
-  - **on kith OS there is no way to put a store back yet.** Set the machines up anew and
-    apply the resources you saved. Their revisions and history are lost.
+  and join the machine again with an empty state. That takes the machine's volumes with it: save
+  what is only there first. **Not on the node that holds the CA key**, usually the first one: the key
+  would go with the state, and no node could join after that. Keep its state as it is. So too if it is the
+  only control node, or if no majority is left: only a copy of the store from before helps then.
 - **If the node that holds the CA key is lost**, usually the first one, the others run on while a
   majority of the voters is up, but no node can join and no node's certificate is renewed. What it means
   for a recovery is in the OS guide, under backups.
