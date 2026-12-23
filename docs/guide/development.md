@@ -23,7 +23,7 @@
 | `crates/kithd` | The daemon: API server, store replica, scheduler, mesh, DNS and Workload controller |
 | `sdk/kith-controller` | The SDK for controllers and admission hooks in WebAssembly, with an example (its own workspace: it builds for wasm32) |
 | `os/` | kith OS: what builds its image (`build.sh`), an update (`update.sh`) and the installer for a rented machine (`vps.sh`), and the kernel's configuration |
-| `packages/` | Packages that come with kith: `web`, `nas`, `kith-build`, `kith-dev`, `kith-panel`, and the desktops (`gnome`, `hyprland`, `kiosk`) |
+| `packages/` | Packages that come with kith: `web`, `web-kith` (the same in kith's own language), `nas`, `kith-build`, `kith-dev`, `kith-panel`, and the desktops (`gnome`, `hyprland`, `kiosk`, `selkies`) |
 | `examples/` | Resources to apply as they are; `examples/session/` is a set of files (a Containerfile, a script, a manifest), and `-f examples/` does not read it |
 | `ci/` | The budgets, the benchmark, the VM tests (`vm.sh`), and what measures and photographs the website (`site_numbers.py`, `site_shots.py`) |
 | `dist/` | A systemd user unit for agent mode |
@@ -44,6 +44,12 @@ python3 ci/budgets.py            # binary-size and memory budgets, enforced in C
 python3 ci/bench.py              # the plan's numbers for one node: cached start < 150 ms, 20+ containers under 30 MB of kithd
 python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why
 ```
+
+This repository is public, so what a push would add is looked through before it goes out:
+`python3 ci/publish_check.py --words FILE` reads the files at `HEAD` and every commit since
+`origin/main` (a secret taken out by a later commit goes out too) for keys, tokens, home folders,
+mail and LAN addresses, new authors and new pictures. `FILE` is your own list of names that must
+stay with you, one a line, kept outside the repository. CI looks at the files alone.
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
 that is not pushed:
