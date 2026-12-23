@@ -347,12 +347,70 @@ fn json_is_read_with_its_own_types() {
         ("mode", json!({ "custom": { "step": -1 } })),
         ("count", json!(1.5)),
         ("other", json!(1)),
+        ("mode", json!({ "rolling": 5 })),
+        ("mode", json!({ "rolling": "" })),
     ] {
         let mut sent = base.clone();
         sent[field] = bad;
         let said = serde_json::from_value::<Typed>(sent.clone()).unwrap_err().to_string();
         let ours = from_json::<Typed>(&sent).unwrap_err().msg;
         assert_eq!(ours, said, "{field}: {sent}");
+    }
+}
+
+#[test]
+fn an_array_of_json_is_not_read_in_part() {
+    let long = json!([1, 2, 3]);
+    let said = serde_json::from_value::<(u8, u8)>(long.clone())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(from_json::<(u8, u8)>(&long).unwrap_err().msg, said);
+    assert_eq!(from_json::<(u8, u8)>(&json!([1, 2])).unwrap(), (1, 2));
+}
+
+/// A field read apart: the rest and its faults are what the whole struct's reader would give,
+/// the first fault in the document first.
+#[test]
+fn a_field_is_read_apart_from_its_struct() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Whole {
+        name: String,
+        spec: Option<Vec<u8>>,
+        last: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rest {
+        name: String,
+        #[serde(rename = "spec")]
+        _spec: Option<()>,
+        last: Option<bool>,
+    }
+    fn apart(doc: Doc) -> Result<Whole, Error> {
+        let mut spec = None;
+        let Rest { name, last, .. } = doc.apart("spec", &mut |field| {
+            spec = field.read()?;
+            Ok(())
+        })?;
+        Ok(Whole { name, spec, last })
+    }
+    for source in [
+        "name: a\nspec: [1, 2]\nlast: true\n",
+        "name: a\n",
+        "name: a\nspec: null\n",
+        "name: a\nspec: []\n",
+        "spec: [1]\n",
+        "name: a\nspec: [1, x]\nlast: 3\n",
+        "last: 3\nspec: [1, x]\nname: a\n",
+        "name: a\nspec: 5\nmore: 1\n",
+        "name: a\nmore: 1\nspec: 5\n",
+        "name: null\nspec: 5\n",
+    ] {
+        let node = &parse(source).unwrap()[0];
+        assert_eq!(apart(Doc::Yaml(node)), from_node(node), "{source}");
+        let json: Json = from_node(node).unwrap();
+        assert_eq!(apart(Doc::Json(&json)), from_json(&json), "{json}");
     }
 }
 

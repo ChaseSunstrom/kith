@@ -7,7 +7,7 @@ pub mod schema;
 pub mod store;
 
 use kinds::*;
-use kith_yaml::Node;
+use kith_yaml::{Doc, Field, Node};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -196,10 +196,11 @@ pub struct Resource {
     pub status: Option<Value>,
 }
 
-/// The envelope with a typed spec: what validation and the schemas are generated from.
-#[derive(Deserialize)]
-#[cfg_attr(feature = "generate", derive(schemars::JsonSchema))]
+/// The envelope with a typed spec: what the schemas are generated from. ([`Envelope`] reads it.)
+#[cfg(feature = "generate")]
+#[derive(schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code, reason = "its fields are for the schema")]
 struct Typed<S> {
     api_version: String,
     kind: String,
@@ -207,6 +208,46 @@ struct Typed<S> {
     spec: Option<S>,
     /// Written by controllers, never by `apply`.
     status: Option<Value>,
+}
+
+/// The envelope of a resource of any kind, as it is read: its spec's type is the one thing that
+/// differs, so the spec is read apart (`kith_yaml::Doc::apart`) and all kinds share this reader.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Envelope {
+    api_version: String,
+    kind: String,
+    metadata: Metadata,
+    #[serde(rename = "spec")]
+    _spec: Option<()>,
+    status: Option<Value>,
+}
+
+/// A spec of some kind, read and not yet checked.
+trait AnySpec {
+    fn check(&self) -> Result<(), String>;
+    fn json(&self) -> Value;
+}
+
+impl<S: Spec + Serialize> AnySpec for S {
+    fn check(&self) -> Result<(), String> {
+        Spec::check(self)
+    }
+
+    fn json(&self) -> Value {
+        serde_json::to_value(self).expect("specs serialize to JSON")
+    }
+}
+
+type ReadSpec = fn(Field) -> Result<Option<Box<dyn AnySpec>>, kith_yaml::Error>;
+
+/// All that is compiled anew for each kind: its spec read (none for a null), and `AnySpec` above.
+fn read_spec<S: Spec + Serialize + DeserializeOwned + 'static>(
+    field: Field,
+) -> Result<Option<Box<dyn AnySpec>>, kith_yaml::Error> {
+    Ok(field
+        .read::<Option<S>>()?
+        .map(|spec| Box::new(spec) as Box<dyn AnySpec>))
 }
 
 /// Every kind's JSON Schema, as `v1.schema.json` has them (build.rs took its indentation off and
@@ -242,8 +283,7 @@ pub struct KindInfo {
     pub kind: &'static str,
     pub namespaced: bool,
     pub about: &'static str,
-    from_node: fn(&Node) -> Result<Resource, kith_yaml::Error>,
-    from_json: fn(Value) -> Result<Resource, String>,
+    spec: ReadSpec,
     #[cfg(feature = "generate")]
     generated: fn() -> Value,
 }
@@ -272,6 +312,15 @@ impl Schemas {
 }
 
 impl KindInfo {
+    fn read_node(&self, node: &Node) -> Result<Resource, kith_yaml::Error> {
+        self.read(Doc::Yaml(node))
+    }
+
+    /// (By kith-yaml's reader too: one Deserialize for each kind in the binary, not two.)
+    fn read_json(&self, json: &Value) -> Result<Resource, String> {
+        self.read(Doc::Json(json)).map_err(|e| e.msg)
+    }
+
     /// JSON Schema of a whole resource of this kind, out of `v1.schema.json`.
     pub fn schema(&self) -> Value {
         Schemas::default().get(self)
@@ -295,12 +344,7 @@ macro_rules! kinds {
             kind: stringify!($kind),
             namespaced: kinds!(@ $scope),
             about: $about,
-            from_node: |node| finish::<$spec>(Some(node), kith_yaml::from_node(node)?),
-            // (By kith-yaml's reader too: one Deserialize for each kind in the binary, not two.)
-            from_json: |json| {
-                let typed = kith_yaml::from_json(&json).map_err(|e| e.msg)?;
-                finish::<$spec>(None, typed).map_err(|e| e.msg)
-            },
+            spec: read_spec::<$spec>,
             #[cfg(feature = "generate")]
             generated: || schemars::schema_for!(Typed<$spec>).to_value(),
         },)*];
@@ -453,32 +497,38 @@ fn check_metadata(
     Ok(())
 }
 
-/// Checks that need more than the shape, then the typed spec back to JSON.
-/// `node` is the YAML the resource came from, used to point errors at the right place.
-fn finish<S: Spec + Serialize + DeserializeOwned>(
-    node: Option<&Node>,
-    typed: Typed<S>,
-) -> Result<Resource, kith_yaml::Error> {
-    let info = kind(&typed.kind).expect("finish is only reached through a KindInfo");
-
-    let mut metadata = typed.metadata;
-    check_metadata(node, info, &typed.api_version, &mut metadata)?;
-    // A missing `spec` is fine for kinds with no required fields.
-    let spec: S = match typed.spec {
-        Some(spec) => spec,
-        // Read the implicit empty map with the same deserializer as an explicit
-        // spec. A second reader here generates another decoder for every kind.
-        None => kith_yaml::from_json(&Value::Object(Default::default()))
-            .map_err(|e| at_field(node, &[], format!("spec: {}", e.msg)))?,
-    };
-    spec.check().map_err(|msg| at_field(node, &["spec"], msg))?;
-    Ok(Resource {
-        api_version: typed.api_version,
-        kind: info.kind.into(),
-        metadata,
-        spec: serde_json::to_value(spec).expect("specs serialize to JSON"),
-        status: typed.status,
-    })
+impl KindInfo {
+    /// Reads a resource of this kind, makes the checks that need more than its shape, then turns
+    /// the typed spec back to JSON.
+    fn read(&self, doc: Doc) -> Result<Resource, kith_yaml::Error> {
+        let node = match doc {
+            Doc::Yaml(node) => Some(node),
+            Doc::Json(_) => None,
+        };
+        let mut spec = None;
+        let envelope: Envelope = doc.apart("spec", &mut |field| {
+            spec = (self.spec)(field)?;
+            Ok(())
+        })?;
+        let mut metadata = envelope.metadata;
+        check_metadata(node, self, &envelope.api_version, &mut metadata)?;
+        // A missing `spec` is fine for kinds with no required fields: it is read as an empty one,
+        // by the reader of an explicit spec.
+        let spec = match spec {
+            Some(spec) => spec,
+            None => (self.spec)(Doc::Json(&Value::Object(Default::default())).into())
+                .map_err(|e| at_field(node, &[], format!("spec: {}", e.msg)))?
+                .expect("an empty map is a spec, not a null"),
+        };
+        spec.check().map_err(|msg| at_field(node, &["spec"], msg))?;
+        Ok(Resource {
+            api_version: envelope.api_version,
+            kind: self.kind.into(),
+            metadata,
+            spec: spec.json(),
+            status: envelope.status,
+        })
+    }
 }
 
 /// DNS-label-like, so names work in `<service>.<namespace>.kith`. (`pub`: the root part asks a
@@ -537,16 +587,20 @@ impl Resource {
         let name = kind_node.as_str().unwrap_or_default();
         let version = node.get("apiVersion").and_then(Node::as_str);
         match KINDS.iter().find(|k| k.kind == name) {
-            Some(info) => (info.from_node)(node),
+            Some(info) => info.read_node(node),
             // Not one of kith's own: a kind some KindDefinition makes, for the store to say.
             None if version.is_some_and(|version| version != API_VERSION) => {
-                let typed: Typed<Value> = kith_yaml::from_node(node)?;
+                let mut spec = None;
+                let envelope: Envelope = Doc::Yaml(node).apart("spec", &mut |field| {
+                    spec = field.read()?;
+                    Ok(())
+                })?;
                 let resource = Resource {
-                    api_version: typed.api_version,
-                    kind: typed.kind,
-                    metadata: typed.metadata,
-                    spec: typed.spec.unwrap_or_else(|| Value::Object(Default::default())),
-                    status: typed.status,
+                    api_version: envelope.api_version,
+                    kind: envelope.kind,
+                    metadata: envelope.metadata,
+                    spec: spec.unwrap_or_else(|| Value::Object(Default::default())),
+                    status: envelope.status,
                 };
                 resource.custom().or_else(|msg| fail(node, msg))
             }
@@ -571,7 +625,7 @@ impl Resource {
     /// Validate and normalise a resource that did not come from a file.
     pub fn validated(self) -> Result<Resource, String> {
         match KINDS.iter().find(|k| k.kind == self.kind) {
-            Some(info) => (info.from_json)(serde_json::to_value(self).expect("resources serialize to JSON")),
+            Some(info) => info.read_json(&serde_json::to_value(self).expect("resources serialize to JSON")),
             None if self.api_version != API_VERSION => self.custom(),
             None => Err(format!("unknown kind `{}`", self.kind)),
         }
@@ -594,7 +648,7 @@ impl Resource {
             ));
         }
         if self.kind == "DNSZone"
-            && let Ok(zone) = serde_json::from_value::<kinds::DnsZoneSpec>(self.spec.clone())
+            && let Ok(zone) = kith_yaml::from_json::<kinds::DnsZoneSpec>(&self.spec)
         {
             zone.submitted()?;
         }
@@ -620,17 +674,17 @@ impl Resource {
         // a stored one an older binary logged is applied as it was, and the readers are safe for it.
         match self.kind.as_str() {
             "Device" => {
-                if let Ok(spec) = serde_json::from_value::<kinds::DeviceSpec>(self.spec.clone()) {
+                if let Ok(spec) = kith_yaml::from_json::<kinds::DeviceSpec>(&self.spec) {
                     spec.submitted()?;
                 }
             }
             "Cluster" => {
-                if let Ok(spec) = serde_json::from_value::<kinds::ClusterSpec>(self.spec.clone()) {
+                if let Ok(spec) = kith_yaml::from_json::<kinds::ClusterSpec>(&self.spec) {
                     spec.submitted()?;
                 }
             }
             "KindDefinition" => {
-                if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
+                if let Ok(spec) = kith_yaml::from_json::<kinds::KindDefinitionSpec>(&self.spec) {
                     spec.submitted()?;
                 }
                 if let Some(shape) = self.spec.get("schema") {
@@ -660,12 +714,12 @@ impl Resource {
         // (A spec that cannot be read is `validated`'s to say, not this.)
         match self.kind.as_str() {
             "NetworkPolicy" => {
-                if let Ok(spec) = serde_json::from_value::<kinds::NetworkPolicySpec>(self.spec.clone()) {
+                if let Ok(spec) = kith_yaml::from_json::<kinds::NetworkPolicySpec>(&self.spec) {
                     spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
                 }
             }
             "Backup" => {
-                if let Ok(spec) = serde_json::from_value::<kinds::BackupSpec>(self.spec.clone()) {
+                if let Ok(spec) = kith_yaml::from_json::<kinds::BackupSpec>(&self.spec) {
                     spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
                 }
             }

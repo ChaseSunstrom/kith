@@ -1,10 +1,14 @@
 //! A serde `Deserializer` over a parsed [`Node`]. The target type decides how a
 //! scalar is read, so nothing is coerced behind the schema's back, and every
 //! error is stamped with the position of the node it was raised on.
+//!
+//! The same one reads a JSON value as it stands ([`from_json`]), with JSON's types: one
+//! `Deserialize` per type in the binary, not one for each format.
 
 use crate::parse::{Key, Node, Value, parse};
 use crate::{Error, Plain, Pos, resolve};
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IntoDeserializer, Unexpected, Visitor};
+use serde_json::Value as Json;
 
 impl de::Error for Error {
     fn custom<T: std::fmt::Display>(msg: T) -> Self {
@@ -16,43 +20,62 @@ impl de::Error for Error {
 }
 
 pub fn from_node<T: DeserializeOwned>(node: &Node) -> Result<T, Error> {
-    T::deserialize(De(node, false))
+    T::deserialize(De::Yaml(node))
 }
 
-/// Read JSON by the same code as YAML (one `Deserialize` per type in the binary, not one for
-/// each format), with JSON's types: a number, a bool or a null is no string nor a variant's
-/// name, as serde_json has it. The errors have no position.
-pub fn from_json<T: DeserializeOwned>(json: &serde_json::Value) -> Result<T, Error> {
-    use serde_json::Value as Json;
-    fn node(json: &Json) -> Node {
-        let scalar = |text: String, plain| Value::Scalar { text, plain };
-        let value = match json {
-            Json::Null => scalar("null".into(), true),
-            Json::Bool(b) => scalar(b.to_string(), true),
-            Json::Number(n) => scalar(n.to_string(), true),
-            Json::String(s) => scalar(s.clone(), false),
-            Json::Array(items) => Value::Seq(items.iter().map(node).collect()),
-            Json::Object(fields) => Value::Map(
-                fields
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            Key {
-                                name: name.clone(),
-                                pos: Pos::default(),
-                            },
-                            node(value),
-                        )
-                    })
-                    .collect(),
-            ),
-        };
-        Node {
-            pos: Pos::default(),
-            value,
+/// Read JSON by the same code as YAML, with JSON's types: a number, a bool or a null is no
+/// string nor a variant's name, as serde_json has it. The errors have no position. (Prefer it to
+/// `serde_json::from_value`, which takes the value and is a second reader of the type. A map with
+/// keys that are not strings is that one's alone.)
+pub fn from_json<T: DeserializeOwned>(json: &Json) -> Result<T, Error> {
+    T::deserialize(De::Json(json))
+}
+
+/// One field of a struct, handed over unread: see [`Doc::apart`].
+pub struct Field<'a>(De<'a>);
+
+impl<'a> From<Doc<'a>> for Field<'a> {
+    fn from(doc: Doc<'a>) -> Self {
+        Field(doc.de())
+    }
+}
+
+impl Field<'_> {
+    pub fn read<T: DeserializeOwned>(self) -> Result<T, Error> {
+        T::deserialize(self.0)
+    }
+}
+
+/// A document of either format.
+#[derive(Clone, Copy)]
+pub enum Doc<'a> {
+    Yaml(&'a Node),
+    Json(&'a Json),
+}
+
+impl<'a> Doc<'a> {
+    fn de(self) -> De<'a> {
+        match self {
+            Doc::Yaml(node) => De::Yaml(node),
+            Doc::Json(json) => De::Json(json),
         }
     }
-    T::deserialize(De(&node(json), true)).map_err(|e| Error { msg: e.msg, pos: None })
+
+    /// The struct `T` out of a mapping, with the field `name` read by `read` when its turn comes,
+    /// not by `T`, which has it as an `Option<()>` and is given `None`. A struct that differs from
+    /// others in one field's type is then read by the same code as they are, and refuses the same
+    /// first fault as if it read that field itself.
+    pub fn apart<T: DeserializeOwned>(
+        self,
+        name: &'static str,
+        read: &mut dyn FnMut(Field) -> Result<(), Error>,
+    ) -> Result<T, Error> {
+        T::deserialize(Apart {
+            doc: self.de(),
+            name,
+            read,
+        })
+    }
 }
 
 /// Parse a source holding exactly one document.
@@ -67,46 +90,97 @@ pub fn from_str<T: DeserializeOwned>(src: &str) -> Result<T, Error> {
 }
 
 /// Stamp an error with `pos` unless a deeper node already did.
-fn at<T>(pos: Pos, result: Result<T, Error>) -> Result<T, Error> {
+fn at<T>(pos: Option<Pos>, result: Result<T, Error>) -> Result<T, Error> {
     result.map_err(|mut e| {
-        e.pos.get_or_insert(pos);
+        e.pos = e.pos.or(pos);
         e
     })
 }
 
-/// A node, and whether it came from JSON (`true`): then a plain scalar is a number, a bool or
-/// a null, and only that.
-struct De<'a>(&'a Node, bool);
+/// What is read: a node of YAML, or a value of JSON.
+#[derive(Clone, Copy)]
+enum De<'a> {
+    Yaml(&'a Node),
+    Json(&'a Json),
+}
+
+/// What it is, when nothing says what is wanted.
+enum Is<'a> {
+    Scalar(Plain<'a>),
+    Seq(Seq<'a>),
+    Map(Map<'a>),
+}
 
 impl<'a> De<'a> {
-    fn is_null(&self) -> bool {
-        matches!(&self.0.value, Value::Scalar { text, plain: true } if resolve(text) == Plain::Null)
+    fn pos(self) -> Option<Pos> {
+        match self {
+            De::Yaml(node) => Some(node.pos),
+            De::Json(_) => None,
+        }
     }
 
-    /// What JSON's reader says of this node where `wanted` is wanted.
-    fn json_refuses(&self, wanted: &str) -> Error {
-        let unexpected = match &self.0.value {
-            Value::Scalar { text, plain: false } => Unexpected::Str(text),
-            Value::Scalar { text, plain: true } => match resolve(text) {
-                Plain::Null => Unexpected::Other("null"),
-                Plain::Bool(b) => Unexpected::Bool(b),
-                Plain::Int(i) => Unexpected::Signed(i),
-                Plain::UInt(u) => Unexpected::Unsigned(u),
-                Plain::Float(f) => Unexpected::Float(f),
-                Plain::Str(s) => Unexpected::Str(s),
+    fn is(self) -> Is<'a> {
+        match self {
+            De::Yaml(node) => match &node.value {
+                Value::Scalar { text, plain: false } => Is::Scalar(Plain::Str(text)),
+                Value::Scalar { text, plain: true } => Is::Scalar(resolve(text)),
+                Value::Seq(items) => Is::Seq(Seq::Yaml(items.iter())),
+                Value::Map(entries) => Is::Map(Map {
+                    entries: Entries::Yaml(entries.iter()),
+                    value: None,
+                }),
             },
-            Value::Seq(_) => Unexpected::Seq,
-            Value::Map(_) => Unexpected::Map,
+            De::Json(json) => match json {
+                Json::Null => Is::Scalar(Plain::Null),
+                Json::Bool(b) => Is::Scalar(Plain::Bool(*b)),
+                Json::Number(n) => Is::Scalar(match (n.as_i64(), n.as_u64()) {
+                    (Some(i), _) => Plain::Int(i),
+                    (None, Some(u)) => Plain::UInt(u),
+                    (None, None) => Plain::Float(n.as_f64().unwrap_or(f64::NAN)),
+                }),
+                Json::String(s) => Is::Scalar(Plain::Str(s)),
+                Json::Array(items) => Is::Seq(Seq::Json(items.iter())),
+                Json::Object(fields) => Is::Map(Map {
+                    entries: Entries::Json(fields.iter()),
+                    value: None,
+                }),
+            },
+        }
+    }
+
+    fn is_json(self) -> bool {
+        matches!(self, De::Json(_))
+    }
+
+    fn is_null(self) -> bool {
+        match self {
+            De::Yaml(node) => {
+                matches!(&node.value, Value::Scalar { text, plain: true } if resolve(text) == Plain::Null)
+            }
+            De::Json(json) => json.is_null(),
+        }
+    }
+
+    /// What JSON's reader says of this where `wanted` is wanted.
+    fn json_refuses(self, wanted: &dyn de::Expected) -> Error {
+        let unexpected = match self.is() {
+            Is::Scalar(Plain::Null) => Unexpected::Other("null"),
+            Is::Scalar(Plain::Bool(b)) => Unexpected::Bool(b),
+            Is::Scalar(Plain::Int(i)) => Unexpected::Signed(i),
+            Is::Scalar(Plain::UInt(u)) => Unexpected::Unsigned(u),
+            Is::Scalar(Plain::Float(f)) => Unexpected::Float(f),
+            Is::Scalar(Plain::Str(s)) => Unexpected::Str(s),
+            Is::Seq(_) => Unexpected::Seq,
+            Is::Map(_) => Unexpected::Map,
         };
-        de::Error::invalid_type(unexpected, &wanted)
+        de::Error::invalid_type(unexpected, wanted)
     }
 
     /// A null where something else is wanted, as YAML's reader says it or as serde_json does.
-    fn null(&self, wanted: &dyn de::Expected) -> Error {
-        let null = if self.1 {
-            Unexpected::Other("null")
-        } else {
-            Unexpected::Unit
+    fn null(self, wanted: &dyn de::Expected) -> Error {
+        let null = match self {
+            De::Json(_) => Unexpected::Other("null"),
+            De::Yaml(_) => Unexpected::Unit,
         };
         de::Error::invalid_type(null, wanted)
     }
@@ -117,8 +191,8 @@ impl<'a> De<'a> {
 macro_rules! not_null {
     ($($name:ident($($arg:ident: $ty:ty),*))*) => {$(
         fn $name<V: Visitor<'de>>(self, $($arg: $ty,)* v: V) -> Result<V::Value, Error> {
-            if self.1 && self.is_null() {
-                return at(self.0.pos, Err(self.null(&v)));
+            if self.is_json() && self.is_null() {
+                return Err(self.null(&v));
             }
             self.deserialize_any(v)
         }
@@ -129,32 +203,31 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
-        let result = match &self.0.value {
-            Value::Scalar { text, plain: false } => v.visit_str(text),
-            Value::Scalar { text, plain: true } => match resolve(text) {
-                Plain::Null => v.visit_unit(),
-                Plain::Bool(b) => v.visit_bool(b),
-                Plain::Int(i) => v.visit_i64(i),
-                Plain::UInt(u) => v.visit_u64(u),
-                Plain::Float(f) => v.visit_f64(f),
-                Plain::Str(s) => v.visit_str(s),
+        let result = match self.is() {
+            Is::Scalar(Plain::Null) => v.visit_unit(),
+            Is::Scalar(Plain::Bool(b)) => v.visit_bool(b),
+            Is::Scalar(Plain::Int(i)) => v.visit_i64(i),
+            Is::Scalar(Plain::UInt(u)) => v.visit_u64(u),
+            Is::Scalar(Plain::Float(f)) => v.visit_f64(f),
+            Is::Scalar(Plain::Str(s)) => v.visit_str(s),
+            Is::Seq(mut items) => match v.visit_seq(&mut items) {
+                // (serde_json refuses what its reader left: an array of three read as a pair.)
+                Ok(_) if self.is_json() && items.len() > 0 => Err(items.left_over(self)),
+                read => read,
             },
-            Value::Seq(items) => v.visit_seq(Seq(items.iter(), self.1)),
-            Value::Map(entries) => v.visit_map(Map {
-                iter: entries.iter(),
-                value: None,
-                json: self.1,
-            }),
+            Is::Map(entries) => v.visit_map(entries),
         };
-        at(self.0.pos, result)
+        at(self.pos(), result)
     }
 
     /// A string field takes any scalar's raw text: `1.0`, `no` and `true` stay strings.
     fn deserialize_str<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
-        match &self.0.value {
-            Value::Scalar { .. } if self.is_null() => at(self.0.pos, Err(self.null(&v))),
-            Value::Scalar { plain: true, .. } if self.1 => self.deserialize_any(v),
-            Value::Scalar { text, .. } => at(self.0.pos, v.visit_str(text)),
+        match self {
+            _ if self.is_null() => at(self.pos(), Err(self.null(&v))),
+            De::Yaml(Node {
+                value: Value::Scalar { text, .. },
+                ..
+            }) => at(self.pos(), v.visit_str(text)),
             _ => self.deserialize_any(v),
         }
     }
@@ -189,14 +262,26 @@ impl<'de> de::Deserializer<'de> for De<'_> {
         _: &'static [&'static str],
         v: V,
     ) -> Result<V::Value, Error> {
-        let result = match &self.0.value {
+        // (YAML's name of a variant is its text, whatever it would read as.)
+        let name = match self {
+            De::Yaml(Node {
+                value: Value::Scalar { text, .. },
+                ..
+            }) => Some(text),
+            De::Json(Json::String(text)) => Some(text),
+            _ => None,
+        };
+        let result = match (name, self.is()) {
+            (Some(name), _) => v.visit_enum(name.as_str().into_deserializer()),
             // (As serde_json says it.)
-            Value::Scalar { plain: true, .. } if self.1 => Err(self.json_refuses("string or map")),
-            Value::Scalar { text, .. } => v.visit_enum(text.as_str().into_deserializer()),
-            Value::Map(entries) if entries.len() == 1 => v.visit_enum(Variant(&entries[0].0, &entries[0].1, self.1)),
+            (None, Is::Scalar(_)) => Err(self.json_refuses(&"string or map")),
+            (None, Is::Map(mut map)) if map.entries.len() == 1 => {
+                let (name, value) = map.entries.next().expect("it has one");
+                v.visit_enum(Variant(name, value))
+            }
             _ => Err(de::Error::custom("expected a variant name or a map with a single key")),
         };
-        at(self.0.pos, result)
+        at(self.pos(), result)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
@@ -215,51 +300,171 @@ impl<'de> de::Deserializer<'de> for De<'_> {
     serde::forward_to_deserialize_any! { unit unit_struct }
 }
 
-struct Seq<'a>(std::slice::Iter<'a, Node>, bool);
+enum Seq<'a> {
+    Yaml(std::slice::Iter<'a, Node>),
+    Json(std::slice::Iter<'a, Json>),
+}
 
-impl<'de> de::SeqAccess<'de> for Seq<'_> {
+impl Seq<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Seq::Yaml(items) => items.len(),
+            Seq::Json(items) => items.len(),
+        }
+    }
+
+    fn left_over(&self, whole: De) -> Error {
+        let all = match whole {
+            De::Json(Json::Array(items)) => items.len(),
+            _ => self.len(),
+        };
+        de::Error::invalid_length(all, &"fewer elements in array")
+    }
+}
+
+impl<'de> de::SeqAccess<'de> for &mut Seq<'_> {
     type Error = Error;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
-        self.0
-            .next()
-            .map(|node| at(node.pos, seed.deserialize(De(node, self.1))))
-            .transpose()
+        let item = match self {
+            Seq::Yaml(items) => items.next().map(De::Yaml),
+            Seq::Json(items) => items.next().map(De::Json),
+        };
+        item.map(|item| at(item.pos(), seed.deserialize(item))).transpose()
+    }
+}
+
+/// A key: its text, and where it stands.
+struct Name<'a>(&'a str, Option<Pos>);
+
+enum Entries<'a> {
+    Yaml(std::slice::Iter<'a, (Key, Node)>),
+    Json(serde_json::map::Iter<'a>),
+}
+
+impl<'a> Entries<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Entries::Yaml(entries) => entries.len(),
+            Entries::Json(entries) => entries.len(),
+        }
+    }
+
+    fn next(&mut self) -> Option<(Name<'a>, De<'a>)> {
+        Some(match self {
+            Entries::Yaml(entries) => {
+                let (key, value) = entries.next()?;
+                (Name(&key.name, Some(key.pos)), De::Yaml(value))
+            }
+            Entries::Json(entries) => {
+                let (key, value) = entries.next()?;
+                (Name(key, None), De::Json(value))
+            }
+        })
     }
 }
 
 struct Map<'a> {
-    iter: std::slice::Iter<'a, (Key, Node)>,
-    value: Option<&'a Node>,
-    json: bool,
+    entries: Entries<'a>,
+    value: Option<De<'a>>,
+}
+
+impl<'a> Map<'a> {
+    /// The next key, with its value kept for [`Map::value`].
+    fn key(&mut self) -> Option<Name<'a>> {
+        let (key, value) = self.entries.next()?;
+        self.value = Some(value);
+        Some(key)
+    }
+
+    fn value(&mut self) -> De<'a> {
+        self.value.take().expect("next_value before next_key")
+    }
 }
 
 impl<'de> de::MapAccess<'de> for Map<'_> {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
-        let Some((key, value)) = self.iter.next() else {
+        let Some(Name(name, pos)) = self.key() else {
             return Ok(None);
         };
-        self.value = Some(value);
-        at(key.pos, seed.deserialize(key.name.as_str().into_deserializer())).map(Some)
+        at(pos, seed.deserialize(name.into_deserializer())).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
-        let node = self.value.take().expect("next_value before next_key");
-        at(node.pos, seed.deserialize(De(node, self.json)))
+        let value = self.value();
+        at(value.pos(), seed.deserialize(value))
     }
 }
 
-struct Variant<'a>(&'a Key, &'a Node, bool);
+/// [`Doc::apart`]'s document: a mapping whose one field goes to `read`.
+struct Apart<'a, 'r> {
+    doc: De<'a>,
+    name: &'static str,
+    read: &'r mut dyn FnMut(Field) -> Result<(), Error>,
+}
+
+impl<'de> de::Deserializer<'de> for Apart<'_, '_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Error> {
+        let result = match self.doc.is() {
+            Is::Map(map) => v.visit_map(ApartMap {
+                map,
+                here: false,
+                of: self.name,
+                read: self.read,
+            }),
+            _ => Err(self.doc.json_refuses(&v)),
+        };
+        at(self.doc.pos(), result)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+        unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct ApartMap<'a, 'r> {
+    map: Map<'a>,
+    /// The key just read is the field's.
+    here: bool,
+    of: &'static str,
+    read: &'r mut dyn FnMut(Field) -> Result<(), Error>,
+}
+
+impl<'de> de::MapAccess<'de> for ApartMap<'_, '_> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Error> {
+        let Some(Name(name, pos)) = self.map.key() else {
+            return Ok(None);
+        };
+        self.here = name == self.of;
+        at(pos, seed.deserialize(name.into_deserializer())).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Error> {
+        let value = self.map.value();
+        if self.here {
+            at(value.pos(), (self.read)(Field(value)))?;
+            return seed.deserialize(().into_deserializer());
+        }
+        at(value.pos(), seed.deserialize(value))
+    }
+}
+
+struct Variant<'a>(Name<'a>, De<'a>);
 
 impl<'de, 'a> de::EnumAccess<'de> for Variant<'a> {
     type Error = Error;
     type Variant = De<'a>;
 
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, De<'a>), Error> {
-        let name = at(self.0.pos, seed.deserialize(self.0.name.as_str().into_deserializer()))?;
-        Ok((name, De(self.1, self.2)))
+        let Name(name, pos) = self.0;
+        Ok((at(pos, seed.deserialize(name.into_deserializer()))?, self.1))
     }
 }
 
@@ -267,7 +472,11 @@ impl<'de> de::VariantAccess<'de> for De<'_> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<(), Error> {
-        Ok(())
+        // (serde_json reads the value as a `()`: `{"plain": 5}` is no way to say `plain`.)
+        match self.is_json() && !self.is_null() {
+            true => Err(self.json_refuses(&"unit")),
+            false => Ok(()),
+        }
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Error> {
@@ -275,15 +484,15 @@ impl<'de> de::VariantAccess<'de> for De<'_> {
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, _: usize, v: V) -> Result<V::Value, Error> {
-        if self.1 && !matches!(self.0.value, Value::Seq(_)) {
-            return at(self.0.pos, Err(self.json_refuses("tuple variant")));
+        if self.is_json() && !matches!(self.is(), Is::Seq(_)) {
+            return Err(self.json_refuses(&"tuple variant"));
         }
         de::Deserializer::deserialize_any(self, v)
     }
 
     fn struct_variant<V: Visitor<'de>>(self, _: &'static [&'static str], v: V) -> Result<V::Value, Error> {
-        if self.1 && !matches!(self.0.value, Value::Map(_)) {
-            return at(self.0.pos, Err(self.json_refuses("struct variant")));
+        if self.is_json() && !matches!(self.is(), Is::Map(_)) {
+            return Err(self.json_refuses(&"struct variant"));
         }
         de::Deserializer::deserialize_any(self, v)
     }

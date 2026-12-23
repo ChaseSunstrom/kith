@@ -161,13 +161,13 @@ fn absent_spec_matches_empty_map_for_every_kind() {
     for info in KINDS {
         let name = info.kind;
         let mut doc = json!({"apiVersion": API_VERSION, "kind": name, "metadata": {"name": "web"}});
-        let absent = (info.from_json)(doc.clone());
+        let absent = info.read_json(&doc);
         doc["spec"] = Value::Null;
-        assert_eq!((info.from_json)(doc.clone()), absent, "{name} with null spec");
+        assert_eq!(info.read_json(&doc), absent, "{name} with null spec");
         doc["spec"] = json!({});
         // A missing spec is read after the envelope, so a missing field in that
         // implicit map is reported against the root with the 'spec: ' prefix.
-        let empty = (info.from_json)(doc).map_err(|msg| {
+        let empty = info.read_json(&doc).map_err(|msg| {
             if msg.starts_with("missing field") {
                 format!("spec: {msg}")
             } else {

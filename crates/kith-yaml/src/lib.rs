@@ -19,7 +19,7 @@ mod de;
 mod emit;
 mod parse;
 
-pub use de::{from_json, from_node, from_str};
+pub use de::{Doc, Field, from_json, from_node, from_str};
 pub use emit::{escape_controls, to_string};
 pub use parse::{Key, Node, Value, parse};
 
