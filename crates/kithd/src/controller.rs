@@ -4896,7 +4896,7 @@ mod tests {
             refused: BTreeSet::new(),
             stuck: BTreeMap::new(),
             left: BTreeMap::new(),
-            runtime: std::sync::Arc::new(Runtime::new(dir).unwrap()),
+            runtime: std::sync::Arc::new(kith_runtime::Runtime::new(dir).unwrap().into()),
             logs: shared.logs.clone(),
             log_cap: 1 << 20,
             slots: BTreeMap::new(),
