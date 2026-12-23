@@ -265,7 +265,9 @@ pub(crate) fn may_apply(shared: &Shared, caller: &Caller, resources: &[Resource]
     allowed(shared, caller, |store| takes(store, resources))
 }
 
-/// What `resources` reach into besides themselves.
+/// What `resources` reach into besides themselves. (A spec that cannot be read asks for nothing here, and
+/// must go on so: each member asks this again of a signed entry it applies ([`refused`]), and all are to
+/// decide alike. No such spec gets to the log: [`admissible`] and the last step before it refuse it.)
 fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     // A claim that says `provision` has a Volume made for it on a node: whoever writes
     // one must be allowed to write a Volume there.
@@ -287,20 +289,24 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     let logins = resources
         .iter()
         .filter(|resource| ["Repository", "Source"].contains(&resource.kind.as_str()))
-        .map(|resource| resource.spec["credentials"].clone())
-        .filter(|named| !named.is_null())
-        .map(|named| {
-            // (One that cannot be read may name any Secret.)
-            let login = kith_yaml::from_value::<kith_api::kinds::RegistryCredentials>(&named).ok();
-            let (namespace, secret) = login.map(|login| (login.namespace, login.secret)).unzip();
-            (Verb::Get, "Secret".to_string(), namespace, secret)
+        .filter_map(|resource| {
+            let named = resource.spec["credentials"].clone();
+            kith_yaml::from_value::<kith_api::kinds::RegistryCredentials>(&named).ok()
+        })
+        .map(|login| {
+            (
+                Verb::Get,
+                "Secret".to_string(),
+                Some(login.namespace),
+                Some(login.secret),
+            )
         });
     made.chain(reached(&written)).chain(loose).chain(logins).collect()
 }
 
 /// Whether applying `resource` sets a container's seccomp unconfined, or names calls its filter
 /// allows: the same test the node's `unconfined` key is asked ([`crate::policy::needs`]). A
-/// CronJob's is the template of the Job it makes. A template that cannot be read may: it takes the right.
+/// CronJob's is the template of the Job it makes.
 fn unconfined(resource: &Resource) -> bool {
     let template = match resource.kind.as_str() {
         "CronJob" => kith_yaml::from_value::<CronJobSpec>(&resource.spec)
@@ -309,9 +315,9 @@ fn unconfined(resource: &Resource) -> bool {
         "Workload" | "Job" | "NodeWorkload" => crate::controller::template_of(resource)
             .ok()
             .map(|(template, _)| template),
-        _ => return false,
+        _ => None,
     };
-    template.is_none_or(|template| crate::policy::needs(&template, false, false).contains(&"unconfined"))
+    template.is_some_and(|template| crate::policy::needs(&template, false, false).contains(&"unconfined"))
 }
 
 /// What resources known by kind and namespace alone reach into besides themselves.
@@ -688,6 +694,9 @@ pub(crate) fn admissible(
     prefix: Option<std::net::Ipv6Addr>,
 ) -> Result<(), String> {
     kith_store::fields::known(store, resources)?;
+    // (Before the rules below, and what `submitted_by_node` and `beyond` asked: each reads the spec, and has
+    // nothing to say of one it cannot read.)
+    resources.iter().try_for_each(Resource::read_one_way)?;
     crate::blobs::references_kept(store, resources)?;
     crate::exits::admitted(store, resources)?;
     crate::ingress::lan_admitted(store, resources)?;
@@ -2929,6 +2938,47 @@ spec: {}
         };
         assert!(shared.submit(command).await.is_err());
         assert_eq!(shared.raft.metrics().borrow().last_log_index, before);
+    }
+
+    /// What decides an entry where it is applied decides as every older build does, though it cannot read
+    /// the spec: a member that refused here what the others take would have a store of its own. (Such an
+    /// entry may be in the log, put there by an older leader.)
+    #[test]
+    fn a_spec_read_two_ways_is_decided_at_apply_as_it_ever_was() {
+        let roles = "apiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: bob}\nspec: {}\n---\n\
+                     apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: work}\n\
+                     spec: {rules: [{kinds: [Workload, Source], verbs: [apply]}]}\n---\n\
+                     apiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: bob-work}\nspec: {role: work, subjects: [bob]}\n";
+        let mut store = Store::default();
+        for resource in kith_api::Resource::from_source(roles).unwrap() {
+            store.apply(resource.unwrap()).unwrap();
+        }
+        let bob = Caller::Identity("bob".into());
+        let sent = |kind: &str, spec: serde_json::Value| -> Resource {
+            serde_json::from_value(serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                "metadata": { "name": "sent", "namespace": "default" }, "spec": spec }))
+            .unwrap()
+        };
+        let container = serde_json::json!({ "name": "a", "image": "x", "seccomp": { "unconfined": true },
+            "ports": [{ "port": 80, "protocol": { "tcp": 1 } }] });
+        for odd in [
+            sent(
+                "Workload",
+                serde_json::json!({ "template": { "containers": [container] } }),
+            ),
+            sent(
+                "Source",
+                serde_json::json!({ "git": { "url": "https://example.org/a.git" }, "credentials": ["shop"] }),
+            ),
+        ] {
+            assert!(odd.read_one_way().is_err(), "it is refused before the log");
+            odd.submitted_by_node().unwrap();
+            let command = Command::Apply {
+                resources: vec![odd],
+                at: 1,
+            };
+            assert_eq!(refused(&store, &bob, &command), None);
+        }
     }
 
     /// Whoever applies a Release or a Source is written down on it by the server, whatever

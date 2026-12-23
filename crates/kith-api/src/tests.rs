@@ -946,9 +946,9 @@ fn replica_name_limit() {
 }
 
 /// What `validated` reads and another reader of the same text would not, or would read as something
-/// else: refused when submitted, in every kind. (`validated` takes it: the log may hold it.)
+/// else: refused before the log, in every kind. (`validated` takes it: the log may hold it.)
 #[test]
-fn a_spec_that_can_be_read_two_ways_is_refused_when_submitted() {
+fn a_spec_that_can_be_read_two_ways_is_told_from_one_that_cannot() {
     let sent = |kind: &str, spec: Value| -> Resource {
         serde_json::from_value(
             json!({ "apiVersion": API_VERSION, "kind": kind, "metadata": { "name": "sent" }, "spec": spec }),
@@ -974,19 +974,15 @@ fn a_spec_that_can_be_read_two_ways_is_refused_when_submitted() {
         ),
     ] {
         let resource = sent(kind, spec);
-        if resource.submitted_by_node().is_ok() {
+        if resource.read_one_way().is_ok() {
             taken.push(format!("{kind}: {}", resource.spec));
         }
     }
     assert!(taken.is_empty(), "submitted:\n{}", taken.join("\n"));
-    sent("Workload", workload(json!("rolling")))
-        .submitted_by_node()
-        .unwrap();
-    sent("NetworkPolicy", policy(json!("allow")))
-        .submitted_by_node()
-        .unwrap();
+    sent("Workload", workload(json!("rolling"))).read_one_way().unwrap();
+    sent("NetworkPolicy", policy(json!("allow"))).read_one_way().unwrap();
     // A spec that is left out reads as an empty one, here as there.
-    sent("Namespace", Value::Null).submitted_by_node().unwrap();
+    sent("Namespace", Value::Null).read_one_way().unwrap();
 }
 
 /// Every resource of kith's examples, as the CLI sends it (read from its file, then as JSON) and as
@@ -1014,11 +1010,11 @@ fn the_examples_can_be_submitted_as_they_are_sent() {
             };
             for resource in read.into_iter().flatten() {
                 let sent: Resource = serde_json::from_slice(&serde_json::to_vec(&resource).unwrap()).unwrap();
-                sent.submitted_by_node()
+                sent.read_one_way()
                     .unwrap_or_else(|e| panic!("{} {}: {e}", path.display(), sent.key()));
                 let again = sent.validated().unwrap();
                 again
-                    .submitted_by_node()
+                    .read_one_way()
                     .unwrap_or_else(|e| panic!("{} {}: {e}", path.display(), again.key()));
                 seen += 1;
             }

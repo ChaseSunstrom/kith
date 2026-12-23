@@ -635,9 +635,10 @@ impl Resource {
     /// it is in the log is asked of the spec as it was sent, by readers that differ: one compares a name,
     /// another reads the whole type. The store's own reader takes more than they do and must go on so,
     /// for the log may hold it. So a spec that they could take for different things is not put there:
-    /// this is asked by kithd of every new submission ([`Resource::submitted_by_node`]) and of every
-    /// entry before it is proposed, and never when one is applied. (Nor by the CLI: it may be older than
-    /// the cluster and hand back a field it does not know.)
+    /// kithd asks this of every write before it is in the log, and never of an entry it applies. It is no
+    /// part of `submitted` nor of `submitted_by_node`: the first is the CLI's too, which may be older than
+    /// the cluster and hand back a field it does not know, and the second is asked again of each signed
+    /// entry where it is applied, where a member that refused more than the others would part from them.
     pub fn read_one_way(&self) -> Result<(), String> {
         let Some(info) = KINDS.iter().find(|info| info.kind == self.kind) else {
             return Ok(());
@@ -732,10 +733,8 @@ impl Resource {
     /// which asks it, and a local store enforces no policy; the CLI binaries (kith-remote's size is
     /// held to a budget) do not link the cidr parser for it.
     pub fn submitted_by_node(&self) -> Result<(), String> {
-        // (First: each rule here and in `submitted` reads the spec, and has nothing to say of one it cannot
-        // read. None gets that far.)
-        self.read_one_way()?;
         self.submitted()?;
+        // (A spec that cannot be read is `read_one_way`'s to refuse, before the log, not this.)
         match self.kind.as_str() {
             "NetworkPolicy" => {
                 if let Ok(spec) = kith_yaml::from_value::<kinds::NetworkPolicySpec>(&self.spec) {

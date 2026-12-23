@@ -756,7 +756,7 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   Unconfined: no Role bound to it allows that`). A CronJob's Job template counts, and so does a
   Release or Source that renders one. A spec that the checks and the store could read as two
   things (`protocol: {tcp: 1}`, a list longer than its type) is refused before the log, whoever
-  sends it. Until every node is updated, a leader of an older kith can still log one, and then
+  sends it. (Not where the log is applied: there every member decides as the others do.) Until every node is updated, a leader of an older kith can still log one, and then
   the right may not have been asked (T-1851). A Workload already stored keeps running; only its
   next apply needs the right. Do not give them to someone you would not give a shell on
   the node.
