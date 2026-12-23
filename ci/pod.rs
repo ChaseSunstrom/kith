@@ -49,6 +49,7 @@
 //!   pod kill N SECONDS [NAME]  run on a node (an exec unit): N times, SECONDS apart, kill
 //!                              (SIGKILL) the process named kithd (or NAME) that is not
 //!                              process 1, saying each pid; `hang` for `kill`: SIGSTOP
+//!   pod once FILE ...          the rest of the line, the first time only: FILE, which it makes, is there then
 //!   pod plant PATH TARGET      run on a node started with --split: what a serving part of kithd's
 //!                              that was taken could do before it ends itself: PATH moved away
 //!                              and a link to TARGET put there, both the user 4100's, and the
@@ -556,7 +557,15 @@ fn quota(step: &str, held: &mut Vec<std::fs::File>) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // (`once FILE ...`: what follows, the first time only.)
+    if args.get(1) == Some(&"once") && args.len() > 3 {
+        if let Err(why) = std::fs::OpenOptions::new().write(true).create_new(true).open(args[2]) {
+            println!("once: not again: {why}");
+            return;
+        }
+        args.drain(1..3);
+    }
     match &args[1..] {
         ["serve", keeps @ ..] if keeps.len() < 2 => {
             std::fs::write("/made-here", "a pod's root takes a file").expect("a file in the root");
