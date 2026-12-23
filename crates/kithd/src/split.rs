@@ -1108,7 +1108,7 @@ enum Woke {
 /// request of its is still being done.
 const JOINED: Duration = Duration::from_secs(90);
 /// Where the ends of serving parts are counted ([`rest`]).
-pub const ENDS: &str = "/run/kith/serving-ends";
+pub const COUNTED: &str = "/run/kith/serving-ends";
 
 /// The serving part that hears what happens now, if there is one, and what is woken where it does not.
 type Hearing = Arc<Mutex<Option<(UnixDatagram, Arc<tokio::sync::Notify>)>>>;
@@ -1267,7 +1267,7 @@ fn one_by_one(
             return Ok(Over::Failed(why));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let wait = rest(Path::new(ENDS), now.unwrap_or_default());
+        let wait = rest(Path::new(COUNTED), now.unwrap_or_default());
         eprintln!(
             "kithd: {why}: what runs goes on, and it is started again in {} s",
             wait.as_secs()

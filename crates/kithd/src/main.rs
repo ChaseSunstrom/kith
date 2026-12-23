@@ -1534,7 +1534,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
 /// from here only where kithd is told to stop meanwhile, and then what it is `holding` is ended first.
 fn again_later(why: &str, rt: &tokio::runtime::Runtime, holding: Option<&root_part::Holding>) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let count = std::path::Path::new(split::ENDS);
+    let count = std::path::Path::new(split::COUNTED);
     // (On trial, none: a system whose serving part cannot run is not to be found good for the
     // time its root part waits.)
     let wait = match os::on_trial() {
