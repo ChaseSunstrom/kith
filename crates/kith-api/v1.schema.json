@@ -2811,16 +2811,6 @@
         "schema": {
           "description": "JSON Schema of the new kind's `spec`."
         },
-        "statusSchema": {
-          "description": "JSON Schema of the `status` its controller answers: an answer that does not fit is not\ncarried out."
-        },
-        "versions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/KindVersion"
-          },
-          "description": "Other versions its resources may be of, side by side with `version`: each says which it\nis in its `apiVersion` and is held to that one's schema. Nothing is converted."
-        },
         "columns": {
           "type": "array",
           "items": {
@@ -2848,6 +2838,16 @@
             }
           ],
           "description": "Run by kithd before a resource of the kind is written: lets it be, changes\nit or refuses it."
+        },
+        "statusSchema": {
+          "description": "JSON Schema of the `status` its controller answers: an answer that does not fit is not\ncarried out."
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KindVersion"
+          },
+          "description": "Other versions its resources may be of, side by side with `version`: each says which it\nis in its `apiVersion` and is held to that one's schema. Nothing is converted."
         }
       },
       "required": [

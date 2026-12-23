@@ -1177,7 +1177,15 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     to access in a snapshot against the admin keys it already trusts. Format 7 keeps
     signed access requests in replica snapshots, including the body of a mixed apply.
     The admin must sign the complete voter list in `Cluster.spec.voters` before it
-    changes. At format 7 with required signing, access changes need an admin
+    changes. **A control node that was taken can still stop the cluster for good**, by telling
+    two others, as their leader, that different entries are committed. Raft has no defence
+    against that. The way back is each voter's own copy of the store from one time, put back by
+    hand, which kith OS has no way to do yet: there, set the machines up anew. What it cannot do is use up Raft's terms with one message, after which no
+    election or no commit could follow: a node takes no term above a ceiling that rises with the
+    time, and no log position of a later term than its sender's. All voters need a kithd that
+    has this, and clocks that are about right; a taken leader can set the clock of a kith OS
+    node far ahead. While it is connected it can also disturb elections: shut the machine out.
+    At format 7 with required signing, access changes need an admin
     signature and an Identity certificate request must include its public key.
     A returning machine cannot tell from a snapshot or the log alone whether
     it missed a revocation or Node deletion. With required signing it asks its
