@@ -2848,6 +2848,9 @@ fn public_key_checked(key: &str) -> Result<(), String> {
     if base64_value(bytes[42]).is_some_and(|last| last & 0b11 != 0) {
         return Err("publicKey: its last character has a bit set past the 32nd byte".into());
     }
+    if bytes[..43].iter().all(|&b| b == b'A') {
+        return Err("publicKey: all zeros, which is nobody's key".into());
+    }
     Ok(())
 }
 
@@ -2871,6 +2874,13 @@ fn taken_range(net: &str) -> Option<String> {
     })
 }
 
+/// Whether `at` can be one machine's address: not the unspecified one, nor a multicast group (nor one of
+/// those written as IPv6).
+pub fn one_machine(at: std::net::IpAddr) -> bool {
+    let at = at.to_canonical();
+    !at.is_unspecified() && !at.is_multicast()
+}
+
 impl Spec for AccessLevelSpec {
     fn check(&self) -> Result<(), String> {
         for net in &self.networks {
@@ -2888,10 +2898,12 @@ impl Spec for AccessLevelSpec {
                 return Err(format!("services: `{service}` is not namespace/name or `*`"));
             }
         }
-        if let Some(dns) = &self.dns
-            && dns.parse::<std::net::IpAddr>().is_err()
-        {
-            return Err(format!("dns: `{dns}` is not an IP address"));
+        if let Some(dns) = &self.dns {
+            match dns.parse() {
+                Ok(at) if one_machine(at) => {}
+                Ok(_) => return Err(format!("dns: `{dns}` is not the address of one machine to ask")),
+                Err(_) => return Err(format!("dns: `{dns}` is not an IP address")),
+            }
         }
         // (The internet is by the home's connection or by one Exit, and a peer that sends
         // everything here needs a resolver.)

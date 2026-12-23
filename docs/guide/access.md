@@ -298,6 +298,12 @@ What bounds a peer is on the node that ends its tunnel, in the kernel's own tabl
 - Its address is its own: WireGuard drops a packet whose source is another's.
 - **A level narrowed, or a peer deleted, holds within 5 seconds**, a connection it has open
   included: no rule lets a reply through on the strength of the connection alone.
+- **While kithd starts again, no phone gets in.** On a node started with `--split`, when the process that
+  serves the network ends or hangs (40 seconds without a word), every phone comes off the device, so one you
+  deleted meanwhile is not left in. The WireGuard app still says it is connected, and nothing answers. It
+  works again by itself, usually within seconds of kithd's start; nothing has to be done on the phone.
+- **One phone or level that is wrong costs only itself.** It is left out and the Node's status says why
+  (`peopleNotes`); everybody else stays.
 - **A node cut off from the cluster serves no phone.** When it has not had a quorum acknowledge
   it (as the leader), or it has not heard its leader and a majority of the nodes (as a follower),
   for 10 seconds, its phones' peers come off the device until it hears again, so a phone deleted

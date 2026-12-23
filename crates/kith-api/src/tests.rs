@@ -2880,6 +2880,20 @@ fn an_access_level_is_checked() {
         ("{ services: ['media/*'] }", "services: `media/*` is not namespace/name"),
         ("{ dns: example.org }", "dns: `example.org` is not an IP address"),
         ("{ dns: '192.0.2.0/24' }", "dns: `192.0.2.0/24` is not an IP address"),
+        ("{ dns: 0.0.0.0 }", "dns: `0.0.0.0` is not the address of one machine"),
+        ("{ dns: '::' }", "dns: `::` is not the address of one machine"),
+        (
+            "{ dns: 224.0.0.251 }",
+            "dns: `224.0.0.251` is not the address of one machine",
+        ),
+        (
+            "{ dns: 'ff02::fb' }",
+            "dns: `ff02::fb` is not the address of one machine",
+        ),
+        (
+            "{ dns: '::ffff:0.0.0.0' }",
+            "dns: `::ffff:0.0.0.0` is not the address of one machine",
+        ),
         (
             "{ dns: 192.0.2.53, internet: true, exit: nl-1 }",
             "internet and exit: not both",
@@ -2908,7 +2922,8 @@ fn a_remote_peer_is_checked() {
     assert!(!kind("RemotePeer").unwrap().namespaced);
     let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     let peer = |key: &str| format!("{{ node: n1, level: family, publicKey: '{key}' }}");
-    for key in [zeros, "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="] {
+    let one = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for key in [one, "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="] {
         read(&peer(key)).unwrap_or_else(|e| panic!("{key}: {e}"));
     }
     let stars = format!("{}*=", "A".repeat(42));
@@ -2928,6 +2943,7 @@ fn a_remote_peer_is_checked() {
         (peer(&"A".repeat(44)), "not 32 bytes of base64"),
         (peer(&format!("{}==", "A".repeat(42))), "not 32 bytes of base64"),
         (peer(&stars), "a character that is not in base64"),
+        (peer(zeros), "all zeros, which is nobody's key"),
         (peer(&bits), "a bit set past the 32nd byte"),
         (
             "{ node: n1, level: family, publicKey: 'AAAA', key: x }".to_string(),

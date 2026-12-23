@@ -1371,6 +1371,7 @@ fn people_config(args: &Args) -> levels::Config {
         networks: args.people_networks.clone(),
         api: args.listen.map_or(7443, |at| at.port()),
         pods: args.pod_range.network(),
+        own: None,
     }
 }
 
@@ -1510,6 +1511,12 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         rest,
     };
     let over = split::attend(running, holding, told, tell, &rt, opened.early);
+    // (However it ended, an error too, and before any wait: nobody says now who was put out meanwhile. The
+    // next start lets in who still may.)
+    if args.people.is_some() {
+        people::take_away();
+        eprintln!("kithd: people: nobody is let in until both parts run again");
+    }
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
         split::Over::Well => Ok(()),

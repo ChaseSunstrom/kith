@@ -1297,6 +1297,9 @@ fn watch(holding: &Holding, ended: &(Mutex<bool>, Condvar), tell: &std::sync::mp
             kith_runtime::reap_orphans(&mains);
         }
         drop(still);
+        if let Some(people) = &holding.rest.people {
+            people.lock().unwrap_or_else(|e| e.into_inner()).lapse();
+        }
         if guarded.elapsed() >= GUARD {
             guarded = Instant::now();
             holding.pods.lock().expect("nothing panics holding the pods").guard();

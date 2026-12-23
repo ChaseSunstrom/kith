@@ -344,7 +344,7 @@ pub(crate) fn up_with(
     })();
     match made {
         Ok(found) => {
-            crate::levels::DEVICE_UP.store(true, std::sync::atomic::Ordering::Release);
+            is_up(found.public_key);
             Ok(found.public_key)
         }
         Err(e) => {
@@ -407,8 +407,14 @@ fn left_is_said(error: &std::io::Error) -> bool {
 fn ask_up(cluster: &crate::cluster::Cluster, people64: Ipv6Addr) -> std::io::Result<kith_mesh::Key> {
     let (mesh, name) = (crate::mesh::prefix(&cluster.me.ca), cluster.me.name.clone());
     let key = crate::root_part::more::people_up(mesh, people64, name).map_err(std::io::Error::other)?;
-    crate::levels::DEVICE_UP.store(true, std::sync::atomic::Ordering::Release);
+    is_up(key);
     Ok(key)
+}
+
+/// The device is up with this public key: the passes of `levels` begin.
+fn is_up(key: kith_mesh::Key) {
+    *crate::levels::OWN_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+    crate::levels::DEVICE_UP.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// What an earlier start left of the people's device, taken away.

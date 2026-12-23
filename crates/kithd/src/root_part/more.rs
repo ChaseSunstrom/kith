@@ -17,6 +17,8 @@ const MOST_FILES: u64 = 8 << 20;
 const MOST_NAMES: usize = 8192;
 /// The most a job to render is (a package and its values), as JSON.
 const MOST_JOB: u64 = 64 << 20;
+/// The most the people of a node are, as JSON: as many as its range has addresses, and their levels.
+const MOST_PEOPLE: u64 = 64 << 20;
 /// The most programs entered with at once (each a process and a thread of root's): far more than a node's
 /// probes and shells come to.
 const MOST_ENTERED: usize = 1024;
@@ -611,9 +613,8 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         }
         More::People => {
             let part = rest.people.as_ref().ok_or("this node was started without --people")?;
-            let asked: crate::levels::Asked = read_whole(files.remove(0), MOST_FILES)?;
-            let mesh_key = device(|device| device.public_key()).ok();
-            let notes = part.lock().unwrap_or_else(|e| e.into_inner()).pass(asked, mesh_key)?;
+            let asked: crate::levels::Asked = read_whole(files.remove(0), MOST_PEOPLE)?;
+            let notes = part.lock().unwrap_or_else(|e| e.into_inner()).pass(asked)?;
             Ok((Said::Notes(notes), Vec::new()))
         }
         More::PeopleGone => {
