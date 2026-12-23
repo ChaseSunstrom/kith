@@ -1153,7 +1153,7 @@ pub fn attend(
     over
 }
 
-/// The serving parts of [`attend`], one after the other.
+/// The serving parts of [`attend`], and what is heard for as long as there are any.
 fn lives(
     first: Running,
     again: &mut dyn FnMut() -> Result<Running, String>,
@@ -1198,9 +1198,32 @@ fn lives(
             Ok::<_, std::io::Error>(Signals { term, int, children })
         })
         .map_err(|e| e.to_string())?;
+    let mut next = |running, signals: &mut Signals| life(running, holding, &hearing, &ended, &tell, rt, signals);
+    let over = one_by_one(first, again, holding, &mut next, rt, &mut signals);
+    // (Told to stop while the next was being started, or in any other moment nobody looked: whoever waits
+    // after this hears of it no more.)
+    if !matches!(over, Ok(Over::Well)) && rt.block_on(stopped_meanwhile(&mut signals, Duration::ZERO)) {
+        holding.end_all();
+        return Ok(Over::Well);
+    }
+    over
+}
+
+/// How a serving part ended, and the threads that did what it asked.
+type Ended = Result<(Over, Vec<std::thread::JoinHandle<()>>), String>;
+
+/// One serving part after the other, each lived by `life`.
+fn one_by_one(
+    first: Running,
+    again: &mut dyn FnMut() -> Result<Running, String>,
+    holding: &Holding,
+    life: &mut dyn FnMut(Running, &mut Signals) -> Ended,
+    rt: &tokio::runtime::Runtime,
+    signals: &mut Signals,
+) -> Result<Over, String> {
     let mut running = first;
     loop {
-        let (over, lanes) = life(running, holding, &hearing, &ended, &tell, rt, &mut signals)?;
+        let (over, lanes) = life(running, signals)?;
         let Over::Failed(why) = over else { return Ok(over) };
         // (Nobody says now who was put out: nobody is let in until the next one does.)
         if let Some(people) = &holding.rest.people {
@@ -1222,10 +1245,16 @@ fn lives(
         if let Some(why) = unfit() {
             return Ok(Over::Failed(why));
         }
-        let mut stop = || rt.block_on(stopped_meanwhile(&mut signals, Duration::from_millis(5)));
-        match joined(lanes, JOINED, &mut stop) {
+        let mut stop = || rt.block_on(stopped_meanwhile(signals, Duration::from_millis(5)));
+        match joined(&lanes, JOINED, &mut stop) {
             Joined::All => {}
             Joined::Stopped => {
+                // (A moment for a unit that is just being made: it is ended with the others.)
+                let mut moment = || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    false
+                };
+                joined(&lanes, Duration::from_secs(5), &mut moment);
                 holding.end_all();
                 return Ok(Over::Well);
             }
@@ -1245,7 +1274,7 @@ fn lives(
             "kithd: {why}: what runs goes on, and it is started again in {} s",
             wait.as_secs()
         );
-        if rt.block_on(stopped_meanwhile(&mut signals, wait)) {
+        if rt.block_on(stopped_meanwhile(signals, wait)) {
             holding.end_all();
             return Ok(Over::Well);
         }
@@ -1270,7 +1299,7 @@ enum Joined {
 
 /// Waits until all `lanes` have ended, at most `limit`, or `stop`, which takes a moment and says whether kithd
 /// is told to.
-fn joined(lanes: Vec<std::thread::JoinHandle<()>>, limit: Duration, stop: &mut dyn FnMut() -> bool) -> Joined {
+fn joined(lanes: &[std::thread::JoinHandle<()>], limit: Duration, stop: &mut dyn FnMut() -> bool) -> Joined {
     let until = Instant::now() + limit;
     while lanes.iter().any(|lane| !lane.is_finished()) {
         if stop() {
@@ -1324,7 +1353,7 @@ fn life(
     tell: &std::sync::mpsc::Sender<Event>,
     rt: &tokio::runtime::Runtime,
     signals: &mut Signals,
-) -> Result<(Over, Vec<std::thread::JoinHandle<()>>), String> {
+) -> Ended {
     let Running {
         mut child,
         _awaited,
@@ -2483,17 +2512,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             false
         };
-        assert_eq!(
-            joined(vec![slow(), slow()], Duration::from_secs(30), &mut on),
-            Joined::All
-        );
+        assert_eq!(joined(&[slow(), slow()], Duration::from_secs(30), &mut on), Joined::All);
         let stuck = std::thread::spawn(move || drop(wait.recv()));
         assert_eq!(
-            joined(vec![slow(), stuck], Duration::from_millis(60), &mut on),
+            joined(&[slow(), stuck], Duration::from_millis(60), &mut on),
             Joined::Late
         );
         assert_eq!(
-            joined(vec![slow()], Duration::from_secs(30), &mut || true),
+            joined(&[slow()], Duration::from_secs(30), &mut || true),
             Joined::Stopped
         );
         drop(go);
@@ -2525,7 +2551,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             false
         };
-        assert_eq!(joined(lanes, Duration::from_secs(10), &mut on), Joined::All);
+        assert_eq!(joined(&lanes, Duration::from_secs(10), &mut on), Joined::All);
         assert!(kith_dm_sys::send_fds(theirs[0].as_fd(), b"{}", &[]).is_err());
     }
 
