@@ -866,7 +866,10 @@ off and never hears of the delete. The first two points still hold; the third is
   it is not, it says so with a 503, and the caller asks again: a leader that was just elected loses no write.
 - A node that is behind and has no such Node lets it in for Raft's messages alone, and asks the voters it
   knows about it first, as it does for a certificate in its time. Otherwise a machine that joins with a clock
-  some days off, or one that was away while another joined that leads by now, would never get the store.
+  some days off, or one that was away while another joined that leads by now, would never get the store. (What
+  stays: one whose clock is years off that got the voters and not yet the leader's Node, when it is started
+  again or half a minute later, asks those voters and can hold them to no key, so their dates count, and it
+  gets no further. Set its clock, or join it again.)
 - One of ten years counts as ended once it is sixteen days old: a copy of it would be worth ten years
   otherwise. A joined Node that names no key (from before keys were written down) stands by its name for such a
   one, as it did, and not for one that has ended.

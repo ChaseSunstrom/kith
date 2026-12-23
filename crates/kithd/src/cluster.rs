@@ -941,7 +941,8 @@ const LATE: [&str; 8] = [
 const OPEN: [&str; 5] = ["/v1/ca", "/v1/join", "/v1/claim", "/v1/unlock", "/v1/forget"];
 
 const TOO_LATE: &str = "this node's certificate is out of its time, and no Node stands here with its key";
-/// (Said with a 503, which every caller asks again; a 401 it takes for the end of it.)
+/// (Said with a 503: a node that hands on a write of its own asks again then, and takes a 401 for the end of it.
+/// Who signed a write that is handed on, and whoever writes through a worker, is told, and asks again himself.)
 const NOT_NOW: &str = "this node's certificate is out of its time, and the node asked is not in contact with a \
      majority just now, so it does not know the cluster's latest word on it: ask again";
 

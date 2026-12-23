@@ -365,6 +365,11 @@ where
     live.serve(&pem)
 }
 
+/// How long a node leaves it at an answer of ten years, after it left it for `last`: `first`, and at most `most`.
+fn pause_after(last: Option<Duration>, first: Duration, most: Duration) -> Duration {
+    last.map_or(first, |last| (last * 2).min(most))
+}
+
 /// Once an hour (and at the start), make this node's certificate again if it is due; every minute
 /// once it is out of its time.
 pub async fn run(shared: Arc<Shared>, dir: std::path::PathBuf, mut stopping: watch::Receiver<bool>) {
@@ -376,8 +381,9 @@ pub async fn run(shared: Arc<Shared>, dir: std::path::PathBuf, mut stopping: wat
         let _ = cluster.live.serve(&pem);
     }
     let mut said = None;
-    // (When the node with the CA key last answered this one with one of ten years.)
-    let mut answered: Option<tokio::time::Instant> = None;
+    // (When the node with the CA key last answered this one with one of ten years, and how long to leave it at
+    // that: a minute, and twice as long each time.)
+    let mut answered: Option<(tokio::time::Instant, Duration)> = None;
     loop {
         let now = kith_api::store::now();
         let seen = match cluster.ca {
@@ -386,14 +392,16 @@ pub async fn run(shared: Arc<Shared>, dir: std::path::PathBuf, mut stopping: wat
         };
         // (One of ten years stays, and nobody is asked, while a node is known that knows no short ones: looked
         // for again soon, as the others are heard within seconds of a start. Where one was not heard it is for
-        // the node with the CA key to say: it may have heard it, or has a short one itself. Asked each hour.)
+        // the node with the CA key to say: it may have heard it, or has a short one itself. And it may not have
+        // heard one that this node has. Asked again later and later then, each hour in the end.)
         let ends = cluster.live.current().cert.first().and_then(|cert| pki::validity(cert));
         let ten = ends.is_some_and(|(_, to)| pki::long(to, now));
+        let asked = answered.is_some_and(|(at, pause)| at.elapsed() < pause);
         let waits = ten
             && match known(&shared) {
-                Known::All => false,
+                Known::All => asked,
                 Known::Older(_) => true,
-                Known::Unheard(_) => cluster.ca.is_some() || answered.is_some_and(|at| at.elapsed() < ROUND),
+                Known::Unheard(_) => cluster.ca.is_some() || asked,
             };
         let done = match waits {
             true => Ok(Renewed::NotYet),
@@ -411,7 +419,10 @@ pub async fn run(shared: Arc<Shared>, dir: std::path::PathBuf, mut stopping: wat
         // (A node that has just joined has no store yet, and knows no node to ask: not an hour later.)
         let soon = late || ten || done.is_err();
         if ten && !waits && done == Ok(Renewed::NotYet) {
-            answered = Some(tokio::time::Instant::now());
+            answered = Some((
+                tokio::time::Instant::now(),
+                pause_after(answered.map(|(_, pause)| pause), LATE_ROUND, ROUND),
+            ));
         }
         match done {
             Ok(Renewed::Done) => {
@@ -680,6 +691,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(held(&live), Some(later + pki::SERVES_LIFE.as_secs()));
+    }
+
+    /// Asked again and again by a node that it gives one of ten years, the signer writes a line in its audit log each
+    /// time: not one a minute for as long as a node is off.
+    #[test]
+    fn late_a_node_that_is_given_ten_years_asks_less_and_less_often() {
+        let minutes = |n: u64| Duration::from_secs(60 * n);
+        let mut pauses = vec![pause_after(None, minutes(1), minutes(60))];
+        for _ in 0..7 {
+            pauses.push(pause_after(pauses.last().copied(), minutes(1), minutes(60)));
+        }
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60].map(minutes));
     }
 
     /// The signer's clock says 1970, or 2000 (a flat battery), its short certificate has ended and the one it shows
