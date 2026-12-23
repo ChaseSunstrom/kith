@@ -32,6 +32,17 @@ pub struct Seen {
     pub cpu: f64,
     /// Memory, in bytes.
     pub memory: f64,
+    /// Of the node that says it alone: when its certificate ends (seconds since 1970). A kithd that says it
+    /// takes a node whose certificate has ended (`cluster::takes_late`); one from before says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<u64>,
+}
+
+/// What a node said of itself, and when it last answered a call of this node.
+#[derive(Default)]
+struct Own {
+    ends: Option<Option<u64>>,
+    answered: Option<Instant>,
 }
 
 /// What a node knows, by node name. Its own entry has `ago` 0.
@@ -43,6 +54,8 @@ pub struct Members {
     /// When each node was last heard from and what it has; for one never heard from,
     /// since when this kithd has known of it.
     heard: Mutex<Heard>,
+    /// What each said itself, in a call to or from it.
+    own: Mutex<BTreeMap<String, Own>>,
 }
 
 type Heard = BTreeMap<String, (Instant, Option<Seen>)>;
@@ -74,6 +87,7 @@ impl Members {
             me: me.to_string(),
             mine: (cpu, kib.unwrap_or(0.0) * 1024.0),
             heard: Mutex::default(),
+            own: Mutex::default(),
         }
     }
 
@@ -95,14 +109,52 @@ impl Members {
                 name.clone(),
                 Seen {
                     ago: ago(at),
+                    ends: None,
                     ..(*seen)?
                 },
             ))
         };
         let mut view: View = heard.iter().filter_map(told).collect();
         let (cpu, memory) = self.mine;
-        view.insert(self.me.clone(), Seen { ago: 0, cpu, memory });
+        view.insert(
+            self.me.clone(),
+            Seen {
+                ago: 0,
+                cpu,
+                memory,
+                ends: None,
+            },
+        );
         view
+    }
+
+    fn own(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Own>> {
+        self.own.lock().expect("nothing panics holding the members")
+    }
+
+    /// What `name` said last of its own certificate: when it ends, nothing (a kithd from before that), or
+    /// `None` where it has said no word since this kithd started.
+    pub fn ends_of(&self, name: &str) -> Option<Option<u64>> {
+        self.own().get(name)?.ends
+    }
+
+    /// The nodes (by their ids in Raft) that answered a call of this node within `lately`.
+    pub fn answered(&self, lately: Duration) -> std::collections::BTreeSet<kith_store::NodeId> {
+        let own = self.own();
+        let answered = own
+            .iter()
+            .filter(|(_, own)| own.answered.is_some_and(|at| at.elapsed() < lately));
+        answered.map(|(name, _)| kith_store::node_id(name)).collect()
+    }
+
+    /// `name` sent `theirs`; in answer to a call of this node if `answered`.
+    pub(crate) fn said(&self, name: &str, theirs: &View, answered: bool) {
+        let mut all = self.own();
+        let own = all.entry(name.to_string()).or_default();
+        own.ends = Some(theirs.get(name).and_then(|seen| seen.ends));
+        if answered {
+            own.answered = Some(Instant::now());
+        }
     }
 
     /// How long `name` has been out of contact, or `None` while that cannot be said: a
@@ -137,6 +189,17 @@ fn taken(shared: &Shared, from: Option<&str>, theirs: View) -> View {
     }
 }
 
+/// What to tell the others ([`Members::view`]), and when this node's certificate ends.
+fn told(shared: &Shared, now: Instant) -> View {
+    let mut view = shared.members.view(now);
+    let cluster = shared.cluster.as_ref();
+    let ends = cluster.and_then(|cluster| crate::pki::validity(cluster.live.current().cert.first()?));
+    if let Some(mine) = view.get_mut(shared.members.me()) {
+        mine.ends = ends.map(|(_, to)| to);
+    }
+    view
+}
+
 fn own_word(from: &str, mut theirs: View) -> View {
     theirs.retain(|name, _| name == from);
     theirs
@@ -153,9 +216,12 @@ pub async fn ping(
         Some(crate::pki::Subject::Node(name, ..)) => Some(name.as_str()),
         _ => None,
     };
+    if let Some(from) = from {
+        shared.members.said(from, &theirs, false);
+    }
     let theirs = taken(&shared, from, theirs);
     merge(&mut shared.members.heard(), theirs, now);
-    Json(shared.members.view(now))
+    Json(told(&shared, now))
 }
 
 /// What `client` is told of the nodes by the one at `address`, for this node's view of them.
@@ -198,12 +264,13 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         {
             let mut heard = shared.members.heard();
             heard.retain(|name, _| peers.contains_key(name));
+            shared.members.own().retain(|name, _| peers.contains_key(name));
             cluster.forget_but(|name| peers.contains_key(name));
             for name in peers.keys() {
                 heard.entry(name.clone()).or_insert((sent, None));
             }
         }
-        let view = shared.members.view(sent);
+        let view = told(&shared, sent);
         let mut calls = tokio::task::JoinSet::new();
         for (name, there) in peers.iter().filter(|(name, _)| **name != cluster.me.name) {
             // (That node and no other: what answers is taken for what that node says.)
@@ -214,6 +281,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
         while let Some(answer) = calls.join_next().await {
             // Ages count from when the call was made: time on the way is not news.
             if let Ok(Some((name, theirs))) = answer {
+                shared.members.said(&name, &theirs, true);
                 let theirs = taken(&shared, Some(&name), theirs);
                 merge(&mut shared.members.heard(), theirs, sent);
             }
@@ -259,6 +327,7 @@ mod tests {
             ago,
             cpu: 4.0,
             memory: 8e9,
+            ends: None,
         };
         let told = |name: &str, ago| View::from([(name.to_string(), seen(ago))]);
         // Of a worker's view only its word about itself is taken.

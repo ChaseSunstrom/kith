@@ -850,16 +850,36 @@ nodes too, and a replay decides alike.
   P-256 point and that nothing else changed, but not whose it is, as the key is made after the
   signature (see "What stays open"). A request that names its key is held to that key.
 
-## Why not short-lived node certificates
+## Short-lived node certificates
 
-They were weighed and are not part of this:
+They were first weighed and left out: a deleted Node ends its certificate at once where the delete is
+heard, a copied key renews as the node does, and a cluster that is off past the days would break. They came
+later (T-0731), for the one case in which nothing else ends a stolen certificate: a node that is cut
+off and never hears of the delete. The first two points still hold; the third is met like this.
 
-- Each request looks the Node up already (crates/kithd/src/cluster.rs:375-381). Taking a
-  Node out ends its certificate at once. A short life adds nothing to that.
-- A copied key renews just like the node. The attacker who has the key has the node, and
-  asks for the next certificate as the node would.
-- A cluster that is off past the certificate's life breaks. A home cluster switched off
-  over a holiday must still come back.
+- A certificate lasts fifteen days, and the next is asked for after five.
+- That it has ended is no wall in the handshake. The node asked lets it in where its own store has the
+  Node standing with that very key, and then asks for each request whether it counts
+  (`takes_late` in crates/kithd/src/cluster.rs, one function, with a table of every caller and route): for
+  what brings nodes back together (Raft's messages, pings, the comparison of voters, the time, the next
+  certificate) always, for all else while the node asked is current by its own calls to a majority.
+- A call to another node is held to the key its Node names, so the dates of what answers are not asked.
+- One node holds the CA key. With it gone nobody renews, and the others go on by the second point for as
+  long as they have a majority, even when all of them were off at once.
+- What a node shows as a server is a second certificate, good for 398 days and for nothing else, made anew
+  with each short one: a person's client knows no Node to ask, and would be locked out with the days. (Not
+  ten years: a deleted node could pose as itself to a person for as long. Not more than 825 days: Apple's
+  clients refuse those of a private CA too.)
+- A clock that is ahead sees every certificate as ended, and stays in the cluster by the same rules. One that
+  is behind (more than an hour before the newest change in its store) changes no certificate.
+
+**Kithds of two ages.** One from before refuses an ended certificate in the handshake. So a short one is
+made only once every joined Node has told the CA's node when its own ends, which only a kithd that knows this
+does (`ends` in the pings; nothing of it is stored). A node that has not been heard keeps the
+cluster at ten years until it has been, and `kith node status` names it. A node that goes back to an older
+kithd stops saying it: from then on the ones that fall due are made for ten years again, within ten days for every
+node. The gap that stays: such a node, and a CA node that is lost in those ten days. The older one
+then refuses the others as theirs end, until its kithd is updated.
 
 ## When a voter returns
 

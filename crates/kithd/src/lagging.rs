@@ -4,8 +4,8 @@
 
 use crate::access::Caller;
 use crate::api::{ApiError, applied};
-use crate::cluster::pinned_peer::{at, node, shared_with};
-use crate::cluster::{Peer, listen, node_router};
+use crate::cluster::pinned_peer::{at, node, shared_of};
+use crate::cluster::{Cluster, Peer, listen, node_router};
 use crate::{Shared, pki};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use kith_api::Resource;
 use kith_store::openraft::BasicNode;
 use kith_store::{Command, NodeId};
+use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -57,39 +58,81 @@ async fn hold(State(held): State<Arc<AtomicBool>>, request: Request, next: Next)
 
 /// Three voters named `TAG-x`, `TAG-y` and `TAG-z`, one of them leading.
 pub async fn three(tag: &str) -> Vec<Replica> {
+    three_with(tag, None, false).await
+}
+
+/// `me`'s certificate made again by `ca`, to end at `ends` after an hour of life.
+pub fn ending(ca: &pki::Ca, me: &pki::Identity, ends: u64) -> String {
+    let first = rustls::pki_types::CertificateDer::from_pem_slice(me.cert.as_bytes()).unwrap();
+    let Some(pki::Subject::Node(name, key, born)) = pki::subject_of(&first) else {
+        panic!("a node's certificate");
+    };
+    ca.renew_node(&name, born, &key, ends - 3600, Duration::from_secs(3600))
+        .unwrap()
+}
+
+/// [`three`], with certificates that end at `ends` if it says so; with `issuer` the first holds the CA key,
+/// without it no one does.
+pub async fn three_with(tag: &str, ends: Option<u64>, issuer: bool) -> Vec<Replica> {
     let ca = pki::Ca::create().unwrap();
     let mut made = Vec::new();
     for name in ["x", "y", "z"] {
-        let me = node(&ca, &format!("{tag}-{name}"));
+        let mut me = node(&ca, &format!("{tag}-{name}"));
+        me.cert = ends.map_or(me.cert.clone(), |ends| ending(&ca, &me, ends));
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = tcp.local_addr().unwrap().to_string();
         made.push((me, tcp, address));
     }
     let all: Vec<_> = made
         .iter()
-        .map(|(me, _, address)| at(&me.name, address, None))
+        .map(|(me, _, address)| at(&me.name, address, Some(pki::print_of(&me.cert).unwrap())))
         .collect();
+    let mut ca = issuer.then_some(ca);
+    let holder = all[0].name.clone();
     let members: BTreeMap<_, _> = all
         .iter()
         .map(|node| (kith_store::node_id(&node.name), BasicNode::new(&node.address)))
         .collect();
     let mut replicas = Vec::new();
     for (me, tcp, _) in made {
-        let shared = shared_with(&me.name, me.clone(), &all).await;
+        let shared = shared_of(&me.name, Cluster::new(me.clone(), ca.take()).unwrap(), &all).await;
         for node in &all {
-            let status = json!({ "address": node.address, "state": "ready",
-                "raftId": kith_store::node_id(&node.name).to_string() });
+            let status = json!({ "address": node.address, "state": "ready", "certificate": node.certificate,
+                "ca": issuer && node.name == holder, "raftId": kith_store::node_id(&node.name).to_string() });
             let store = &mut shared.store.lock().unwrap().store;
             store.set_status(&format!("Node/{}", node.name), Some(status)).unwrap();
         }
         let held = Arc::new(AtomicBool::new(false));
-        let listener = listen(tcp, pki::server_config(&me).unwrap()).unwrap();
+        // (As `main` serves: refused in the handshake is who this node knows is gone, and whoever is out of
+        // its time and does not stand here.)
+        let asks = |judge: fn(&Shared, &rustls::pki_types::CertificateDer<'_>) -> bool| -> pki::Revoked {
+            let knows = Arc::downgrade(&shared);
+            Arc::new(move |cert| knows.upgrade().is_some_and(|shared| judge(&shared, cert)))
+        };
+        let (revoked, stands) = (asks(crate::cluster::revoked), asks(crate::cluster::known));
+        let live = shared.cluster.as_ref().unwrap().live.clone();
+        let serving = pki::served_late(&me.ca, live, Some(revoked), Some(stands)).unwrap();
+        let listener = listen(tcp, serving).unwrap();
         let app = node_router(shared.clone()).layer(from_fn_with_state(held.clone(), hold));
         let app = app.into_make_service_with_connect_info::<Peer>();
         tokio::spawn(async move { drop(axum::serve(listener, app).await) });
         replicas.push(Replica { shared, held });
     }
-    replicas[0].shared.raft.initialize(members).await.unwrap();
+    // (The node with the CA key leads itself from its start, as the one a cluster is started on: the others
+    // are taken in, as a join does.)
+    let first = &replicas[0].shared.raft;
+    if !issuer {
+        first.initialize(members).await.unwrap();
+        return replicas;
+    }
+    let me = first.metrics().borrow().id;
+    let leads = first.wait(Some(Duration::from_secs(30)));
+    leads.current_leader(me, "leads itself").await.unwrap();
+    for (id, node) in members.iter().filter(|(id, _)| **id != me) {
+        first.add_learner(*id, node.clone(), true).await.unwrap();
+    }
+    let voters: std::collections::BTreeSet<_> = members.keys().copied().collect();
+    first.change_membership(voters, false).await.unwrap();
     replicas
 }
 
@@ -115,12 +158,12 @@ pub async fn led(replicas: &[Replica]) -> (&Replica, Vec<&Replica>) {
     panic!("no leader that all three know within a minute");
 }
 
-fn has(replica: &Replica, key: &str) -> bool {
+pub fn has(replica: &Replica, key: &str) -> bool {
     replica.shared.store.lock().unwrap().store.get(key).is_some()
 }
 
 /// Within a minute `replica` has `key`, or no longer has it.
-async fn comes(replica: &Replica, key: &str, there: bool) {
+pub async fn comes(replica: &Replica, key: &str, there: bool) {
     for _ in 0..600 {
         if has(replica, key) == there {
             return;
@@ -138,7 +181,7 @@ fn resources(text: &str) -> Vec<Resource> {
         .collect()
 }
 
-fn map(name: &str) -> Vec<Resource> {
+pub fn map(name: &str) -> Vec<Resource> {
     resources(&format!(
         "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: {name}}}\nspec: {{data: {{}}}}\n"
     ))

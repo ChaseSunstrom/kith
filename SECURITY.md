@@ -1556,12 +1556,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     asked node has no Node for. On a worker that runs from a view and is started
     with the flag, that includes the deleted node's word for who asked: do not
     start a worker with it.
-  Certificates still last ten years (a Workload's pod's, two hours: above); a node's is
-  made again before it ends and a deleted Node's or a replaced Identity's is refused at
+  A person's certificate lasts ten years (a Workload's pod's, two hours: above); a node's lasts
+  fifteen days and is made again before it ends, and a deleted Node's or a replaced Identity's is refused at
   the handshake (next).
 - **A node's certificate: its life, its renewal, and its revocation.**
-  - A node's certificate lasts ten years. A node with under a third of that left (an
-    hour's look, and at the start) asks a node that holds the CA key for a new one over
+  - A node's certificate lasts fifteen days (the first one ten years: it is changed at the
+    node's first look). A node with a third of that over (an hour's look, and at the start) asks a node that holds the CA key for a new one over
     the one it has: members only, the asking node's Node must stand, and the CA node
     signs for the key and the birth index of the certificate on the link, never for a
     name or key the request gives. The new one is for the same key and names (so the
@@ -1571,8 +1571,33 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     old one until they end. One certificate a minute for one node, each in the audit
     log (`renew-certificate`). A failure (no CA node reachable, a certificate that is
     not for this key or does not end later) leaves the old one in place and is asked
-    again. A certificate that has ended cannot ask: the node joins again. The CA's own
+    again, and `kith node status` warns once half of the days are over. The CA's own
     certificate (twenty years) is not renewed.
+  - A node's certificate that is out of its time (the node was off for weeks, a clock is wrong, the
+    one node that holds the CA key is gone) still proves whose key it is, and is taken in
+    these cases alone: the node asked has its Node in its own store, with that very key; and what is
+    asked is one of Raft's messages, a ping, a voter's comparison, the time or the next certificate, or
+    the node asked is current: a majority of the voters answered calls it made itself. A person's or
+    a pod's is never taken after its end, nor is a node's for a join. A call to a node is
+    held to the key its Node names, whatever the dates. So a cluster goes on without its CA node.
+    A connection ends with the certificate it began with.
+  - What a node shows whoever calls it is another certificate for the same key, a server's alone and good
+    for 398 days, made anew each time the short one is: kubectl, a browser and `kith --server` know the CA
+    and the dates and no Node. It opens nothing, no node takes it from a caller, and the node that holds
+    the CA key makes it for the node on the link alone, by that link's certificate, and for no node that is
+    deleted (it makes none while it is cut off itself, and so may not have heard). What stays: whoever took a node's key and has the way to its address can pose as that node to a
+    person's client until the last one it was given ends, 398 days at most after its Node is deleted. And
+    with the CA's node gone for as long, people's clients turn away from every node: the way back in is in
+    docs/guide/cluster.md ("When nobody makes certificates any more").
+    What the days end is the certificate of a node that was deleted, with a node that is cut off and
+    never hears of the delete. What stays: whoever copies a node's key has the node until it is
+    deleted, and renews as the node does; and a node cut off with a deleted *voter* it still knows counts
+    that voter towards its majority.
+  - Short ones are made only once every Node's kithd has said, to the node that holds the CA key, that it knows
+    them: one from before refuses an ended certificate from anyone. While one such kithd runs, those
+    that are due are made for ten years again (so a taken node that denies it knows them holds the
+    others at ten years: `kith node status` names it). A copy of a ten-year certificate from before
+    stays good as long as its Node stands with that key.
   - A node refuses at the TLS handshake, not only at each request, the certificate of a
     node whose Node is deleted or holds another key print, and the certificate of an
     Identity whose `publicKey` is another (the Identity was made again). This is

@@ -336,6 +336,132 @@ fn nodes_join_over_mutual_tls() {
     assert!(beta.ok(&["get", "ConfigMap/shared"]).contains("shared"));
 }
 
+/// [`wait_for`], for what a node looks for once a minute.
+fn wait_minutes(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + deadline_for(Duration::from_secs(200));
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A ConfigMap `name` written through `through` comes to every one of `nodes`.
+fn written_everywhere(name: &str, through: &Node, nodes: &[&Node]) {
+    let text =
+        format!("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: {name} }}\nspec: {{ data: {{}} }}\n");
+    std::fs::write(through.dir.join("written.yaml"), text).unwrap();
+    wait_for("a write to be taken", || {
+        through.kith(&["apply", "-f", "written.yaml"]).0 == 0
+    });
+    wait_for("the write to be everywhere", || {
+        nodes
+            .iter()
+            .all(|node| node.kith(&["get", &format!("ConfigMap/{name}")]).0 == 0)
+    });
+}
+
+/// The node's certificate on its disk made again by the cluster's CA (alpha's), over since `days` ago.
+fn end_certificate(node: &Node, alpha: &Node, days: u64) {
+    let at = |days: u64| {
+        let asked = format!("{days} days ago");
+        let out = Command::new("date")
+            .args(["-u", "-d", &asked, "+%Y%m%d%H%M%SZ"])
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap().trim().to_string()
+    };
+    let (of, ca) = (node.dir.join("state/pki"), alpha.dir.join("state/pki"));
+    let made = Command::new("openssl")
+        .arg("x509")
+        .args(["-not_before", &at(days + 15), "-not_after", &at(days)])
+        .arg("-in")
+        .arg(of.join("node.crt"))
+        .arg("-CA")
+        .arg(ca.join("ca.crt"))
+        .arg("-CAkey")
+        .arg(ca.join("ca.key"))
+        .arg("-out")
+        .arg(of.join("ended.crt"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    std::fs::rename(of.join("ended.crt"), of.join("node.crt")).unwrap();
+}
+
+/// (T-0731) A cluster that was off for weeks, all its nodes' certificates over, and the one node that makes
+/// them gone: the two that are left elect a leader and take writes, and say what is wrong. When that node is
+/// back, its own as old, each has a new one within minutes.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn a_cluster_off_past_its_certificates_goes_on_without_the_node_that_makes_them() {
+    require_e2e();
+    let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("ended");
+    written_everywhere("before", &beta, &[&alpha, &beta, &gamma]);
+    for node in [&alpha, &beta, &gamma] {
+        wait_minutes("each to have what it shows people", || {
+            node.dir.join("state/pki/serve.crt").exists()
+        });
+    }
+    for node in [&mut alpha, &mut beta, &mut gamma] {
+        node.stop();
+    }
+    for node in [&beta, &gamma, &alpha] {
+        end_certificate(node, &alpha, 21);
+    }
+    let again = |node: &mut Node, name: &str| node.child = Node::spawn(&node.dir, name, node.port, &[]);
+    again(&mut beta, "beta");
+    again(&mut gamma, "gamma");
+    let said = |node: &Node| node.kith(&["node", "status"]);
+    wait_for("the two that are left to elect one", || {
+        let (beta, gamma) = (said(&beta).1, said(&gamma).1);
+        let leads = |name: &str| {
+            let line = format!("leader:    {name}\n");
+            [&beta, &gamma].iter().all(|said| said.contains(&line))
+        };
+        leads("beta") || leads("gamma")
+    });
+    written_everywhere("weeks-later", &beta, &[&beta, &gamma]);
+    written_everywhere("weeks-later-too", &gamma, &[&beta, &gamma]);
+    // Who knows the CA alone (kubectl, a browser, `kith --server`) is still shown a certificate that is good.
+    std::fs::copy(beta.dir.join("state/pki/ca.crt"), beta.dir.join("ca.pem")).unwrap();
+    let person = Command::new("curl")
+        .args(["-sS", "--max-time", "5", "--cacert"])
+        .arg(beta.dir.join("ca.pem"))
+        .args(["--resolve", &format!("kith:{}:127.0.0.1", beta.port)])
+        .arg(format!("https://kith:{}/v1/ca", beta.port))
+        .output()
+        .unwrap();
+    assert!(person.status.success(), "{}", String::from_utf8_lossy(&person.stderr));
+    // And the way in once that is over too: the key its Node names, held to without a date (the guide's words).
+    let print = beta.ok(&["get", "node/beta", "-o", "json"]);
+    let print: serde_json::Value = serde_json::from_str(&print).unwrap();
+    let print = print["status"]["certificate"].as_str().unwrap().to_string();
+    let get_in = |print: &str| {
+        let bytes: Vec<u8> = (0..print.len() / 2)
+            .map(|n| u8::from_str_radix(&print[2 * n..2 * n + 2], 16).unwrap())
+            .collect();
+        let pin = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        let mut curl = Command::new("curl");
+        curl.args(["-sSk", "--max-time", "5", "--pinnedpubkey", &format!("sha256//{pin}")]);
+        curl.arg(format!("https://{}/v1/ca", beta.address()));
+        curl.output().unwrap().status.success()
+    };
+    assert!(get_in(&print), "the node is not known by its key");
+    assert!(!get_in(&"ab".repeat(32)), "any key is taken for the node's");
+    let (_, out, err) = said(&beta);
+    assert!(out.contains("certificate of beta ended 21 days ago"), "{out}");
+    assert!(err.contains("Who makes them: alpha."), "{err}");
+
+    again(&mut alpha, "alpha");
+    for (node, name) in [(&alpha, "alpha"), (&beta, "beta"), (&gamma, "gamma")] {
+        wait_minutes("a new certificate each", || {
+            said(node).1.contains(&format!("certificate of {name} ends in 14 days"))
+        });
+    }
+    written_everywhere("all-back", &alpha, &[&alpha, &beta, &gamma]);
+    let (_, _, err) = said(&beta);
+    assert!(!err.contains("is not made again"), "{err}");
+}
+
 /// A raw HTTPS request with the node certificate kept in `dir`; returns the status code.
 fn status_as_node(address: &str, dir: &Path, method: &str, path: &str) -> String {
     curl_as_node(address, dir, method, path).0

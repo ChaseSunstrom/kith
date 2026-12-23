@@ -839,8 +839,35 @@ under `NS/NAME` for the first node by name and `NS/NAME@NODE` for each other.
   wait for the issuer’s clock to catch up with its earlier signatures. With
   signing open, either clock error allows the earlier two writes. If the
   reply was lost, retry with the same unspent token, node name and mesh key.
-- Certificates last ten years and are not renewed (a node's is dropped with its Node, an
-  Identity's with the Identity). `kith` talks only to the kithd on its own machine.
+- A person's certificate lasts ten years and is not renewed (it goes with the Identity). A node's lasts
+  fifteen days and renews itself; it goes with its Node. `kith node status` says when each ends, and
+  warns when one is not renewed in time. That is then the node the cluster was started on, which alone
+  can make them: it is off, or cannot be reached. The cluster goes on without it while a majority of the
+  voters is there, and people's clients for a year ([below](#when-nobody-makes-certificates-any-more)). A node that was off for weeks gets its next one as it comes back. While one
+  node runs a kithd from before this, they are made for ten years, and the status names that node.
+- `kith` talks only to the kithd on its own machine.
+
+## When nobody makes certificates any more
+
+The node the cluster was started on makes every node's certificates. With it gone, `kith node status` on
+any node warns after a week or so, and the nodes go on among themselves. What they show to kubectl, a browser and
+`kith --server` lasts 398 days from the last time it was made: after that those clients turn away. Bring that
+node back, from its own disk or a copy of it, long before: every node then has new ones within an hour, those
+that are over within a minute or two.
+
+If it is too late for that, there are two ways in that ask for no date:
+
+- On a node where you can log in (Linux with kithd beside it), `kith` talks to kithd's own socket, as ever.
+- A kith OS machine has no login. Hold it to its key: what its Node says in `status.certificate`
+  (`kith get node/NAME -o json`, so note it while all is well, or read it at another node). curl takes that
+  key and asks for no certificate's dates, with your own certificate as always:
+
+```sh
+PIN=$(printf '%s' "$CERTIFICATE_OF_THE_NODE" | xxd -r -p | base64)
+curl -k --pinnedpubkey "sha256//$PIN" --cert cert.pem --key key.pem https://NODE:7443/v1/resources
+```
+
+  (`-k` alone would take anybody for the node; the key is what it is known by.)
 
 ## Restarting a node on purpose
 
