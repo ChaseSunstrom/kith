@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 struct Daemon {
@@ -78,6 +80,7 @@ impl Daemon {
             })
             .args(["--socket", "kithd.sock"])
             .args(args)
+            .envs(memory::own(dir))
             .stdin(Stdio::null())
             .spawn()
             .unwrap()
@@ -178,6 +181,7 @@ fn a_second_signal_ends_a_stopping_kithd() {
     let mut kithd = Command::new(env!("CARGO_BIN_EXE_kithd"))
         .current_dir(&dir)
         .args(["--state", "state", "--registry-port", "0", "--socket", "kithd.sock"])
+        .envs(memory::own(&dir))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -533,6 +537,13 @@ fn readme_first_run_is_what_happens() {
     if !e2e() {
         return;
     }
+    // (What the page asks of the machine besides the toolchain.)
+    let scope = ["--user", "--scope", "--quiet"];
+    let session = Command::new("systemd-run").args(scope).arg("true").status();
+    if !session.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: the first run needs a systemd user session (`systemd-run --user --scope true` fails here)");
+        return;
+    }
     let readme = include_str!("../../../README.md");
     let part = readme
         .split("\n## First run\n")
@@ -588,14 +599,22 @@ fn readme_first_run_is_what_happens() {
             let mut said = String::new();
             match words.as_slice() {
                 // (Where the page's kithd keeps its socket and state is this user's own: here, the directory.)
-                ["kithd", "&"] => {
+                // (`systemd-run --scope`, and `env`, become what they run: the child is kithd itself.)
+                ["systemd-run", "--user", "--scope", "--quiet", "kithd", "&"] => {
                     let log = std::fs::File::create(dir.join("kithd.log")).unwrap();
-                    let mut command = Command::new(kithd);
-                    command
-                        .current_dir(&dir)
-                        .args(["--state", "state", "--registry-port", "0", "--socket"]);
+                    let mut command = Command::new("systemd-run");
+                    // (With a folder in memory of its own, or it would clear away what a kithd of this user's
+                    // keeps there. Told to kithd alone: systemd-run finds the user's session by the real one.)
+                    if let Some((name, own)) = memory::own(&dir) {
+                        command.args(scope).arg("env").arg(format!("{name}={}", own.display()));
+                    } else {
+                        command.args(scope);
+                    }
+                    let state = ["--state", "state", "--registry-port", "0", "--socket"];
+                    command.arg(kithd).current_dir(&dir).args(state);
+                    // (With a folder before it, as the page's socket has.)
                     let child = command
-                        .arg("kithd.sock")
+                        .arg("./kithd.sock")
                         .stdin(Stdio::null())
                         .stderr(log)
                         .spawn()
@@ -3288,6 +3307,7 @@ fn claim_makes_the_first_admin_over_tls() {
             .current_dir(&dir)
             .args(["--state", "state", "--name", "alpha", "--listen", &listen, "--claim"])
             .args(["--socket", "kithd.sock"])
+            .envs(memory::own(&dir))
             .stdin(Stdio::null())
             .stderr(std::fs::File::create(dir.join(said)).unwrap())
             .spawn()
@@ -3629,7 +3649,7 @@ spec:
     assert!(why.contains("is the Image of namespace `default`"), "{why}");
 
     if fixed.is_none() {
-        return eprintln!("the image was not run: no static program (sh ci/musl.sh, or KITH_E2E_STATIC)");
+        return eprintln!("skipped: the image was not run: no static program (sh ci/musl.sh, or KITH_E2E_STATIC)");
     }
     let run_name = unique("run");
     daemon.apply(&format!(

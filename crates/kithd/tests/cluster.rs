@@ -9,6 +9,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/inside.rs"]
+mod inside;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 // Cargo sets the test attribute at build time. A separately invoked binary
@@ -159,6 +163,7 @@ impl Node {
                 vec!["--registry-port", "0"]
             })
             .args(args)
+            .envs(memory::own(dir))
             .stdin(Stdio::null())
             // (To a file the test can read: [`Node::console`].)
             .stderr(
@@ -2459,6 +2464,10 @@ fn a_scan_named_for_another_node_is_passed_on_to_it() {
     wait_for("two nodes with addresses", || {
         alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
     });
+    // (Beta refuses alpha's certificate until it has the store that names alpha.)
+    wait_for("beta to have the store", || {
+        beta.kith(&["get", "node"]).0 == 0 && beta.nodes().len() == 2
+    });
 
     // Open: alpha has beta's address, so the scan is passed on, and the not-on-node answer is beta's.
     let (code, _, err) = alpha.kith(&["image", "scan", "registry.invalid/none:1", "--node", "beta"]);
@@ -3209,7 +3218,15 @@ fn a_workload_runs_as_an_identity() {
         code == "403" && said.contains("not placed on node alpha"),
         "{code} {said}"
     );
-    let (code, cert) = ask(&betas);
+    // (Beta's own kithd asks as well, to start the pod: where it was first, this minute's is given.)
+    let until = Instant::now() + Duration::from_secs(150);
+    let (code, cert) = loop {
+        let answer = ask(&betas);
+        if answer.0 != "429" || Instant::now() > until {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
     assert_eq!(code, "200", "{cert}");
     let (code, said) = ask(&betas);
     assert_eq!(code, "429", "once a minute: {said}");
@@ -3628,16 +3645,11 @@ impl Drop for Stop {
 fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
     require_e2e();
     let name = "ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret";
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact \"$1\" --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap(), name]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        return inside::again(&["-Urn"], "ip link set lo up", name);
     }
     use serde_json::json;
     let test = "ingress";
@@ -3665,7 +3677,9 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
         node.ok(&["apply", "-f", "apply.yaml"]);
     };
     // A Secret nothing places, a certificate kept by hand for a host nothing exposes, and a
-    // Service exposed at a host, through the nodes that serve ingress.
+    // Service exposed at a host, through the nodes that serve ingress. (Not on port 80: each node
+    // listens on the Service's address too, and here they share one network namespace, where
+    // another node's listener would keep the edge's ingress from port 80 of every address.)
     let (unplaced, gone) = ("the-word-nothing-places", "the-key-of-a-host-nothing-exposes");
     apply(
         &alpha,
@@ -3674,7 +3688,7 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
              apiVersion: kith.dev/v1\nkind: Secret\nmetadata: {{ name: tls-gone.example.test }}\n\
              spec: {{ data: {{ tls.crt: none, tls.key: {gone} }} }}\n---\n\
              apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: shop }}\nspec:\n  selector: {{ app: shop }}\n  \
-             ports: [{{ port: 80, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
+             ports: [{{ port: 8080, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
         ),
     );
     // A plain worker, and a worker whose token says it serves ingress.
@@ -4429,16 +4443,12 @@ fn node_workload_runs_on_every_matching_node() {
 #[test]
 fn roaming_node_is_sent_the_store_over_the_mesh() {
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    let name = "roaming_node_is_sent_the_store_over_the_mesh";
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact roaming_node_is_sent_the_store_over_the_mesh --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap()]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        return inside::again(&["-Urn"], "ip link set lo up", name);
     }
     let ports = (free_port().to_string(), free_port().to_string());
     let alpha = Node::start(
@@ -4521,17 +4531,14 @@ fn mesh_address_of_a_lan_joined_node() {
         ));
     };
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    let name = "mesh_address_of_a_lan_joined_node";
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return skip("no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
         // (10.9.0.1 is the LAN here: the root part will not call a peer at a loopback address.)
-        let again = "ip link set lo up && ip addr add 10.9.0.1/32 dev lo && KITH_IN_NAMESPACE=1 exec \"$0\" --exact mesh_address_of_a_lan_joined_node --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap()]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        let setup = "ip link set lo up && ip addr add 10.9.0.1/32 dev lo";
+        return inside::again(&["-Urn"], setup, name);
     }
     let ports = (free_port().to_string(), free_port().to_string());
     let mesh = ["--mesh", &ports.0, "--mesh-interface", "kith-alpha"];
@@ -4770,11 +4777,10 @@ fn sh(command: &str) {
 /// the test is skipped (the reason is on stderr).
 fn in_rig(test: &str) -> bool {
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_some() {
+    if inside::here(test) {
         return true;
     }
-    let unshare = |args: &[&str]| Command::new("unshare").arg("-Urnm").args(args).status();
-    if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    if !inside::can(&["-Urnm"]) {
         eprintln!("skipped: no unprivileged user namespaces here (unshare -Urnm)");
         return false;
     }
@@ -4784,13 +4790,9 @@ fn in_rig(test: &str) -> bool {
             return false;
         }
     }
-    let me = std::env::current_exe().unwrap();
     // (A tmpfs on /run: `ip netns add` writes there.)
-    let again = format!(
-        "mount -t tmpfs none /run && ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact {test} --nocapture"
-    );
-    let status = unshare(&["sh", "-c", &again, me.to_str().unwrap()]).unwrap();
-    assert!(status.success(), "the test failed inside its namespaces");
+    let setup = "mount -t tmpfs none /run && ip link set lo up";
+    inside::again(&["-Urnm"], setup, test);
     false
 }
 

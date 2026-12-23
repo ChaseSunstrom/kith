@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/memory.rs"]
+mod memory;
+
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     // (The first point is one 10 s tick after start, and a loaded host is given room.)
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -44,6 +47,7 @@ impl Node {
             .args(["--state", "state", "--socket", "kithd.sock", "--name", name])
             .args(["--listen", &format!("127.0.0.1:{port}"), "--registry-port", "0"])
             .args(args)
+            .envs(memory::own(&dir))
             .stdin(Stdio::null())
             .stderr(std::fs::File::create(dir.join("kithd.log")).unwrap())
             .spawn()

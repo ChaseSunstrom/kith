@@ -30,6 +30,8 @@ jobs:
       - run: cargo fmt --all --check
       # Every link between the README and docs/guide/, and to each heading, goes somewhere.
       - run: python3 ci/doclinks.py --self-test && python3 ci/doclinks.py
+      # The opt-in tests themselves are in the full check before a merge, not here.
+      - run: python3 ci/e2e.py --self-test
       # Compares files only: docs/guide/*.md, the ADRs and the docs/*.html they make. Here, before the cargo
       # steps, so a failure of those does not skip it.
       - name: The guide's pages are what its markdown makes

@@ -11,6 +11,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/inside.rs"]
+mod inside;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -39,6 +43,7 @@ impl Node {
             .args(["--state", "state", "--socket", "kithd.sock", "--name", name])
             .args(["--listen", &format!("{address}:7443"), "--mesh"])
             .args(args)
+            .envs(memory::own(&dir))
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -171,8 +176,7 @@ const SETUP: &str = "set -e; mount -t tmpfs none /run; \
     ip netns add a; ip netns add b; ip -n a link set lo up; ip -n b link set lo up; \
     ip link add tob netns a type veth peer name toa netns b; \
     ip -n a addr add 10.1.0.1/24 dev tob; ip -n a link set tob up; \
-    ip -n b addr add 10.1.0.2/24 dev toa; ip -n b link set toa up; \
-    KITH_IN_NAMESPACE=1 exec \"$0\" --exact \"$1\" --nocapture";
+    ip -n b addr add 10.1.0.2/24 dev toa; ip -n b link set toa up";
 
 /// Whether the test `name` goes on here: it is run again inside the namespaces (and goes
 /// on there), or skipped where they cannot be made.
@@ -181,13 +185,12 @@ fn in_namespaces(name: &str) -> bool {
         eprintln!("skipped: set KITH_E2E=1");
         return false;
     }
-    if std::env::var_os("KITH_IN_NAMESPACE").is_some() {
+    if inside::here(name) {
         return true;
     }
     // (As the user it is, not as root: kithd puts units where a user's cgroups are.)
     let flags = ["-Unm", "--map-current-user", "--keep-caps"];
-    let unshare = |args: &[&str]| Command::new("unshare").args(flags).args(args).status();
-    if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    if !inside::can(&flags) {
         eprintln!("skipped: no unprivileged user namespaces here (unshare -Unm --map-current-user --keep-caps)");
         return false;
     }
@@ -195,13 +198,11 @@ fn in_namespaces(name: &str) -> bool {
         .args(["build", "--quiet", "-p", "kith-cli"])
         .status();
     assert!(built.unwrap().success());
-    let me = std::env::current_exe().unwrap();
     // (One test at a time: their nodes have the same names, and so the same directories,
     // whose sockets' paths have no room for a test's name too.)
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let status = unshare(&["sh", "-c", SETUP, me.to_str().unwrap(), name]).unwrap();
-    assert!(status.success(), "the test failed inside its namespaces");
+    inside::again(&flags, SETUP, name);
     false
 }
 

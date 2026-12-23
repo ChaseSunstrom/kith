@@ -1421,6 +1421,11 @@ impl Shared {
         self.write_at(command).await.map(|(done, _)| done)
     }
 
+    /// [`Shared::write`] for `who`, as [`Shared::submit_as`] is: a Blob whose bytes someone just put.
+    pub async fn write_for(&self, command: Command, who: &Caller) -> Result<Done, Error> {
+        self.write_as(command, Some(who)).await.0.map(|(done, _)| done)
+    }
+
     /// [`Shared::write`], and the index of the log the change is at: this node has applied it.
     pub async fn write_at(&self, command: Command) -> Result<(Done, u64), Error> {
         self.write_as(command, None).await.0

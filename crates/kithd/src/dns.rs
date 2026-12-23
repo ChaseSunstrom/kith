@@ -526,14 +526,14 @@ pub fn zones_serving(
         })
         .collect();
     // The LAN addresses of the nodes that serve ingress: the IPv4 ones (AAAA is not answered), and
-    // not link-local, multicast or broadcast ones, which no client can reach a host at.
+    // not link-local, multicast or broadcast ones, which no client can reach a host at. (Nor a node
+    // whose ingress waits for its ports: another process answers there.)
     let ingress_ips: BTreeSet<Ipv4Addr> = store
         .serving()
         .into_iter()
         .filter(|node| {
-            node.status
-                .as_ref()
-                .is_some_and(|status| status["serves"]["ingress"] == true)
+            let serves = node.status.as_ref().map(|status| &status["serves"]);
+            serves.is_some_and(|serves| serves["ingress"] == true && serves["waiting"].is_null())
         })
         .filter_map(|node| match node.lan_address() {
             Some(IpAddr::V4(ip)) if !(ip.is_link_local() || ip.is_multicast() || ip.is_broadcast()) => Some(ip),
@@ -1633,6 +1633,21 @@ spec: {}
         );
         // A host under no zone is not ours: forwarded, as before.
         assert_eq!(ask(&zones, OUTSIDE, "other.example.org"), Err(None));
+    }
+
+    #[test]
+    fn exposed_hosts_are_not_answered_at_a_node_whose_ingress_waits_for_its_ports() {
+        let mut store = store(EXPOSED);
+        expose_nodes(&mut store);
+        let mut serves = |serves: Value| {
+            let status = json!({ "address": "192.0.2.11:7443", "serves": serves });
+            store.set_status("Node/edge-b", Some(status)).unwrap();
+            answers_of(&zones_of(&store, None).0, OUTSIDE, "www.example.test")
+        };
+        let waits = json!({ "ingress": true, "waiting": "port 443: another process listens on 192.0.2.11:443" });
+        assert_eq!(serves(waits), ["192.0.2.10"]);
+        // It has them: it is answered again.
+        assert_eq!(serves(json!({ "ingress": true })), ["192.0.2.10", "192.0.2.11"]);
     }
 
     #[test]
