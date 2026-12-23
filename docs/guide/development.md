@@ -168,6 +168,10 @@ budget.
 | one DNS answer from kithd | 2.9, 3.1, 3.5 ms | 15 ms |
 | boot to ready | 2.5 to 3.7 s to `kithd` answering, in a VM (see `boot` in [ci/compare.txt](../../ci/compare.txt)) | no VM runs in CI |
 
+Numbers to publish come from a machine that does nothing else. `python3 ci/quiet.py --list` names those runs
+(beside k3s, up to 3000 containers, the links between nodes); each starts only while the 1-minute load is
+under `--load` (4), after at most `--wait` minutes, or not at all (exit 75).
+
 Run `python3 ci/budgets.py --phases` to time 20 starts with the image already on the node.
 The script enables `KITH_TIMELINE` for each daemon. Each mark writes `kith-timeline NAME NANOS`
 to the log using CLOCK_MONOTONIC. With the variable unset, kithd writes no timing marks.
