@@ -1228,7 +1228,7 @@ async fn claim(State(shared): State<Arc<Shared>>, Json(request): Json<ClaimReque
           "metadata": { "name": format!("cluster-admin-{}", request.name) },
           "spec": { "role": "cluster-admin", "subjects": [request.name] } },
     ]);
-    let grant = serde_json::from_value(grant).expect("a Role and a RoleBinding with valid names");
+    let grant = kith_yaml::from_json(&grant).expect("a Role and a RoleBinding with valid names");
     let caller = crate::access::Caller::Identity(request.name.clone());
     let public = request.public_key.as_deref();
     let done = issue(&shared, &request.name, grant, caller, "claim", public).await;
@@ -1786,7 +1786,7 @@ async fn register(
     let node = serde_json::json!({
         "apiVersion": kith_api::API_VERSION, "kind": "Node", "metadata": { "name": name }, "spec": {},
     });
-    let node: kith_api::Resource = serde_json::from_value(node).expect("a Node with a valid name");
+    let node: kith_api::Resource = kith_yaml::from_json(&node).expect("a Node with a valid name");
     let known = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
         store.store.get(&node_key(name)).is_some()
@@ -2324,7 +2324,7 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
         "apiVersion": kith_api::API_VERSION, "kind": "Node",
         "metadata": { "name": request.name }, "spec": spec,
     });
-    let mut node: kith_api::Resource = serde_json::from_value(node).expect("a Node with a valid name");
+    let mut node: kith_api::Resource = kith_yaml::from_json(&node).expect("a Node with a valid name");
     let together = request.mesh.is_some()
         && shared
             .store

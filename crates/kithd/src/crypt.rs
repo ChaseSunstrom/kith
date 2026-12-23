@@ -3188,7 +3188,7 @@ fn held_as(name: &str, id: &str, wrapped: &str) -> kith_api::Resource {
         "apiVersion": "kith.dev/v1", "kind": "NodeKey",
         "metadata": { "name": name }, "spec": { "id": id, "wrapped": wrapped },
     });
-    serde_json::from_value(held).expect("a NodeKey")
+    kith_yaml::from_json(&held).expect("a NodeKey")
 }
 
 #[cfg(test)]

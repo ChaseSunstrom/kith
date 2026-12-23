@@ -55,7 +55,7 @@ struct Zone {
 }
 
 fn spec<S: serde::de::DeserializeOwned>(resource: &Resource) -> Result<S, String> {
-    serde_json::from_value(resource.spec.clone()).map_err(|e| format!("cannot read this {}: {e}", resource.kind))
+    kith_yaml::from_json(&resource.spec).map_err(|e| format!("cannot read this {}: {e}", resource.kind))
 }
 
 /// The records one DNSRecord stands for, in the zone with this `domain` and default `ttl`.
@@ -382,7 +382,7 @@ pub fn zones_serving(
     // also named under every Service that selects its Workload: `<workload>-<replica>.<service>.
     // <namespace>.svc.cluster.local` (a StatefulSet's pod names).
     for service in store.list(Some("Service")) {
-        let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+        let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
             continue;
         };
         if !one_label(service) {

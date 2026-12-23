@@ -653,7 +653,7 @@ pub fn new_identity(name: &str) -> Resource {
     let new = serde_json::json!({
         "apiVersion": kith_api::API_VERSION, "kind": "Identity", "metadata": { "name": name }, "spec": {},
     });
-    serde_json::from_value(new).expect("an Identity with a valid name")
+    kith_yaml::from_json(&new).expect("an Identity with a valid name")
 }
 
 /// May a bare entry (not a signed one) be applied to `store`? Under `spec.signing: required`

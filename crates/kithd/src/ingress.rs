@@ -199,7 +199,7 @@ pub fn exposed(store: &Store, prefix: Ipv6Addr) -> (BTreeMap<String, Exposed>, B
 /// every node takes the same; none where no Cluster does (the LAN CA's own defaults then).
 pub(crate) fn lan_domains(store: &Store) -> Vec<String> {
     let said = store.list(Some("Cluster")).filter_map(|cluster| {
-        let domains = serde_json::from_value::<Vec<String>>(cluster.spec["lanDomains"].clone()).ok()?;
+        let domains = kith_yaml::from_json::<Vec<String>>(&cluster.spec["lanDomains"]).ok()?;
         // (A public domain an older binary logged is not read: `kinds::lan_domains` leaves it out.)
         (!domains.is_empty()).then(|| (cluster.key(), kith_api::kinds::lan_domains(&domains)))
     });
@@ -225,7 +225,7 @@ fn exposed_in(
         store.born(&key).unwrap_or_else(oldest)
     };
     let kept = store.list(Some("Namespace")).filter_map(|namespace| {
-        let spec = serde_json::from_value::<NamespaceSpec>(namespace.spec.clone()).ok()?;
+        let spec = kith_yaml::from_json::<NamespaceSpec>(&namespace.spec).ok()?;
         (!spec.hosts.is_empty()).then_some((namespace.metadata.name.as_str(), spec))
     });
     let kept = crate::resource_index(kept);
@@ -256,7 +256,7 @@ fn exposed_in(
         until.is_some_and(|until| until <= at)
     });
     for service in services.iter().copied() {
-        let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+        let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
             continue;
         };
         let port = spec.ports.iter().find(|port| port.protocol != Some(Protocol::Udp));
@@ -374,7 +374,7 @@ fn lan_hosts(
     refused: &mut BTreeMap<String, String>,
 ) {
     for service in services {
-        let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+        let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
             continue;
         };
         let Some(name) = spec.lan_name(&service.metadata.name) else {
@@ -428,7 +428,7 @@ pub fn lan_admitted(store: &Store, resources: &[Resource]) -> Result<(), String>
         return Ok(());
     }
     let named = |service: &Resource| {
-        let spec = serde_json::from_value::<ServiceSpec>(service.spec.clone()).ok()?;
+        let spec = kith_yaml::from_json::<ServiceSpec>(&service.spec).ok()?;
         spec.lan_name(&service.metadata.name)
     };
     let keys: std::collections::BTreeSet<String> = batch.iter().map(|service| service.key()).collect();
@@ -459,7 +459,7 @@ pub fn lan_admitted(store: &Store, resources: &[Resource]) -> Result<(), String>
 
 fn secret(store: &Store, key: &str) -> BTreeMap<String, String> {
     let spec = store.get(key).map(|secret| secret.spec.clone());
-    let spec = spec.and_then(|spec| serde_json::from_value::<SecretSpec>(spec).ok());
+    let spec = spec.and_then(|spec| kith_yaml::from_json::<SecretSpec>(&spec).ok());
     spec.map(|spec| spec.data).unwrap_or_default()
 }
 
@@ -1442,7 +1442,7 @@ fn tls_resource(key: &str, data: Value) -> Result<Resource, String> {
         "apiVersion": "kith.dev/v1", "kind": kind,
         "metadata": { "name": name, "namespace": namespace }, "spec": { "data": data },
     });
-    let secret: Resource = serde_json::from_value(secret).map_err(|e| e.to_string())?;
+    let secret: Resource = kith_yaml::from_json(&secret).map_err(|e| e.to_string())?;
     secret.validated()
 }
 
@@ -1858,7 +1858,7 @@ pub(crate) fn thumbprint_map(thumbprint: &str) -> Result<Resource, String> {
         "apiVersion": "kith.dev/v1", "kind": "ConfigMap",
         "metadata": { "name": name, "namespace": namespace }, "spec": { "data": { "thumbprint": thumbprint } },
     });
-    serde_json::from_value::<Resource>(map)
+    kith_yaml::from_json::<Resource>(&map)
         .map_err(|e| e.to_string())
         .and_then(|map| map.validated())
 }

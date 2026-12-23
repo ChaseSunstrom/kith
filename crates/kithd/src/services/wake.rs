@@ -65,7 +65,7 @@ pub(super) fn admitted(store: &Store, prefix: Ipv6Addr, node: &str, behind: &[(S
 pub(super) fn ports(store: &Store, prefix: Ipv6Addr, table: &Table) -> Ports {
     let mut found = BTreeMap::new();
     for service in store.list(Some("Service")) {
-        let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+        let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
             continue;
         };
         let Some(start) = spec.scale_to_zero.as_ref().and_then(|zero| every(&zero.start)) else {
@@ -341,7 +341,7 @@ pub(super) fn decide(
     let mut targets: BTreeMap<String, Vec<(String, u16)>> = BTreeMap::new();
     if store.list(Some("Service")).any(|s| s.spec.get("scaleToZero").is_some()) {
         for service in store.list(Some("Service")) {
-            let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+            let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
                 continue;
             };
             let idle = spec.scale_to_zero.as_ref().and_then(|zero| every(&zero.idle));

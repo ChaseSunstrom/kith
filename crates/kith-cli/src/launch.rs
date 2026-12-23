@@ -87,7 +87,7 @@ fn resource(l: &Launch, kind: &str, name: &str) -> Result<Resource, String> {
         "metadata": { "name": name, "namespace": l.namespace },
         "spec": spec,
     });
-    serde_json::from_value::<Resource>(whole)
+    kith_yaml::from_json::<Resource>(&whole)
         .or_else(fail)?
         .validated()
         .or_else(fail)

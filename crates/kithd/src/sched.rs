@@ -68,7 +68,7 @@ fn control_only(guarded: &BTreeSet<String>, resource: &Resource) -> bool {
         return false;
     }
     let namespace = resource.metadata.namespace.as_deref().unwrap_or("default");
-    let template = serde_json::from_value::<kith_api::kinds::Template>(resource.spec["template"].clone());
+    let template = kith_yaml::from_json::<kith_api::kinds::Template>(&resource.spec["template"]);
     template.is_ok_and(|template| {
         let mut named = template.secrets();
         named.any(|name| guarded.contains(&format!("Secret/{namespace}/{name}")))
@@ -80,7 +80,7 @@ pub(crate) fn wants(resource: &Resource) -> Option<(u32, Amount, Option<kith_api
     let spec = resource.spec.clone();
     match resource.kind.as_str() {
         "Workload" => {
-            let spec: WorkloadSpec = serde_json::from_value(spec).ok()?;
+            let spec: WorkloadSpec = kith_yaml::from_json(&spec).ok()?;
             let amount = Amount::of_template(&spec.template);
             Some((spec.replicas.unwrap_or(1), amount, spec.placement))
         }
@@ -93,7 +93,7 @@ pub(crate) fn wants(resource: &Resource) -> Option<(u32, Amount, Option<kith_api
                 let this = s["observedRevision"].as_u64() == resource.metadata.revision;
                 this && s["state"] != "running" && !s["state"].is_null()
             });
-            let spec: JobSpec = serde_json::from_value(spec).ok()?;
+            let spec: JobSpec = kith_yaml::from_json(&spec).ok()?;
             (!over).then(|| (1, Amount::of_template(&spec.template), spec.placement))
         }
     }
@@ -102,7 +102,7 @@ pub(crate) fn wants(resource: &Resource) -> Option<(u32, Amount, Option<kith_api
 /// Where a NodeWorkload's copies are: replica number to node name, one for each node that
 /// matches. A node keeps its number while it matches; a new one takes the lowest free.
 fn every_node(resource: &Resource, nodes: &[Node], grace: Duration, control: bool) -> Option<Map<String, Value>> {
-    let mut spec: NodeWorkloadSpec = serde_json::from_value(resource.spec.clone()).ok()?;
+    let mut spec: NodeWorkloadSpec = kith_yaml::from_json(&resource.spec).ok()?;
     if control {
         spec.selector.insert(TRUST.into(), "control".into());
     }
@@ -267,7 +267,7 @@ pub(crate) fn decide(store: &Store, seen: Seen, grace: Duration, drain: Option<&
         if drain == Some(node.metadata.name.as_str()) {
             drain_on(&mut value);
         }
-        let spec = serde_json::from_value::<NodeSpec>(value).ok()?;
+        let spec = kith_yaml::from_json::<NodeSpec>(&value).ok()?;
         // A node that roams is away, not lost, however long: it keeps what it runs and
         // gets nothing new until it is back.
         let lost_for = lost_for.map(|lost| {

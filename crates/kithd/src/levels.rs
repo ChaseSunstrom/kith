@@ -116,7 +116,7 @@ fn status_text(resource: &Resource, field: &str) -> Option<String> {
 /// The TCP ports of a Service: none for one with UDP only, which the people's table cannot name
 /// (a level's Service with no ports is every port).
 fn tcp_ports(service: &Resource) -> Vec<u16> {
-    let Ok(spec) = serde_json::from_value::<ServiceSpec>(service.spec.clone()) else {
+    let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
         return Vec::new();
     };
     let ports: BTreeSet<u16> = spec
@@ -254,7 +254,7 @@ struct Candidate {
 
 fn candidate(resource: &Resource, node: &str, people64: Ipv6Addr, notes: &mut Vec<String>) -> Option<Candidate> {
     use base64::Engine as _;
-    let spec = serde_json::from_value::<RemotePeerSpec>(resource.spec.clone()).ok()?;
+    let spec = kith_yaml::from_json::<RemotePeerSpec>(&resource.spec).ok()?;
     let name = resource.metadata.name.clone();
     if spec.node != node {
         return None;
@@ -345,7 +345,7 @@ pub fn wanted(
         }
         let level = specs.entry(one.level.clone()).or_insert_with(|| {
             let resource = store.get(&format!("AccessLevel/{}", one.level))?;
-            serde_json::from_value(resource.spec.clone()).ok()
+            kith_yaml::from_json(&resource.spec).ok()
         });
         let Some(spec) = level else {
             notes.push(format!("peer {}: level {} is not there: left out", one.name, one.level));

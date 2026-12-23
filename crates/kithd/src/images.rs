@@ -185,7 +185,7 @@ pub(crate) fn failed_fields(why: &str, failures: u32, now: u64) -> Value {
 /// The Images of volumes on `me` that are to be made at `now`.
 fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
     let job = |image: &kith_api::Resource| {
-        let spec: ImageSpec = serde_json::from_value(image.spec.clone()).ok()?;
+        let spec: ImageSpec = kith_yaml::from_json(&image.spec).ok()?;
         let namespace = image.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let dir = crate::volumes::dir(store, &namespace, &spec.volume).filter(|dir| dir.node == me)?;
         let status = image.status.as_ref().unwrap_or(&Value::Null);
@@ -570,7 +570,7 @@ fn found(store: &Store, path: &str) -> Option<(String, String)> {
     let (namespace, name, manifest, which) = asked(path)?;
     let image = store.get(&format!("Image/{namespace}/{name}"))?;
     let status = image.status.as_ref()?;
-    let spec: ImageSpec = serde_json::from_value(image.spec.clone()).ok()?;
+    let spec: ImageSpec = kith_yaml::from_json(&image.spec).ok()?;
     let digest = status["digest"].as_str()?.strip_prefix("sha256:")?;
     let sha = match which.strip_prefix("sha256:") {
         Some(sha) if manifest => (sha == digest).then_some(sha)?,

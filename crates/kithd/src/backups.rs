@@ -82,7 +82,7 @@ pub fn undone(store: &Store, me: &str, since: (u64, u64), why: &str) -> Vec<(Str
 /// The Backups of volumes on `me` that are due at `now`.
 fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {
-        let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).ok()?;
+        let spec: BackupSpec = kith_yaml::from_json(&backup.spec).ok()?;
         let namespace = backup.metadata.namespace.clone().unwrap_or_else(|| "default".into());
         let status = backup.status.as_ref().unwrap_or(&Value::Null);
         let backups = status["backups"].as_array();
@@ -970,7 +970,7 @@ fn bucket(shared: &Shared, namespace: &str, s3: &S3) -> Result<Bucket, String> {
     let state = shared.store.lock().expect("a handler panicked holding the store");
     let key = format!("Secret/{namespace}/{}", s3.secret);
     let secret = state.store.get(&key).ok_or(format!("{key} is not there"))?;
-    let secret: SecretSpec = serde_json::from_value(secret.spec.clone()).map_err(|e| e.to_string())?;
+    let secret: SecretSpec = kith_yaml::from_json(&secret.spec).map_err(|e| e.to_string())?;
     let field = |name: &str| secret.data.get(name).cloned().ok_or(format!("{key} has no {name}"));
     Ok(Bucket {
         endpoint: s3.endpoint.trim_end_matches('/').to_string(),
@@ -1828,7 +1828,7 @@ pub async fn restore(
             .store
             .get(&key)
             .ok_or_else(|| ApiError::Store(Error::NotFound(key.clone())))?;
-        let spec: BackupSpec = serde_json::from_value(backup.spec.clone()).map_err(|e| invalid(e.to_string()))?;
+        let spec: BackupSpec = kith_yaml::from_json(&backup.spec).map_err(|e| invalid(e.to_string()))?;
         let (dir, cap) = which.target(&state.store, &namespace, &spec.volume).map_err(invalid)?;
         let backups = backup.status.as_ref().and_then(|status| status["backups"].as_array());
         let made = |at: u64| {

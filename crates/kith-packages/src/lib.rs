@@ -276,7 +276,7 @@ impl Package {
             "metadata": { "name": format!("{}-{}", self.meta.name, self.meta.version) },
             "spec": { "version": self.meta.version, "files": self.files },
         });
-        let resource: Resource = serde_json::from_value(resource).map_err(|e| e.to_string())?;
+        let resource: Resource = kith_yaml::from_json(&resource).map_err(|e| e.to_string())?;
         resource.validated()
     }
 
@@ -507,7 +507,7 @@ impl Package {
         // The name alone, then the resource an install makes of it, `<name>-<version>`: a version with a
         // `+`, or a long name with a version, is refused there, so it is said here too.
         let name = json!({ "apiVersion": "kith.dev/v1", "kind": "Package", "metadata": { "name": self.meta.name }, "spec": { "version": "0.0.0" } });
-        let named = serde_json::from_value::<Resource>(name).map_err(|e| e.to_string());
+        let named = kith_yaml::from_json::<Resource>(&name).map_err(|e| e.to_string());
         if let Err(e) = named.and_then(Resource::validated) {
             wrong.push(format!("package.yaml: {e}"));
         } else if let Err(e) = self.resource() {

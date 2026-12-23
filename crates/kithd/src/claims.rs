@@ -130,7 +130,7 @@ fn resolve_one(store: &Store, namespace: &str, claim: &DeviceClaimSpec) -> Resul
                     "Seat {seat} is not given to namespace {namespace} (its {NAMESPACES} label)"
                 ));
             }
-            let seat: SeatSpec = serde_json::from_value(found.spec.clone()).map_err(|e| format!("Seat {seat}: {e}"))?;
+            let seat: SeatSpec = kith_yaml::from_json(&found.spec).map_err(|e| format!("Seat {seat}: {e}"))?;
             ("the seat", seat.devices)
         }
         (None, None, false) => {
@@ -172,7 +172,7 @@ fn resolve_one(store: &Store, namespace: &str, claim: &DeviceClaimSpec) -> Resul
             ));
         }
         let spec: DeviceSpec =
-            serde_json::from_value(device.spec.clone()).map_err(|e| format!("Device {name}: {e}"))?;
+            kith_yaml::from_json(&device.spec).map_err(|e| format!("Device {name}: {e}"))?;
         on.push((spec.node, name.clone()));
     }
     // A selector over Devices on several nodes takes those of the lowest-named: one like them
@@ -226,7 +226,7 @@ pub fn resolve(store: &Store) -> Claims {
     #[cfg(test)]
     RESOLUTIONS.set(RESOLUTIONS.get() + 1);
     let claims = store.list(Some("DeviceClaim")).map(|claim| {
-        let spec: Result<DeviceClaimSpec, _> = serde_json::from_value(claim.spec.clone());
+        let spec: Result<DeviceClaimSpec, _> = kith_yaml::from_json(&claim.spec);
         let shared = spec.as_ref().is_ok_and(|spec| spec.access == Some(Access::Shared));
         let share = spec
             .as_ref()
@@ -646,7 +646,7 @@ fn granted_with(
         // nodes, and the nodes of NVIDIA's driver but the one that sets a screen's mode.
         let drawn = held.seat.as_ref().filter(|(_, client)| *client);
         let drawn = drawn.and_then(|(seat, _)| store.get(&format!("Seat/{seat}")));
-        let drawn = drawn.and_then(|seat| serde_json::from_value::<SeatSpec>(seat.spec.clone()).ok());
+        let drawn = drawn.and_then(|seat| kith_yaml::from_json::<SeatSpec>(&seat.spec).ok());
         let mut sockets = Vec::new();
         let drawn = drawn
             .map(|seat| {
@@ -665,7 +665,7 @@ fn granted_with(
             let Some(device) = store.get(&format!("Device/{name}")) else {
                 continue;
             };
-            let Ok(spec) = serde_json::from_value::<DeviceSpec>(device.spec.clone()) else {
+            let Ok(spec) = kith_yaml::from_json::<DeviceSpec>(&device.spec) else {
                 continue;
             };
             if spec.node != me || !(whole || spec.class == DeviceClass::Gpu) {

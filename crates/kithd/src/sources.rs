@@ -779,7 +779,7 @@ fn plan(store: &Store, fetches: &Fetches) -> Vec<Step> {
         let Some(fetched) = fetches.get(&key) else {
             continue;
         };
-        let Ok(spec) = serde_json::from_value::<SourceSpec>(source.spec.clone()) else {
+        let Ok(spec) = kith_yaml::from_json::<SourceSpec>(&source.spec) else {
             continue;
         };
         let live = source.status.as_ref();
@@ -1084,7 +1084,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
             fetches.retain(|key, _| there.contains(key));
             let mut due = Vec::new();
             for (key, spec, login) in &sources {
-                let Ok(source) = serde_json::from_value::<SourceSpec>(spec.clone()) else {
+                let Ok(source) = kith_yaml::from_json::<SourceSpec>(spec) else {
                     continue;
                 };
                 // (`approve` is no reason to fetch again: it is about what was fetched.)
@@ -1129,7 +1129,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 fetches.clear();
             }
             for (key, spec, _) in &sources {
-                let Ok(source) = serde_json::from_value::<SourceSpec>(spec.clone()) else {
+                let Ok(source) = kith_yaml::from_json::<SourceSpec>(spec) else {
                     continue;
                 };
                 let every = interval(&source);

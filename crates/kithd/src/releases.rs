@@ -121,7 +121,7 @@ pub(crate) fn bob_is(store: &mut Store, nth: usize) {
         "apiVersion": kith_api::API_VERSION, "kind": "Identity",
         "metadata": { "name": "bob" }, "spec": { "publicKey": bobs_key(nth).0 },
     });
-    store.apply(serde_json::from_value(identity).unwrap()).unwrap();
+    store.apply(kith_yaml::from_json(&identity).unwrap()).unwrap();
 }
 
 /// For tests: `bob`'s mark on what he applied with his key `nth`, as the API writes it
@@ -354,7 +354,7 @@ fn shared_values(store: &Store, key: &str) -> Result<(Stamp, Option<Value>), Str
     let Some(map) = store.get(key) else {
         return Ok((None, None));
     };
-    let spec = serde_json::from_value::<ConfigMapSpec>(map.spec.clone()).map_err(|e| format!("{key}: {e}"))?;
+    let spec = kith_yaml::from_json::<ConfigMapSpec>(&map.spec).map_err(|e| format!("{key}: {e}"))?;
     let values = match spec.data.get("values") {
         None => None,
         Some(source) => {
@@ -376,7 +376,7 @@ fn inputs<'a>(
     release: &Resource,
     preview: bool,
 ) -> Result<(Inputs, &'a Resource, Vec<Value>), String> {
-    let spec: ReleaseSpec = serde_json::from_value(release.spec.clone()).map_err(|e| e.to_string())?;
+    let spec: ReleaseSpec = kith_yaml::from_json(&release.spec).map_err(|e| e.to_string())?;
     // (An upgrade's preview is what moving would do: it is not held back.)
     let pin = pinned(store, release).filter(|_| !preview);
     let package = package(
@@ -1082,7 +1082,7 @@ fn hook_problem(resource: &Resource) -> Option<String> {
 /// known. Never what its Package says now: that may be gone, or of a version that was never installed.
 pub fn recorded_hooks(record: Option<&Value>) -> Result<Vec<Resource>, String> {
     let record = record.ok_or("there is no record of its delete hooks (it was installed before kithd kept one)")?;
-    let hooks = serde_json::from_value::<Vec<Resource>>(record.clone());
+    let hooks = kith_yaml::from_json::<Vec<Resource>>(record);
     let hooks = hooks.map_err(|e| format!("the record of its delete hooks cannot be read: {e}"))?;
     let odd = |hook: &&Resource| hook.kind != "Job" || !for_delete(hook);
     match hooks.iter().find(odd) {
