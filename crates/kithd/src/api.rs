@@ -539,7 +539,7 @@ fn back_takes(store: &Store, key: &str, to: u64) -> Vec<Right> {
 /// with an Identity's name on it is refused.
 ///
 /// Not every route an Identity reaches is decided here. Seat activity (`seats.rs`), `/v1/lock`
-/// and the duress routes (`crypt.rs`), blobs, volume files, restores and the node routes of
+/// and the duress routes (`crypt.rs`), volume files, restores and the node routes of
 /// `cluster.rs` ask [`permit`] as the request arrives and then `submit` or `write` with no
 /// caller: they are decided once, and a Role taken away meanwhile does not stop them (T-0555).
 /// Every member runs this at apply too (`access_sign::admit`), so it decides from the entry and the

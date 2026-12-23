@@ -207,6 +207,7 @@ fn a_second_signal_ends_a_stopping_kithd() {
 fn a_held_request_does_not_hold_a_stop() {
     use std::io::Write;
     let mut daemon = Daemon::start("held-request");
+    settled(&daemon);
     let g = watch_request(&daemon, "")["generation"].as_u64().unwrap();
     let mut held = connect(&daemon.dir);
     held.write_all(b"GET /v1/resources HTTP/1.1\r\nHost: x\r\n").unwrap();
@@ -524,6 +525,13 @@ fn readme_first_run_is_what_happens() {
     if !e2e() {
         return;
     }
+    // (What the page asks of the machine besides the toolchain.)
+    let scope = ["--user", "--scope", "--quiet"];
+    let session = Command::new("systemd-run").args(scope).arg("true").status();
+    if !session.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: the first run needs a systemd user session (`systemd-run --user --scope true` fails here)");
+        return;
+    }
     let readme = include_str!("../../../README.md");
     let part = readme
         .split("\n## First run\n")
@@ -579,14 +587,20 @@ fn readme_first_run_is_what_happens() {
             let mut said = String::new();
             match words.as_slice() {
                 // (Where the page's kithd keeps its socket and state is this user's own: here, the directory.)
-                ["kithd", "&"] => {
+                // (`systemd-run --scope` becomes what it runs: the child is kithd itself.)
+                ["systemd-run", "--user", "--scope", "--quiet", "kithd", "&"] => {
                     let log = std::fs::File::create(dir.join("kithd.log")).unwrap();
-                    let mut command = Command::new(kithd);
-                    command
-                        .current_dir(&dir)
-                        .args(["--state", "state", "--registry-port", "0", "--socket"]);
+                    let mut command = Command::new("systemd-run");
+                    command.args(scope).arg(kithd).current_dir(&dir).args([
+                        "--state",
+                        "state",
+                        "--registry-port",
+                        "0",
+                        "--socket",
+                    ]);
+                    // (With a folder before it, as the page's socket has.)
                     let child = command
-                        .arg("kithd.sock")
+                        .arg("./kithd.sock")
                         .stdin(Stdio::null())
                         .stderr(log)
                         .spawn()
@@ -1119,15 +1133,19 @@ fn watch_read(mut stream: std::os::unix::net::UnixStream) -> serde_json::Value {
     serde_json::from_str(body).unwrap()
 }
 
-#[test]
-fn watch_reports_changes() {
-    let daemon = Daemon::start("watch");
-    // Each format mark advances the watch generation even on a single
-    // node. Finish the initial upgrade before measuring an idle store.
+/// Each format mark advances the watch generation even on a single
+/// node. Finish the initial upgrade before measuring an idle store.
+fn settled(daemon: &Daemon) {
     let format = format!("store format: {}", kith_store::FORMAT);
     wait_for("the last store format mark", || {
         daemon.ok(&["node", "status"]).lines().any(|line| line == format)
     });
+}
+
+#[test]
+fn watch_reports_changes() {
+    let daemon = Daemon::start("watch");
+    settled(&daemon);
     daemon.apply(CONFIG);
     let now = watch_request(&daemon, "");
     let g = now["generation"].as_u64().unwrap();

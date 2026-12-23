@@ -449,7 +449,7 @@ async fn scanned(
     };
     if let Some((cluster, there)) = there {
         let mut url =
-            reqwest::Url::parse(&format!("https://{}/v1/scan/", there.address)).map_err(|e| io(e.to_string()))?;
+            reqwest::Url::parse(&format!("https://{}/v1/scan", there.address)).map_err(|e| io(e.to_string()))?;
         url.path_segments_mut()
             .map_err(|()| io("an address with no path".into()))?
             .push(node);

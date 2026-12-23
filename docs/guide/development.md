@@ -38,12 +38,19 @@ so a missing target fails the run.
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo test --workspace
-KITH_E2E=1 cargo test -p kithd -p kith-runtime --test e2e   # pulls an image and runs containers
+python3 ci/e2e.py                # the opt-in tests (KITH_E2E=1): clusters, containers, the README's first run; five minutes
 cargo clippy --workspace --all-targets -- -D warnings
 python3 ci/budgets.py            # binary-size and memory budgets, enforced in CI
 python3 ci/bench.py              # the plan's numbers for one node: cached start < 150 ms, 20+ containers under 30 MB of kithd
 python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service name's lookup, one request; a runtime that cannot run here says why
 ```
+
+A plain `cargo test` leaves the opt-in tests out, and GitHub's CI does not run them, so
+`python3 ci/e2e.py` is part of every full check before a merge. It names each test that could not run on
+your machine (`SKIPPED target: test: why`) and fails when one fails or when the README's first run was
+skipped. Before a release, run `python3 ci/e2e.py --release`: the upgrade test must then run too, beside
+the last release's kithd, which is built once from its tag and kept in `~/.cache/kith/older`
+(`--older REV` names another commit; while no release has a tag, `UNRELEASED` in the script does).
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
 that is not pushed:

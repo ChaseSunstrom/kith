@@ -47,8 +47,9 @@ fn receiving(state: &Path) -> PathBuf {
 
 /// The status field that names the Volume's primary epoch: new each time the primary changes.
 pub const EPOCH: &str = "primary-epoch";
-/// The handover fields of a Volume's status: a drain's ask, its answer, and its error.
-pub const HANDOVER: [&str; 3] = ["handover", "handover-done", "handover-error"];
+/// The handover fields of a Volume's status: an admin's request (`kith volume move`), the ask of the
+/// copy (a drain's too), its answer, and its error. The leader works handovers out while any is there.
+pub const HANDOVER: [&str; 4] = ["move", "handover", "handover-done", "handover-error"];
 /// What a Volume's status says of its copies (kept when the rest of it is worked out again).
 /// (`handover*`: a drain's request that a copy take the Volume over, and its answer: see
 /// [`handover_writes`].)
@@ -364,11 +365,12 @@ pub fn handover_writes(
                         .then(|| error["why"].as_str())
                         .flatten()
                 });
-            if let Some(why) = failure {
+            // (Where it was asked to be, by this or because the old primary was lost: no failure then.)
+            if fields.get("primary").is_some_and(|primary| primary == requested) || dir.node == requested {
+                fields.insert("move".into(), Value::Null);
+            } else if let Some(why) = failure {
                 let error = handover_error(requested, now, why);
                 fields.insert("move-error".into(), error);
-                fields.insert("move".into(), Value::Null);
-            } else if fields.get("primary").is_some_and(|primary| primary == requested) || dir.node == requested {
                 fields.insert("move".into(), Value::Null);
             }
         }
@@ -1857,6 +1859,20 @@ mod tests {
         assert_eq!(fields["move-error"]["to"], "b");
     }
 
+    /// The old primary was lost and the copy asked for took over by that: the move came about.
+    #[test]
+    fn replicas_move_that_a_failover_finished_is_no_failure() {
+        let s = store(json!({"primary":"b","replicas":["c"],"move":"b"}));
+        let seen = |n: &str| (Some((4.0, 8e9)), (n == "a").then_some(Duration::from_secs(300)));
+        let plan = crate::sched::handovers(&s, &seen, Duration::from_secs(300), None, false);
+        assert!(plan[KEY].is_err());
+        let fields = &handover_writes(&s, &plan, 1000, &|_| false)[0].1;
+        assert!(
+            fields["move"].is_null() && !fields.contains_key("move-error"),
+            "{fields:?}"
+        );
+    }
+
     /// What the plan says of a drained `a`: the Volume goes to `b`.
     fn to_b() -> BTreeMap<String, Result<String, String>> {
         BTreeMap::from([(KEY.to_string(), Ok("b".to_string()))])
@@ -1969,7 +1985,7 @@ mod tests {
         assert_eq!(wanted(&late, "b"), Some((KEY.to_string(), 2000)));
         // `alone` is on one node (its replicas were lowered): what a handover left on it goes.
         let mut lowered = store(json!({ "primary": "a", "replicas": ["b"] }));
-        let left = json!({ "handover": { "to": "b", "at": 1 }, "handover-done": { "to": "b", "at": 1 },
+        let left = json!({ "move": "b", "handover": { "to": "b", "at": 1 }, "handover-done": { "to": "b", "at": 1 },
             "handover-error": { "to": "b", "at": 1, "why": "x" } });
         patch(
             &mut lowered,
@@ -1979,7 +1995,7 @@ mod tests {
         let alone: Vec<_> = writes.iter().filter(|(key, _)| key == "Volume/default/alone").collect();
         assert_eq!(alone.len(), 1, "{writes:?}");
         assert!(
-            alone[0].1.values().all(Value::is_null) && alone[0].1.len() == 3,
+            alone[0].1.values().all(Value::is_null) && alone[0].1.len() == 4,
             "{writes:?}"
         );
         patch(&mut lowered, writes);

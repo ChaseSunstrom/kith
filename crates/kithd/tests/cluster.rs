@@ -1215,7 +1215,10 @@ fn crypt_writes_at_a_follower() {
     wait_for("gamma to follow alpha", || gamma.nodes().len() == 3);
     let other = "b2".repeat(32);
     own_key(&alpha, &gamma, "gamma", &other, &"5ea1ed02".repeat(8)); // pragma: allowlist secret
-    wait_for("beta to hold gamma's key", || named_at(&beta, "gamma").is_some());
+    // (And that its recovery key was shown, which beta is asked about next: a write after the key's own.)
+    wait_for("beta to hold gamma's key, its recovery key shown", || {
+        named_at(&beta, "gamma").is_some_and(|key| key["status"]["recoverySeen"] == true)
+    });
     let shown = beta.ok(&["node", "duress", "--all"]);
     let code = duress_key_of(&shown);
     let public: String = code
@@ -2495,6 +2498,10 @@ fn a_scan_named_for_another_node_is_passed_on_to_it() {
     wait_for("two nodes with addresses", || {
         alpha.nodes().iter().filter(|(_, at)| !at.is_empty()).count() == 2
     });
+    // (Beta refuses alpha's certificate until it has the store that names alpha.)
+    wait_for("beta to have the store", || {
+        beta.kith(&["get", "node"]).0 == 0 && beta.nodes().len() == 2
+    });
 
     // Open: alpha has beta's address, so the scan is passed on, and the not-on-node answer is beta's.
     let (code, _, err) = alpha.kith(&["image", "scan", "registry.invalid/none:1", "--node", "beta"]);
@@ -3245,7 +3252,15 @@ fn a_workload_runs_as_an_identity() {
         code == "403" && said.contains("not placed on node alpha"),
         "{code} {said}"
     );
-    let (code, cert) = ask(&betas);
+    // (Beta's own kithd asks as well, to start the pod: where it was first, this minute's is given.)
+    let until = Instant::now() + Duration::from_secs(150);
+    let (code, cert) = loop {
+        let answer = ask(&betas);
+        if answer.0 != "429" || Instant::now() > until {
+            break answer;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
     assert_eq!(code, "200", "{cert}");
     let (code, said) = ask(&betas);
     assert_eq!(code, "429", "once a minute: {said}");
@@ -3701,7 +3716,9 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
         node.ok(&["apply", "-f", "apply.yaml"]);
     };
     // A Secret nothing places, a certificate kept by hand for a host nothing exposes, and a
-    // Service exposed at a host, through the nodes that serve ingress.
+    // Service exposed at a host, through the nodes that serve ingress. (Not on port 80: each node
+    // listens on the Service's address too, and here they share one network namespace, where
+    // another node's listener would keep the edge's ingress from port 80 of every address.)
     let (unplaced, gone) = ("the-word-nothing-places", "the-key-of-a-host-nothing-exposes");
     apply(
         &alpha,
@@ -3710,7 +3727,7 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
              apiVersion: kith.dev/v1\nkind: Secret\nmetadata: {{ name: tls-gone.example.test }}\n\
              spec: {{ data: {{ tls.crt: none, tls.key: {gone} }} }}\n---\n\
              apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: shop }}\nspec:\n  selector: {{ app: shop }}\n  \
-             ports: [{{ port: 80, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
+             ports: [{{ port: 8080, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
         ),
     );
     // A plain worker, and a worker whose token says it serves ingress.
