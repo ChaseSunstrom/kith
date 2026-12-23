@@ -365,11 +365,12 @@ pub fn handover_writes(
                         .then(|| error["why"].as_str())
                         .flatten()
                 });
-            if let Some(why) = failure {
+            // (Where it was asked to be, by this or because the old primary was lost: no failure then.)
+            if fields.get("primary").is_some_and(|primary| primary == requested) || dir.node == requested {
+                fields.insert("move".into(), Value::Null);
+            } else if let Some(why) = failure {
                 let error = handover_error(requested, now, why);
                 fields.insert("move-error".into(), error);
-                fields.insert("move".into(), Value::Null);
-            } else if fields.get("primary").is_some_and(|primary| primary == requested) || dir.node == requested {
                 fields.insert("move".into(), Value::Null);
             }
         }
@@ -1856,6 +1857,20 @@ mod tests {
         let fields = &handover_writes(&s, &plan, 1000, &|_| false)[0].1;
         assert!(!fields.contains_key("primary") && fields["move"].is_null());
         assert_eq!(fields["move-error"]["to"], "b");
+    }
+
+    /// The old primary was lost and the copy asked for took over by that: the move came about.
+    #[test]
+    fn replicas_move_that_a_failover_finished_is_no_failure() {
+        let s = store(json!({"primary":"b","replicas":["c"],"move":"b"}));
+        let seen = |n: &str| (Some((4.0, 8e9)), (n == "a").then_some(Duration::from_secs(300)));
+        let plan = crate::sched::handovers(&s, &seen, Duration::from_secs(300), None, false);
+        assert!(plan[KEY].is_err());
+        let fields = &handover_writes(&s, &plan, 1000, &|_| false)[0].1;
+        assert!(
+            fields["move"].is_null() && !fields.contains_key("move-error"),
+            "{fields:?}"
+        );
     }
 
     /// What the plan says of a drained `a`: the Volume goes to `b`.
