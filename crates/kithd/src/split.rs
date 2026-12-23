@@ -1297,7 +1297,7 @@ fn one_by_one(
         }
         // (A system on trial is not to be found good for its root part's long life: it ends, as it did.)
         if crate::os::on_trial() {
-            return Ok(Over::Failed(why));
+            return Ok(Over::Failed(format!("{why}, before this system was found good")));
         }
         // What no other serving part is started beside. (Asked again once the lanes are done: the last call
         // of one may be what panics.)

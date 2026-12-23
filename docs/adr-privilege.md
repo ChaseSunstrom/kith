@@ -275,7 +275,8 @@ up to 10 minutes; then `begins`, `settle`, a new admin socket, new sockets and a
 runs from what the root part holds, by the mark each unit was started as, and what ended meanwhile, with how: a Job that is done is not
 run again. What was made and not started is removed, and made again where it is wanted. A program somebody ran in a container ends.
 What was told once stays told: a later serving part that tells it otherwise ends both, for either may be the
-one that lied. Both parts end, and what started kithd starts both, where the system is on trial, a thread of the
+one that lied. Both parts end, and what started kithd starts both, where the system is on trial (on kith OS that is
+so for the first 10 s after each start of kithd too, and for a minute after a hand-over to it), a thread of the
 root part panicked, the threads do not finish in time (a big volume given or a big image unpacked may take
 minutes), or the next serving part cannot be started. Told to stop in the wait, the root part ends what runs
 itself. **It heals a crash and not a break-in**: what

@@ -517,7 +517,8 @@ ends, so does the second, and what started kithd (systemd, or kith OS) starts bo
 containers go on through that too; on any other system they are started again**, as when kithd is started
 again there without the flag. When the second process keeps failing, the first waits longer each time
 before it starts another, up to 10 minutes, and says so. One that does not say for 5 minutes that it runs is
-ended and started again the same way. **Both end where the second one leaves work behind that takes more than
+ended and started again the same way. On kith OS both are started again where the second one ends in the first
+seconds after kithd started, and containers go on through that. **Both end, too, where the second one leaves work behind that takes more than
 90 s**: a Volume of very many files being given to its user, or a very big image being unpacked. A Job that
 finishes while the second process is away is not run again. A command that runs in a container (`kith exec`) ends with it.
 

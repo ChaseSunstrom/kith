@@ -146,6 +146,9 @@ EOF
             # The serving part killed alone: the root part goes on and starts another (T-0568).
             [ "$(said_count "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' G)" -ge 2 ] || fail "kithd was not two processes again after it was killed"
             ends=$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)
+            # (Not in the first ten seconds of a kithd, `GOOD` in init.rs: till its slot is called good both parts
+            # end together, so that a system that fails at once is not taken for one that runs.)
+            sleep 20
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"strikeserving"},"spec":{"retries":0,"template":{"exec":[
   {"name":"kill","command":["/var/lib/kith/tools/pod","kill","1","30","kithd-serving"]}]}}}]
