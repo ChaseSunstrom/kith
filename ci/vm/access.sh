@@ -120,9 +120,10 @@ print(f"{len(acked)} writes acknowledged of {len(writes)} tried, each held by al
             printf '%s' '[{"apiVersion":"kith.dev/v1","kind":"Role","metadata":{"name":"cluster-admin"},"spec":{"rules":[{"kinds":["*"],"verbs":["get","list","watch","delete","exec"]},{"kinds":["Role","RoleBinding","Workload","Service","Volume","AccessLevel","RemotePeer","Exit","Secret"],"verbs":["apply"]}]}}]' >"$work/people-role.json"
             api 1 POST /v1/apply "$work/people-role.json" >/dev/null || fail "the admin was not allowed to apply the people's kinds"
             # (Both on n3, which is what the volume they mount is for: n1, which ends the people's
-            # tunnels, has no pod of its own, and passes on what a phone sends all the same.)
+            # tunnels, has no pod of its own, and passes on what a phone sends all the same. It has a
+            # size, too small for the claim made at the end: one with none would be bound to that.)
             cat >"$work/people.json" <<EOF
-[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"on3"},"spec":{"node":"n3","path":"own"}},
+[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"on3"},"spec":{"node":"n3","path":"own","size":"16Mi"}},
  {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"echo","labels":{"app":"echo"}},"spec":{"replicas":1,"template":{"pod":true,"containers":[
   {"name":"echo","image":"kith.test/pod:1","command":["/bin/pod","echo"],"volumeMounts":[{"volume":"on3","path":"/here"}],"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
  {"apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"echo"},"spec":{"selector":{"app":"echo"},"ports":[{"port":80}]}},
