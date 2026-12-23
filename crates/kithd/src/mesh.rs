@@ -885,6 +885,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     active.id
                 ),
                 Err(e) => {
+                    asked = None;
                     eprintln!("kithd: mesh: taking away the key of {}: {e}", active.id);
                     rotation = Some(active);
                     moved = false;
@@ -925,6 +926,8 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     // (Kept first, as the commit is: a revert that fails is tried every pass, and a start in
                     // between gives up. The old key back before the others are told to forget the new one.)
                     Err(why) => {
+                        // (A key step that failed halfway leaves the peers unknown: they are told again below.)
+                        asked = None;
                         give_up(&active.id, done.as_ref());
                         match step(KeyStep::Revert) {
                             Ok(_) => {
