@@ -9,6 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/inside.rs"]
+mod inside;
 use common::unique;
 
 // Cargo sets the test attribute at build time. A separately invoked binary
@@ -3440,16 +3442,11 @@ impl Drop for Stop {
 fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
     require_e2e();
     let name = "ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret";
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact \"$1\" --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap(), name]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        return inside::again(&["-Urn"], "ip link set lo up", name);
     }
     use serde_json::json;
     let test = "ingress";
@@ -4243,16 +4240,12 @@ fn node_workload_runs_on_every_matching_node() {
 #[test]
 fn roaming_node_is_sent_the_store_over_the_mesh() {
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    let name = "roaming_node_is_sent_the_store_over_the_mesh";
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact roaming_node_is_sent_the_store_over_the_mesh --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap()]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        return inside::again(&["-Urn"], "ip link set lo up", name);
     }
     let ports = (free_port().to_string(), free_port().to_string());
     let alpha = Node::start(
@@ -4335,17 +4328,14 @@ fn mesh_address_of_a_lan_joined_node() {
         ));
     };
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
-        let unshare = |args: &[&str]| Command::new("unshare").arg("-Urn").args(args).status();
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    let name = "mesh_address_of_a_lan_joined_node";
+    if !inside::here(name) {
+        if !inside::can(&["-Urn"]) {
             return skip("no unprivileged user namespaces here (unshare -Urn)");
         }
-        let me = std::env::current_exe().unwrap();
         // (10.9.0.1 is the LAN here: the root part will not call a peer at a loopback address.)
-        let again = "ip link set lo up && ip addr add 10.9.0.1/32 dev lo && KITH_IN_NAMESPACE=1 exec \"$0\" --exact mesh_address_of_a_lan_joined_node --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap()]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        let setup = "ip link set lo up && ip addr add 10.9.0.1/32 dev lo";
+        return inside::again(&["-Urn"], setup, name);
     }
     let ports = (free_port().to_string(), free_port().to_string());
     let mesh = ["--mesh", &ports.0, "--mesh-interface", "kith-alpha"];
@@ -4584,11 +4574,10 @@ fn sh(command: &str) {
 /// the test is skipped (the reason is on stderr).
 fn in_rig(test: &str) -> bool {
     require_e2e();
-    if std::env::var_os("KITH_IN_NAMESPACE").is_some() {
+    if inside::here(test) {
         return true;
     }
-    let unshare = |args: &[&str]| Command::new("unshare").arg("-Urnm").args(args).status();
-    if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+    if !inside::can(&["-Urnm"]) {
         eprintln!("skipped: no unprivileged user namespaces here (unshare -Urnm)");
         return false;
     }
@@ -4598,13 +4587,9 @@ fn in_rig(test: &str) -> bool {
             return false;
         }
     }
-    let me = std::env::current_exe().unwrap();
     // (A tmpfs on /run: `ip netns add` writes there.)
-    let again = format!(
-        "mount -t tmpfs none /run && ip link set lo up && KITH_IN_NAMESPACE=1 exec \"$0\" --exact {test} --nocapture"
-    );
-    let status = unshare(&["sh", "-c", &again, me.to_str().unwrap()]).unwrap();
-    assert!(status.success(), "the test failed inside its namespaces");
+    let setup = "mount -t tmpfs none /run && ip link set lo up";
+    inside::again(&["-Urnm"], setup, test);
     false
 }
 

@@ -537,8 +537,18 @@ mod tests {
             }
             let again = format!("KITH_IN_NAMESPACE=1 exec \"$0\" --exact {me} --nocapture");
             let exe = std::env::current_exe().unwrap();
-            let status = unshare(&["sh", "-c", &again, exe.to_str().unwrap()]).unwrap();
-            assert!(status.success(), "the test failed inside its namespace");
+            let run = Command::new("unshare")
+                .args(["-Urn", "sh", "-c", &again])
+                .arg(exe)
+                .output();
+            let run = run.unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            // (A program that ran no test ends well too.)
+            assert!(
+                run.status.success() && said.contains("1 passed"),
+                "the test failed inside its namespace: {said}{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
             return;
         }
         let ip = |args: &str| {

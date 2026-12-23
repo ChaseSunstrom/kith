@@ -7,6 +7,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/inside.rs"]
+mod inside;
+
 const RESOLVED: &str = "/usr/lib/systemd/systemd-resolved";
 const DBUS_CONF: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>system</type><listen>unix:path=/run/dbus/system_bus_socket</listen><auth>EXTERNAL</auth>
@@ -46,7 +49,7 @@ fn free_port() -> u16 {
 #[test]
 fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes_them_back() {
     let name = "resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes_them_back";
-    if std::env::var_os("KITH_IN_NAMESPACE").is_none() {
+    if !inside::here(name) {
         let tools = Path::new(RESOLVED).exists()
             && ["dbus-daemon", "resolvectl", "getent", "ip", "mount"]
                 .iter()
@@ -54,21 +57,12 @@ fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes
         if !tools {
             return eprintln!("skipped: needs systemd-resolved, resolvectl, dbus-daemon, getent, ip");
         }
-        let unshare = |args: &[&str]| {
-            Command::new("unshare")
-                .args(["-Urnm", "--map-auto"])
-                .args(args)
-                .status()
-        };
-        if !unshare(&["true"]).is_ok_and(|status| status.success()) {
+        let flags = ["-Urnm", "--map-auto"];
+        if !inside::can(&flags) {
             return eprintln!("skipped: no unprivileged user namespaces here (unshare -Urnm --map-auto)");
         }
-        let me = std::env::current_exe().unwrap();
-        let again = "ip link set lo up && mount -t tmpfs tmpfs /run && mkdir -p /run/dbus /run/systemd/resolve \
-                     && KITH_IN_NAMESPACE=1 exec \"$0\" --exact \"$1\" --nocapture";
-        let status = unshare(&["sh", "-c", again, me.to_str().unwrap(), name]).unwrap();
-        assert!(status.success(), "the test failed inside its namespace");
-        return;
+        let setup = "ip link set lo up && mount -t tmpfs tmpfs /run && mkdir -p /run/dbus /run/systemd/resolve";
+        return inside::again(&flags, setup, name);
     }
 
     let built = Command::new(env!("CARGO"))
