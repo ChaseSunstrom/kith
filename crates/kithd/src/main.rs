@@ -1464,6 +1464,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             modules: modules::status(),
             trial: os::on_trial(),
             lock: lock.clone(),
+            system: update::system(),
         };
         split::start(split::Start {
             told,

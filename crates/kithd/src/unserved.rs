@@ -32,7 +32,9 @@ pub async fn run(shared: Arc<crate::Shared>, split: bool, mut stopping: tokio::s
             let held = shared.store.lock().expect("a handler panicked holding the store");
             let mut clusters = held.store.list(Some("Cluster"));
             let house = clusters.any(|cluster| cluster.spec["home"]["address"].is_string());
-            (writes(&held.store, &me, split, leads, (checked, now)), house)
+            let system = crate::split::told().and_then(|told| told.system.as_ref());
+            let system = system.filter(|_| !crate::os::on_trial());
+            (writes(&held.store, &me, split, leads, (checked, now), system), house)
         };
         // (Held by the leader alone, and no object says who holds it but once somebody does.)
         if std::mem::replace(&mut homeless, split && leads && house) != homeless && homeless {
@@ -70,8 +72,15 @@ fn fields(value: Value) -> Map<String, Value> {
 }
 
 /// What is to be written for the node `me`: `leads`, it is the leader; `since` the instant the last look
-/// was for, and now.
-fn writes(store: &Store, me: &str, split: bool, leads: bool, since: (u64, u64)) -> Vec<Write> {
+/// was for, and now; `system` as [`update`] has it.
+fn writes(
+    store: &Store,
+    me: &str,
+    split: bool,
+    leads: bool,
+    since: (u64, u64),
+    system: Option<&(String, char)>,
+) -> Vec<Write> {
     let mut writes = volumes(store, me, split);
     if split {
         let why = crate::split::lacks("a backup of a Volume that is on this node");
@@ -83,7 +92,7 @@ fn writes(store: &Store, me: &str, split: bool, leads: bool, since: (u64, u64)) 
         if leads {
             writes.extend(store.list(Some("Source")).filter_map(source));
         }
-        writes.extend(update(store, me));
+        writes.extend(update(store, me, system));
     }
     writes
 }
@@ -154,10 +163,20 @@ fn source(source: &Resource) -> Option<Write> {
 
 /// This node's turn in an UpdatePlan: that it failed is said at once, and the plan does not wait for it.
 /// (`update::node` says it of a node that is one process, and what else is in `os`.)
-fn update(store: &Store, me: &str) -> Option<Write> {
+///
+/// A node that restarted into an update as one process and came up as two still says there that it is on
+/// trial, and every other voter waits for the end of that. It is said here: what runs is `system` (the
+/// version and the slot), which is none for as long as the trial lasts.
+fn update(store: &Store, me: &str, system: Option<&(String, char)>) -> Option<Write> {
     let node = store.get(&format!("Node/{me}"))?;
     let os = status(node, "os");
     let mut said = os.as_object()?.clone();
+    if said.contains_key("trialVersion") {
+        let (version, slot) = system?;
+        said.remove("trialVersion");
+        said.insert("version".into(), version.as_str().into());
+        said.insert("slot".into(), slot.to_string().into());
+    }
     let turn = |plan: &&Resource| status(plan, "nodes")[me] == "updating";
     let release = store
         .list(Some("UpdatePlan"))
@@ -170,7 +189,7 @@ fn update(store: &Store, me: &str) -> Option<Write> {
     });
     let ours = os["why"].as_str().is_some_and(|why| why.contains(SPLIT));
     match release.and_then(|release| release.spec["version"].as_str()) {
-        Some(wanted) if os["version"] != wanted => {
+        Some(wanted) if said.get("version").is_none_or(|version| version != wanted) => {
             said.insert("failed".into(), wanted.into());
             said.insert("why".into(), crate::split::lacks("an update of kith OS").into());
         }
@@ -179,7 +198,7 @@ fn update(store: &Store, me: &str) -> Option<Write> {
             said.remove("failed");
             said.remove("why");
         }
-        _ => return None,
+        _ => {}
     }
     let said = Value::Object(said);
     (said != *os).then(|| (node.key(), fields(json!({ "os": said }))))
@@ -272,25 +291,25 @@ mod tests {
             ),
         ]);
         let now = kith_api::store::now();
-        let said = writes(&store, "a", true, false, (0, now));
+        let said = writes(&store, "a", true, false, (0, now), None);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].0, "Backup/default/nightly");
         assert!(said[0].1["message"].as_str().unwrap().contains("--split"));
         assert_eq!(said[0].1["tried"], now);
         carried_out(&mut store, &said);
         assert!(
-            writes(&store, "a", true, false, (now, now + 60)).is_empty(),
+            writes(&store, "a", true, false, (now, now + 60), None).is_empty(),
             "said every minute"
         );
         // (A Source is the leader's.)
-        let said = writes(&store, "a", true, true, (now, now + 60));
+        let said = writes(&store, "a", true, true, (now, now + 60), None);
         assert_eq!((said.len(), said[0].0.as_str()), (1, "Source/default/site"));
         assert_eq!(said[0].1["state"], "error");
         carried_out(&mut store, &said);
-        assert!(writes(&store, "a", true, true, (now, now + 60)).is_empty());
+        assert!(writes(&store, "a", true, true, (now, now + 60), None).is_empty());
         // Neither is said by a node that does them, nor by one that has no part in them.
-        assert!(writes(&store, "a", false, true, (0, now)).is_empty());
-        assert!(writes(&store, "b", true, false, (0, now)).is_empty());
+        assert!(writes(&store, "a", false, true, (0, now), None).is_empty());
+        assert!(writes(&store, "b", true, false, (0, now), None).is_empty());
     }
 
     #[test]
@@ -311,11 +330,11 @@ mod tests {
             ),
             (plan.clone(), json!({ "nodes": { "a": "waiting" } })),
         ]);
-        assert_eq!(update(&store, "a"), None);
+        assert_eq!(update(&store, "a", None), None);
         store
             .set_status("UpdatePlan/to-2", Some(json!({ "nodes": { "a": "updating" } })))
             .unwrap();
-        let said: Vec<_> = update(&store, "a").into_iter().collect();
+        let said: Vec<_> = update(&store, "a", None).into_iter().collect();
         let os = &said[0].1["os"];
         assert_eq!(
             (&os["failed"], &os["version"], &os["slot"]),
@@ -323,15 +342,44 @@ mod tests {
         );
         assert!(os["why"].as_str().unwrap().contains("--split"), "{os}");
         carried_out(&mut store, &said);
-        assert_eq!(update(&store, "a"), None);
+        assert_eq!(update(&store, "a", None), None);
         store
             .set_status("UpdatePlan/to-2", Some(json!({ "nodes": { "a": "failed" } })))
             .unwrap();
-        assert_eq!(update(&store, "a"), None, "a plan still speaks of it");
+        assert_eq!(update(&store, "a", None), None, "a plan still speaks of it");
         store
             .set_status("UpdatePlan/to-2", Some(json!({ "nodes": {} })))
             .unwrap();
-        let said = update(&store, "a").unwrap();
+        let said = update(&store, "a", None).unwrap();
         assert_eq!(said.1["os"], json!({ "version": "1", "slot": "a" }));
+    }
+
+    /// The mark is `update::node`'s, left before the restart: it is no more there once the trial is over,
+    /// whichever of the two systems then runs, and stays until that is known.
+    #[test]
+    fn a_split_node_says_that_the_trial_it_restarted_into_is_over() {
+        let release = json!({ "version": "2", "image": "https://example.org/two" });
+        let marked = json!({ "version": "trial/2", "trialVersion": "2", "slot": "a", "releaseKeys": "kept" });
+        let store = store(&[
+            (object("Node", "a", json!({})), json!({ "os": marked })),
+            (object("OSRelease", "two", release), json!({})),
+            (
+                object("UpdatePlan", "to-2", json!({ "release": "two" })),
+                json!({ "nodes": { "a": "updating" } }),
+            ),
+        ]);
+        assert_eq!(update(&store, "a", None), None, "it is on trial");
+        let (_, said) = update(&store, "a", Some(&("2".into(), 'b'))).unwrap();
+        assert_eq!(
+            said["os"],
+            json!({ "version": "2", "slot": "b", "releaseKeys": "kept" })
+        );
+        // The boot loader went back to the system before: the update failed, and the plan hears it.
+        let (_, said) = update(&store, "a", Some(&("1".into(), 'a'))).unwrap();
+        let os = &said["os"];
+        assert_eq!(
+            (&os["failed"], &os["version"], &os["slot"], os.get("trialVersion")),
+            (&json!("2"), &json!("1"), &json!("a"), None)
+        );
     }
 }
