@@ -1,0 +1,29 @@
+[package]
+name = "kith-tokio"
+description = "tokio, with the tasks this workspace spawns behind one type: kithd holds the machinery of a task once, not once for each of its 230 spawns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# tokio's own, by their names.
+fs = ["tokio/fs"]
+io-util = ["tokio/io-util"]
+macros = ["tokio/macros"]
+net = ["tokio/net"]
+process = ["tokio/process"]
+rt = []
+rt-multi-thread = ["tokio/rt-multi-thread"]
+signal = ["tokio/signal"]
+sync = ["tokio/sync"]
+test-util = ["tokio/test-util"]
+time = ["tokio/time"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

@@ -1498,7 +1498,7 @@ dependencies = [
 name = "kith-dns"
 version = "1.0.0"
 dependencies = [
- "tokio",
+ "kith-tokio",
 ]
 
 [[package]]
@@ -1579,6 +1579,7 @@ dependencies = [
  "flate2",
  "kith-dm-sys",
  "kith-rules",
+ "kith-tokio",
  "libcgroups",
  "libcontainer",
  "nix 0.29.0",
@@ -1594,7 +1595,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tar",
- "tokio",
  "tracing",
 ]
 
@@ -1611,10 +1611,17 @@ name = "kith-store"
 version = "1.0.0"
 dependencies = [
  "kith-api",
+ "kith-tokio",
  "openraft",
  "redb",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kith-tokio"
+version = "1.0.0"
+dependencies = [
  "tokio",
 ]
 
@@ -1657,6 +1664,7 @@ dependencies = [
  "kith-runtime",
  "kith-sched",
  "kith-store",
+ "kith-tokio",
  "kith-unwind-sys",
  "kith-yaml",
  "log",
@@ -1674,7 +1682,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
- "tokio",
  "tokio-rustls",
  "wasmi",
  "wat",

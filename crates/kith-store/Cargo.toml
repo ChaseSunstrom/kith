@@ -11,11 +11,11 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 openraft = { version = "0.9", default-features = false, features = ["serde", "storage-v2"] }
 redb = "4"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

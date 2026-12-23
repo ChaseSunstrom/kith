@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["test-util"] }
 
 [lints]
 workspace = true

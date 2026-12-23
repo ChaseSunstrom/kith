@@ -19,7 +19,7 @@ oci-client = { version = "0.18", default-features = false, features = ["rustls-t
 # the same timeouts as the blobs. Only rustls: no json or stream, which nothing here uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio = { version = "1", features = ["fs", "rt"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["fs", "rt"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 serde.workspace = true
@@ -53,7 +53,7 @@ host = []
 kith-rules = { path = "../kith-rules" }
 # An authority and its certificates, made in the tests (in the tree through kithd).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

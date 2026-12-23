@@ -48,7 +48,7 @@ serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-tokio = { version = "1", features = ["rt", "net", "signal", "sync", "time", "macros", "io-util", "process"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["rt", "net", "signal", "sync", "time", "macros", "io-util", "process"] }
 # Cluster identity (Phase 2): rustls, tokio-rustls, webpki, reqwest and ring are already
 # linked through kith-runtime's registry client; rcgen writes the certificates.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
@@ -103,7 +103,7 @@ kith-rules = { path = "../kith-rules" }
 # (A process on this host in the place of a container's, to test exec's terminal with.)
 kith-runtime = { path = "../kith-runtime", features = ["host"] }
 # (A clock a test owns: the waiting console answers at a fixed time.)
-tokio = { version = "1", features = ["test-util"] }
+tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["test-util"] }
 serde_json.workspace = true
 # (The ACME tests' authority reads the CSR it is sent: rcgen's parser, already in the tree.)
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
