@@ -3249,7 +3249,7 @@ mod tests {
     /// Below format 8 a signed entry makes what the build before this one makes of it, whatever its query
     /// says of `now`: that build does not read the word, and members that took it apart would keep two
     /// stores, live and as they replay their logs. An apply and a rollback never read it. Each expectation
-    /// is what fleet/K-22's `derived` answers, written out.
+    /// is what that build's `derived` answers, written out.
     #[test]
     fn a_signed_query_below_format_8_makes_what_the_build_before_made() {
         let queries = [

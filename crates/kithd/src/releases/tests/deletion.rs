@@ -1,4 +1,4 @@
-//! The deletion of a Release with delete hooks: the tables of notes/K-38.md. First the leader's next step,
+//! The deletion of a Release with delete hooks, as tables. First the leader's next step,
 //! a row each, from a store alone; then the events, through the log at format 8; then all of it through a
 //! node's own store, log and `own_writes`, as it is and under `spec.signing: required`.
 

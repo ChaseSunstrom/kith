@@ -1,4 +1,4 @@
-//! What a Delete of a Release does at the log (format 8, K-38): the first table of notes/K-38.md, a row
+//! What a Delete of a Release does at the log (format 8, K-38), as a table, a row
 //! each, and that below that format it is what it was.
 
 use super::{Net, Scratch, any, written};
