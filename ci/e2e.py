@@ -3,7 +3,7 @@
 
     python3 ci/e2e.py               build and run them all: exit 1 when one fails
     python3 ci/e2e.py cluster e2e   only these targets (names as in TARGETS)
-    python3 ci/e2e.py --release     before a release: the test beside the last release must run too
+    python3 ci/e2e.py --release     before a release: no test beside an older kithd may be skipped
     python3 ci/e2e.py --older REV   that test beside a build of REV, not of the last release
     python3 ci/e2e.py --self-test   what is read from a test program's output
 
@@ -66,7 +66,7 @@ OLD = {
         "KITH_SAME_FORMAT_KITHD",
         lambda _: brought(format_of("HEAD")),
     ),
-    "an_older_node_holds_back_what_it_cannot_read": ("KITHD_OLDER", lambda _: brought(11, "^")),
+    "an_older_node_holds_back_what_it_cannot_read": ("KITHD_OLDER", lambda _: brought(10)),
 }
 # What stands for the last release while no release has a tag: the recorded base of the three-node
 # rollout (T-1610), store format 4, so the oldest kithd an update is known to start from.
@@ -155,16 +155,17 @@ def format_of(commit):
     return int(found[1]) if found else None
 
 
-def brought(number, before=""):
-    """The commit that brought store format `number` (`before="^"`: the one before it), as `released`."""
-    line = f"^pub const FORMAT: u32 = {number};"
-    commits = (git("log", "--format=%H", f"-G{line}", "HEAD", "--", "crates/kith-store/src") or "").split()
-    if not commits:
-        return None, f"no commit here brought store format {number}"
-    commit = git("rev-parse", commits[-1] + before)
-    if commit == git("rev-parse", "HEAD"):
-        return None, f"this very commit brought store format {number}: there is no older kithd that reads it"
-    return commit, None
+def brought(number):
+    """The commit that brought store format `number`, as `released`."""
+    line = "^pub const FORMAT: u32 = "
+    changed = (git("log", "--format=%H", f"-G{line}", "HEAD", "--", "crates/kith-store/src") or "").split()
+    # (The newest that did: branches gave one number to two formats before they met, and the later stood.)
+    for commit in changed:
+        if format_of(commit) == number and format_of(f"{commit}^") != number:
+            if commit == git("rev-parse", "HEAD"):
+                return None, f"this very commit brought store format {number}: no older kithd reads it"
+            return commit, None
+    return None, f"no commit here brought store format {number}"
 
 
 def older(commit):
@@ -307,7 +308,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 def main():
     ask = argparse.ArgumentParser(description="The opt-in tests (KITH_E2E=1).")
     ask.add_argument("targets", nargs="*", metavar="TARGET", help=f"of {', '.join(TARGETS)} (all, when none is named)")
-    ask.add_argument("--release", action="store_true", help="the test beside the last release must run too")
+    ask.add_argument("--release", action="store_true", help="no test beside an older kithd may be skipped")
     ask.add_argument("--older", metavar="REV", help="stand a build of REV beside this kithd, not the last release")
     ask.add_argument("--self-test", action="store_true")
     asked = ask.parse_args()
@@ -319,8 +320,10 @@ def main():
     began = time.monotonic()
     programs = built(names)
     print(f"e2e: built in {time.monotonic() - began:.0f} s", flush=True)
-    must = MUST | ({OLDER} if asked.release else set())
-    env, without = olds(programs[TARGETS["cluster"][:2]][0], asked.older) if "cluster" in names else ({}, {})
+    cluster = programs[TARGETS["cluster"][:2]][0] if "cluster" in names else None
+    here = {test for test in OLD if cluster and has(cluster, "--exact", test)}
+    must = MUST | (here if asked.release else set())
+    env, without = olds(cluster, asked.older) if cluster else ({}, {})
     began = time.monotonic()
     red = [name for name in names if not run(name, *programs[TARGETS[name][:2]], must, env, without if name == "cluster" else {})]
     took = time.monotonic() - began
