@@ -217,6 +217,9 @@ kith source approve cluster -n kith-system       # apply the revision that waits
 kith source push conf --to oci://registry.example/sources/conf:v1   # for `spec.oci`
 ```
 
+- The tag in a Source's `oci://` address, and the version of a package in an `oci://` repository,
+  is ASCII letters, digits, `_`, `.` and `-`, as for an image. A Source with another one stays
+  stored, and its fetch fails with `invalid reference format`.
 - A resource that names no namespace goes in the Source's. A Source applies only into its own
   namespace; one in `kith-system` applies anywhere and any kind. Either way
   it applies only what whoever applied it

@@ -79,7 +79,7 @@ impl Ports {
     /// Listens on both ports of every address, or on neither.
     pub(super) async fn bind(&self) -> std::io::Result<[TcpListener; 2]> {
         let listen = async |port: u16| {
-            let bound = TcpListener::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)).await;
+            let bound = crate::split::tcp(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port));
             bound.map_err(|e| std::io::Error::new(e.kind(), format!("port {port}: {e}")))
         };
         Ok([listen(self.at[0]).await?, listen(self.at[1]).await?])

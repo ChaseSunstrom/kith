@@ -2896,3 +2896,143 @@ fn closed_stderr_preserves_the_error_exit_code() {
     let status = run().stderr(writer).status().unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+/// A current context that cannot be used ends the command: what was meant for its cluster is not
+/// done to the kithd of this machine, whose socket is there and answers.
+#[test]
+fn a_current_context_that_cannot_be_used_does_not_fall_back_to_this_machine() {
+    let sb = Sandbox::short("ctx-gone");
+    let (socket, seen) = fake_kithd(&sb, |_, _, _| "[]".into());
+    let run = sb.path().join("run/kith");
+    std::fs::create_dir_all(&run).unwrap();
+    std::os::unix::fs::symlink(&socket.0, run.join("kithd.sock")).unwrap();
+    std::fs::create_dir(sb.path().join("alice")).unwrap();
+    let kith = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_kith"))
+            .args(args)
+            .current_dir(sb.path())
+            .env("HOME", sb.path().join("home"))
+            .env("XDG_RUNTIME_DIR", sb.path().join("run"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("KITH_STORE")
+            .env_remove("KITH_SERVER")
+            .env_remove("KITH_IDENTITY")
+            .env_remove("KITH_CONTEXT")
+            .env_remove("KITH_SOCKET")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // (Root's socket is another one, whatever its runtime directory says.)
+    if std::fs::read_to_string("/proc/self/status").is_ok_and(|text| text.contains("\nUid:\t0\t")) {
+        return;
+    }
+    // (No file: this machine's kithd is what is meant.)
+    let (code, err) = kith(&["delete", "workload", "web"]);
+    assert!(
+        !seen.lock().unwrap().is_empty(),
+        "this machine's kithd was not asked: {code} {err}"
+    );
+    let add = [
+        "context",
+        "add",
+        "lab",
+        "--server",
+        "lab.test:7443",
+        "--identity",
+        "alice",
+    ];
+    assert_eq!(kith(&add).0, 0);
+    assert_eq!(kith(&["context", "use", "lab"]).0, 0);
+    let file = sb.path().join("home/.config/kith/contexts.yaml");
+    let refused = |why: &str| {
+        seen.lock().unwrap().clear();
+        let (code, err) = kith(&["delete", "workload", "web"]);
+        assert_eq!(code, 2, "{why}: {err}");
+        assert!(
+            err.contains("contexts.yaml") && err.contains("--socket"),
+            "{why}: {err}"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "{why}: this machine's kithd was asked");
+        err
+    };
+    std::fs::remove_dir(sb.path().join("alice")).unwrap();
+    assert!(refused("the identity directory is gone").contains("use or rm repairs it"));
+    // What the refusal says to repair it with is not refused itself.
+    let two = add.map(|word| if word == "lab" { "two" } else { word });
+    std::fs::create_dir(sb.path().join("alice")).unwrap();
+    assert_eq!(kith(&two).0, 0);
+    std::fs::remove_dir(sb.path().join("alice")).unwrap();
+    for repair in [["context", "rm", "two"], ["context", "rm", "lab"]] {
+        let (code, err) = kith(&repair);
+        assert_eq!(code, 0, "{repair:?}: {err}");
+    }
+    std::fs::write(&file, "contexts: [1, 2]\n").unwrap();
+    // (Those two read it first, and repair no file that does not read.)
+    let err = refused("the file is no list of contexts");
+    assert!(err.contains("correct the file") && !err.contains("use or rm"), "{err}");
+}
+
+/// The private key of `kith identity cert` is in a file of its owner's alone, whatever was at its
+/// name: one that others may read, or a link to somebody's file, gets nothing of it.
+#[test]
+fn identity_cert_writes_its_key_for_the_owner_alone_over_what_is_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::short("cert-mode");
+    let (socket, _) = fake_kithd(&sb, |_, _, _| r#"{"cert":"CERT","ca":"CA"}"#.into());
+    let out = sb.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let key = out.join("alice.key");
+    std::fs::write(&key, "old").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut reader = std::fs::File::open(&key).unwrap();
+    let theirs = sb.path().join("theirs");
+    std::fs::write(&theirs, "theirs").unwrap();
+    std::os::unix::fs::symlink(&theirs, out.join("alice.crt")).unwrap();
+    let to = out.display().to_string();
+    let (code, _, err) = kith_at(&socket.0, &["identity", "cert", "alice", "--out", &to]);
+    assert_eq!(code, 0, "{err}");
+    let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{mode:o}");
+    assert!(std::fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+    let mut held = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut held).unwrap();
+    assert_eq!(held, "old", "who had the old file open reads the new key");
+    assert_eq!(
+        std::fs::read_to_string(&theirs).unwrap(),
+        "theirs",
+        "a link was followed"
+    );
+    let left: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "a draft was left: {left:?}");
+}
+
+#[test]
+fn store_backup_requires_a_live_voter_and_never_replaces_a_file() {
+    let sb = Sandbox::new("store-backup");
+    std::fs::write(sb.path().join("archive"), "kept").unwrap();
+    let out = kith_command(sb.path())
+        .env("KITH_STORE", sb.path().join("local"))
+        .args([
+            "store",
+            "backup",
+            "--node",
+            "elm",
+            "--recipient",
+            &"ab".repeat(32),
+            "--output",
+            "archive",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("voter"));
+    assert_eq!(std::fs::read(sb.path().join("archive")).unwrap(), b"kept");
+}

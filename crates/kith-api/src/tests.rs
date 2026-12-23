@@ -3422,7 +3422,7 @@ fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_o
 }
 
 /// The root socket finding of the kith audit (K-06): root's socket is `/run/kith/kithd.sock` whatever its environment says, as kithd's own
-/// `memory_dir` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
+/// `memory` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
 /// agree. Not root: `KITH_SOCKET`, then the runtime directory, then `/run` when there is no runtime directory.
 #[test]
 fn default_socket_is_roots_run_socket_whatever_the_runtime_directory() {
@@ -3510,4 +3510,19 @@ fn dns_zone_under_a_reserved_zone_is_refused_at_submission_not_at_check() {
         zone("notcluster.local").submitted().is_ok(),
         "a name that only ends in it is not under it"
     );
+}
+
+#[test]
+fn voter_backup_is_signed_directly_and_never_relayed() {
+    let path = "/v1/store/backup/elm";
+    assert!(signed_over_tls("POST", path));
+    assert!(!passed_on("POST", path));
+    assert!(!signed_over_tls("GET", path));
+    for other in [
+        "/v1/store/backup/",
+        "/v1/store/backup/elm/more",
+        "/v1/store/backup/elm?other",
+    ] {
+        assert!(!signed_over_tls("POST", other));
+    }
 }

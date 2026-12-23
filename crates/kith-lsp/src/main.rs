@@ -507,7 +507,9 @@ fn completion(text: &str, end: usize) -> Value {
 /// What the word at `at` is: a builtin, a kind, or a field of the kind's record it is in.
 fn hover(text: &str, at: usize) -> Option<Value> {
     let part = |c: char| c.is_alphanumeric() || c == '_';
-    let start = text[..at].rfind(|c| !part(c)).map_or(0, |before| before + 1);
+    // (The character before the word may be of more than one byte: a dash, an arrow, a quote.)
+    let before = text[..at].char_indices().rev().find(|(_, c)| !part(*c));
+    let start = before.map_or(0, |(before, c)| before + c.len_utf8());
     let len = text[start..].find(|c| !part(c)).unwrap_or(text.len() - start);
     let word = text.get(start..start + len).filter(|word| !word.is_empty())?;
     let builtin = kith_lang::BUILTINS

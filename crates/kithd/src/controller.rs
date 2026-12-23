@@ -17,7 +17,7 @@ mod prune;
 pub mod storage;
 
 use crate::Shared;
-use crate::root_part::{Direct, Root};
+use crate::root_part::{Direct, Engine, Made as Handle, Root};
 use futures_util::FutureExt;
 use kith_api::Resource;
 use kith_api::kinds::{
@@ -25,7 +25,7 @@ use kith_api::kinds::{
     SecretSpec, Strategy, Template, WorkloadSpec,
 };
 use kith_api::store::Error;
-use kith_runtime::{Handle, Left, Runtime, Unit};
+use kith_runtime::Unit;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -283,7 +283,7 @@ struct Controller {
     /// so their ids and devices go to no other unit, and each is deleted once its processes are gone.
     left: BTreeMap<String, Left>,
     /// (An `Arc`: a container's create runs on the blocking pool, see `blocking_create`.)
-    runtime: std::sync::Arc<Runtime>,
+    runtime: std::sync::Arc<Engine>,
     logs: PathBuf,
     log_cap: u64,
     slots: BTreeMap<String, Slot>,
@@ -490,9 +490,17 @@ fn record_alone(shared: std::sync::Arc<Shared>, node: String, alone: std::sync::
     });
 }
 
+/// A unit an earlier kithd left running that the start's sweep could not remove
+/// ([`kith_runtime::Left`]), as this controller has a unit.
+struct Left {
+    id: String,
+    devices: Vec<PathBuf>,
+    handle: Handle,
+}
+
 pub async fn run(
     shared: std::sync::Arc<Shared>,
-    runtime: kith_runtime::Result<Runtime>,
+    runtime: Result<Engine, String>,
     log_cap: u64,
     reserve: Option<u64>,
     image_grace: Duration,
@@ -501,15 +509,29 @@ pub async fn run(
     // Kept by process 1 (kith OS), what a kithd before this one started runs on: what of it is
     // still wanted is taken back below, the rest stopped; elsewhere all of it is stopped here.
     let runtime = runtime.map(|mut rt| {
-        rt.records = crate::init::is_init().then(|| UNITS.into());
+        if let Some(here) = &mut rt.here {
+            here.records = crate::init::is_init().then(|| UNITS.into());
+        }
         rt
     });
     let swept = runtime.and_then(|rt| {
         // What a kithd before this one made, and this one takes back, is made here too: one the
         // root part does not take is left to the sweep below.
-        let adopted = Direct::today(&shared.pods, Some(&rt)).adopt();
+        let adopted = Direct::today(&shared.pods, rt.here.as_ref()).adopt();
         let kept = adopted.keys().cloned().collect();
-        rt.cleanup_but(&kept).map(|old| (rt, old, adopted))
+        let left = |(id, devices, handle)| Left { id, devices, handle };
+        let old = match &rt.here {
+            // (The root part swept as it took those back, and said how many it removed.)
+            None => (0, crate::root_part::remains().into_iter().map(left).collect()),
+            Some(here) => {
+                let (old, remain) = here.cleanup_but(&kept).map_err(|e| e.to_string())?;
+                let remain = remain
+                    .into_iter()
+                    .map(|unit| left((unit.id, unit.devices, unit.handle.into())));
+                (old, remain.collect::<Vec<_>>())
+            }
+        };
+        Ok((rt, old, adopted))
     });
     let (runtime, adopted, left) = match swept {
         Ok((runtime, (old, left), adopted)) => {
@@ -727,6 +749,8 @@ async fn until_woken(
     tokio::select! {
         _ = changed.notified() => false,
         _ = exited.recv() => false,
+        // (Told by the root part, whose children they are, where that is a process of its own.)
+        () = crate::split::ENDS.notified() => false,
         _ = tokio::time::sleep(wake) => false,
         _ = stopping.changed() => true,
     }
@@ -1325,7 +1349,7 @@ fn pod_of_unit(id: &str) -> &str {
 
 /// The time `/proc/PID/stat` says its process started, in clock ticks after boot (field 22, after
 /// a name that may hold spaces and parentheses).
-fn starttime_of(stat: &str) -> Option<u64> {
+pub(crate) fn starttime_of(stat: &str) -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
@@ -2147,12 +2171,13 @@ impl Controller {
         // (When each started, for the two that are neither as wanted.)
         let starts: BTreeMap<String, u64> = match undecided.is_empty() {
             true => BTreeMap::new(),
-            false => crate::resource_index(self.adopted.iter().filter_map(|(id, (handle, _))| {
-                let stat = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid())).ok()?;
-                Some((id.clone(), starttime_of(&stat)?))
-            })),
+            false => crate::resource_index(
+                self.adopted
+                    .iter()
+                    .filter_map(|(id, (handle, _))| Some((id.clone(), handle.started()?))),
+            ),
         };
-        let root = nix::unistd::getuid().is_root();
+        let root = crate::split::root();
         for (owner, replica) in undecided {
             let (second, surge) = after_restart(&marks, &starts, &wanted, &owner, replica, root);
             wanted.retain(|_, s| !(s.owner == owner && s.replica == replica && is_second(s) != second));
@@ -2192,12 +2217,12 @@ impl Controller {
             let pid = handle.pid();
             let adopt = |pod: &str, owner: &str| {
                 let egress = pod_egress(shared, owner);
-                let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
-                pods.adopt(self.logs.parent().unwrap_or(&self.logs), pod, pid, owner, egress)
+                let state = self.logs.parent().unwrap_or(&self.logs);
+                crate::pods::take_back(shared, state, (id, pid), pod, owner, egress)
             };
             // (One whose pod cannot be taken back answers nobody: stopped, as if not held.)
             let holder = held_by(&self.surging, &wanted, id);
-            let root = nix::unistd::getuid().is_root();
+            let root = crate::split::root();
             let step = held_decision(
                 handle,
                 holder,
@@ -2332,7 +2357,7 @@ impl Controller {
                             .filter(|new| new.owner == owner && new.replica == pick)
                             .collect();
                         let room = shared.members.capacity(shared.members.me());
-                        let why = no_surge(&units, nix::unistd::getuid().is_root())
+                        let why = no_surge(&units, crate::split::root())
                             .or_else(|| room.and_then(|room| no_room(room, &self.slots, &units)));
                         match why {
                             None => {
@@ -2493,15 +2518,13 @@ impl Controller {
         crate::files::sweep(&bases, &replicas.collect());
         // A pod none of whose units is wanted any more is let go, its network with it.
         // (Also the pod of a held old generation, till it is stopped: its record goes with the pod then.)
-        let pods: BTreeSet<&str> = self
+        let pods: BTreeSet<String> = self
             .slots
             .values()
-            .filter_map(|slot| Some(slot.pod.as_ref()?.0.as_str()))
-            .chain(held_pods.iter().map(String::as_str))
+            .filter_map(|slot| Some(slot.pod.as_ref()?.0.clone()))
+            .chain(held_pods.iter().cloned())
             .collect();
-        let made = shared.pods.lock();
-        made.expect("nothing panics holding the pods")
-            .keep(|pod| pods.contains(pod));
+        crate::pods::keep_only(shared, pods);
         // The directories set aside by the sweep and by the keep above, and any a kithd that stopped
         // left: removed in a job of their own, which stops with kithd (no pass waits on a tree).
         let now = Instant::now();
@@ -2690,11 +2713,13 @@ impl Controller {
                         let mut starting = std::pin::pin!(async {
                             if let Some((handle, _)) = taken {
                                 eprintln!("kithd: {id}: taken back, as it ran");
-                                if let Some((pod, _)) = slot.pod.as_ref().filter(|_| nix::unistd::getuid().is_root()) {
+                                if let Some((pod, _)) = slot.pod.as_ref().filter(|_| crate::split::root()) {
                                     let egress = pod_egress(shared, &slot.owner);
-                                    let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
                                     let state = self.logs.parent().unwrap_or(&self.logs);
-                                    if let Err(e) = pods.adopt(state, pod, handle.pid(), &slot.owner, egress) {
+                                    let unit = (id.as_str(), handle.pid());
+                                    if let Err(e) =
+                                        crate::pods::take_back(shared, state, unit, pod, &slot.owner, egress)
+                                    {
                                         eprintln!("kithd: {id}: {e}");
                                     }
                                 }
@@ -2758,7 +2783,7 @@ impl Controller {
                             let started = start_or_delete(
                                 handle,
                                 move |handle| {
-                                    Direct::today(&shared.pods, Some(&runtime))
+                                    Direct::today(&shared.pods, runtime.here.as_ref())
                                         .start(handle, &name, &mark)
                                         .map_err(Box::new)
                                 },
@@ -2820,7 +2845,7 @@ impl Controller {
                     Ok(handle) => {
                         // How it runs differently from what it asked (its root read-only, where the kernel
                         // refuses an overlay) is said while it runs.
-                        let note = handle.note;
+                        let note = handle.note().map(str::to_string);
                         slot.handle = Some(handle);
                         slot.tuned = None;
                         // Why it was replaced for what it wrote stays said while it runs again, once.
@@ -2830,7 +2855,7 @@ impl Controller {
                             .take()
                             .filter(|m| replaced && m.starts_with(storage::REPLACED));
                         (slot.state, slot.message, slot.start_at, slot.started) =
-                            ("running", running_said(note, replaced), None, Instant::now());
+                            ("running", running_said(note.as_deref(), replaced), None, Instant::now());
                         if let Run::Container(c) = &slot.run {
                             let pod = slot.pod.as_ref().map(|(pod, _)| pod.clone());
                             slot.probes = crate::probe::start(shared.clone(), c, id, pod);
@@ -2905,7 +2930,10 @@ impl Controller {
             .filter(|h| !h.is_reaped())
             .map(Handle::pid)
             .collect();
-        kith_runtime::reap_orphans(&mains);
+        // (They are the root part's children where that is a process of its own, and its to collect.)
+        if !crate::split::serving() {
+            kith_runtime::reap_orphans(&mains);
+        }
 
         // 4. Report.
         let mut statuses = Vec::new();
@@ -2965,7 +2993,7 @@ impl Controller {
                     // Where kithd is root: whether its users are the node's (no range of its own:
                     // a NodeWorkload, a pod, devices, or a volume no id-mapped mount takes).
                     if let (Run::Container(_), Some(handle)) = (&slot.run, &slot.handle)
-                        && nix::unistd::getuid().is_root()
+                        && crate::split::root()
                     {
                         c["hostUsers"] = json!(handle.range().is_none());
                     }
@@ -3218,10 +3246,10 @@ impl Controller {
                 // While what a replaced pod wrote is not gone yet, none is replaced for the reserve.
                 let waiting = !self.replacing.is_empty();
                 let chosen = storage::choose(&pods, free, if waiting { 0 } else { reserve });
-                // Said once for each spell the disk is under its reserve.
+                // Said once for each spell the disk is under its reserve, and once every pod was counted.
                 if free >= reserve {
                     self.low = false;
-                } else if chosen.is_empty() && !waiting && !self.low {
+                } else if chosen.is_empty() && !waiting && !self.low && !pods.iter().any(|pod| pod.unasked) {
                     eprintln!(
                         "kithd: the state disk has {free} bytes free, under its reserve of {reserve}, and no pod wrote enough outside its volumes to free it"
                     );
@@ -3230,8 +3258,9 @@ impl Controller {
                 for (i, why) in chosen {
                     self.replace(&pods[i].id, began, &why, state);
                 }
-                // A held pod's running units say while it holds all its limit lets it.
-                for pod in &pods {
+                // A held pod's running units say while it holds all its limit lets it. (Of one that was not
+                // counted, what they said stays.)
+                for pod in pods.iter().filter(|pod| !pod.unasked) {
                     let reached = storage::reached(pod);
                     let theirs =
                         |slot: &&mut Slot| storage_pod(slot) == pod.id && slot.handle.is_some() && !slot.leaving;
@@ -3253,7 +3282,7 @@ impl Controller {
             .as_ref()
             .map_or(u64::MAX, |d| d.blocks_available() * d.fragment_size());
         let total = disk.as_ref().map_or(0, |d| d.blocks() * d.fragment_size());
-        let root = nix::unistd::getuid().is_root();
+        let root = crate::split::root();
         let reserve = self.reserve.unwrap_or_else(|| storage::default_reserve(total, root));
         // Per pod: its limit, the sum of its containers', the roots and cgroups of those running,
         // and whether one is unconfined (one with the node's users may move its files out of
@@ -3269,7 +3298,7 @@ impl Controller {
             *unconfined |= c.seccomp.as_ref().is_some_and(|s| s.unconfined == Some(true));
             let running = slot.handle.as_ref().filter(|_| !slot.leaving);
             roots.extend(running.and_then(Handle::upper));
-            cgroups.extend(running.map(|handle| handle.cgroup.clone()));
+            cgroups.extend(running.map(|handle| handle.cgroup().to_path_buf()));
         }
         let held = self.projects.is_some();
         let pods: Vec<(storage::Pod, Paths, Paths)> = pods
@@ -3285,6 +3314,7 @@ impl Controller {
                     bytes: 0,
                     finished: true,
                     again: false,
+                    unasked: false,
                     held: held && !unconfined,
                     files: 0,
                     most: 0,
@@ -3413,7 +3443,7 @@ impl Controller {
         );
         let disk = nix::sys::statvfs::statvfs(&state).ok();
         let total = disk.as_ref().map_or(0, |d| d.blocks() * d.fragment_size());
-        let root = nix::unistd::getuid().is_root();
+        let root = crate::split::root();
         let reserve = self.reserve.unwrap_or_else(|| storage::default_reserve(total, root));
         self.pruning = Job::start("images", &shared.changed, move || {
             // A second back: an image a pull marks used as this begins stays, however coarse
@@ -3424,16 +3454,23 @@ impl Controller {
             // What a removal that stopped or failed left, and the layers no image names that
             // are as old as an image must be to go (none with no grace). Said whatever follows.
             let cut = Some(grace).filter(|grace| !grace.is_zero());
-            let tidied = images.tidy(cut.and_then(|grace| began.checked_sub(grace.max(prune::LEAST))));
+            let tidy = cut.and_then(|grace| began.checked_sub(grace.max(prune::LEAST)));
+            // (The images and the containers made from them are the root part's to read.)
+            let (tidied, unused) = match crate::split::serving() {
+                true => crate::root_part::more::unused(keep, floor, tidy)
+                    .map_or_else(|e| (0, Err(e)), |(tidied, unused)| (tidied, Ok(unused))),
+                false => (
+                    images.tidy(tidy),
+                    images.unused(&keep, floor).map_err(|e| e.to_string()),
+                ),
+            };
             if tidied > 0 {
                 eprintln!("kithd: removed what no image uses any more: {tidied} bytes freed");
             }
             if cut.is_none() {
                 return Ok(Vec::new());
             }
-            let unused = images
-                .unused(&keep, floor)
-                .map_err(|e| format!("kithd: no image removed: {e}"))?;
+            let unused = unused.map_err(|e| format!("kithd: no image removed: {e}"))?;
             // (A disk that cannot be asked is not under its reserve.)
             let low =
                 || nix::sys::statvfs::statvfs(&state).is_ok_and(|d| d.blocks_available() * d.fragment_size() < reserve);
@@ -3797,7 +3834,7 @@ fn node_root_refusal(said: String) -> String {
 /// A volume directory as the runtime is given it: the path it was taken at (what names it in a
 /// message) and the descriptor it is held by, which the runtime's mount, give and bind all go
 /// through, and the path never again.
-fn held_volume(volume: crate::volumes::VolumeDir) -> (PathBuf, Option<kith_runtime::Held>) {
+pub(crate) fn held_volume(volume: crate::volumes::VolumeDir) -> (PathBuf, Option<kith_runtime::Held>) {
     let (fd, real) = volume.into_parts();
     (real, Some(kith_runtime::Held::new(fd)))
 }
@@ -3922,7 +3959,7 @@ fn pod_egress(shared: &Shared, owner: &str) -> Option<Vec<kith_mesh::pod::Egress
 /// `mesh`: the cluster's mesh and this node's name, for a volume another node serves.
 async fn prepare(
     shared: &std::sync::Arc<Shared>,
-    runtime: &std::sync::Arc<Runtime>,
+    runtime: &std::sync::Arc<Engine>,
     logs: &Path,
     mesh: Option<(std::net::Ipv6Addr, &str)>,
     id: &str,
@@ -3957,6 +3994,9 @@ async fn prepare(
     let state = logs.parent().unwrap_or(logs);
     // (A VM's disk images the same: made where its Volume is, once, at the start that needs them.)
     if !slot.images.is_empty() {
+        if crate::split::serving() {
+            return Err(crate::split::lacks("a VM"));
+        }
         let (state, images) = (state.to_path_buf(), slot.images.clone());
         tokio::task::spawn_blocking(move || crate::vm::make_images(&state, &images))
             .await
@@ -3967,6 +4007,7 @@ async fn prepare(
         // (Only a shared volume of another node ever gets here: `volumes::mounts`.)
         let taken = match mesh.filter(|(_, me)| *me != dir.node) {
             // (Another node's is a mount of this one's own making, a path no tenant writes.)
+            Some(_) if crate::split::serving() => Err(crate::split::lacks("a Volume another node shares")),
             Some((prefix, me)) => crate::share::mount(state, dir, prefix, me)
                 .await
                 .map(|host| (host, None)),
@@ -3975,7 +4016,7 @@ async fn prepare(
             // and may ask the root part: blocking file I/O, not on the runtime.)
             None => {
                 let (state, dir) = (state.to_path_buf(), dir.clone());
-                tokio::task::spawn_blocking(move || crate::root_part::volume(&state, &dir).map(held_volume))
+                tokio::task::spawn_blocking(move || crate::root_part::mounted(&state, &dir))
                     .await
                     .map_err(|e| e.to_string())
                     .and_then(|made| made)
@@ -4031,6 +4072,9 @@ async fn prepare(
             workload.and_then(|workload| workload.spec["identity"].as_str().map(str::to_string))
         };
         if let Some(identity) = identity {
+            if crate::split::serving() {
+                return Err(crate::split::lacks("a Workload's Identity"));
+            }
             let (pod, container) = (pod_of(&slot.owner, slot.replica), id.rsplit('_').next().unwrap_or(id));
             let host = crate::workload_identity::files(shared, &pod, container, &identity).await?;
             unit.mounts.push(kith_runtime::Mount {
@@ -4046,6 +4090,9 @@ async fn prepare(
         }
     }
     if let Some((seat, client)) = &slot.seat {
+        if crate::split::serving() {
+            return Err(crate::split::lacks("a seat"));
+        }
         // The seat's own directory: its session puts its sockets there, and its apps find
         // them. It is the session's user's alone, so an app is that user or has nothing.
         let host = state.join("seats").join(seat);
@@ -4074,7 +4121,7 @@ async fn prepare(
             .map(|name| crate::exits::ready(shared, name, namespace))
             .transpose()?;
         // (Only root can make a network: elsewhere the pod shares the node's.)
-        if nix::unistd::getuid().is_root() {
+        if crate::split::root() {
             let net = mesh.map(|(prefix, me)| kith_mesh::node_net(prefix, me));
             // What its policies let it reach, asked of the store before the pods' lock (the
             // pod is made with it: held from its first moment).
@@ -4090,7 +4137,7 @@ async fn prepare(
             };
             let (shared, runtime) = (shared.clone(), runtime.clone());
             let given = tokio::task::spawn_blocking(move || {
-                let root = Direct::today(&shared.pods, Some(&runtime));
+                let root = Direct::today(&shared.pods, runtime.here.as_ref());
                 crate::root_part::pod(&root, &shared.pods, ask)
             })
             .await
@@ -4126,11 +4173,20 @@ async fn prepare(
     }
     let log = |ext: &str| {
         let path = logs.join(format!("{id}.{ext}"));
-        File::options()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| format!("opening {}: {e}", path.display()))
+        let open = || File::options().create(true).append(true).open(&path);
+        let opened = open().or_else(|e| match e.kind() {
+            // (Its container's user, whose file it is, took the serving part's leave to write it away. The
+            // directory is this part's: the file goes, and the next run begins another.)
+            std::io::ErrorKind::PermissionDenied if crate::split::serving() => {
+                eprintln!(
+                    "kithd: {}: {e}: begun anew, without what earlier runs wrote",
+                    path.display()
+                );
+                std::fs::remove_file(&path).and_then(|()| open())
+            }
+            _ => Err(e),
+        });
+        opened.map_err(|e| format!("opening {}: {e}", path.display()))
     };
     match &slot.run {
         Run::Container(c) => {
@@ -4192,7 +4248,7 @@ async fn prepare(
             let (undo_shared, undo_runtime, undo_id) = (shared.clone(), runtime.clone(), id.clone());
             let created = blocking_create(
                 move || {
-                    let root = crate::root_part::Direct::today(&shared.pods, Some(&*runtime));
+                    let root = crate::root_part::Direct::today(&shared.pods, runtime.here.as_ref());
                     root.create(crate::root_part::Create {
                         id: &id,
                         image: &image,
@@ -4204,7 +4260,7 @@ async fn prepare(
                 // Made, and no start left to take it (a stop dropped it): deleted, as a start
                 // that fails is, so no container is left that no slot knows.
                 move |handle| {
-                    let root = crate::root_part::Direct::today(&undo_shared.pods, Some(&*undo_runtime));
+                    let root = crate::root_part::Direct::today(&undo_shared.pods, undo_runtime.here.as_ref());
                     if let Err((_, e)) = root.delete(handle, &undo_id) {
                         eprintln!("kithd: {undo_id}: made as kithd stopped, and not deleted: {e}");
                     }
@@ -4220,7 +4276,7 @@ async fn prepare(
             let (shared, runtime, name) = (shared.clone(), runtime.clone(), id.to_owned());
             let undo = name.clone();
             blocking_create(
-                move || Direct::today(&shared.pods, Some(&runtime)).exec(&name, &unit, out, err),
+                move || Direct::today(&shared.pods, runtime.here.as_ref()).exec(&name, &unit, out, err),
                 move |handle| {
                     if let Err((_, e)) = Direct::units().delete(handle, &undo) {
                         eprintln!("kithd: {undo}: made as kithd stopped, and not deleted: {e}");
@@ -4727,7 +4783,7 @@ mod tests {
         assert!(!needs_input_retry(&slot, false), "not stale");
         slot.input_stale = true;
         assert!(!needs_input_retry(&slot, false), "no unit runs");
-        slot.handle = Some(kith_runtime::adopted_for_test(pid, start));
+        slot.handle = Some(kith_runtime::adopted_for_test(pid, start).into());
         assert!(
             needs_input_retry(&slot, false),
             "the devices did not change: the retry is still due"
@@ -4745,7 +4801,7 @@ mod tests {
     fn held_decision_reads_from_the_handle_whether_the_held_unit_ended() {
         let pid = std::process::id() as i32;
         let start = kith_runtime::started(nix::unistd::Pid::from_raw(pid)).expect("this process runs");
-        let mut live = kith_runtime::adopted_for_test(pid, start);
+        let mut live: Handle = kith_runtime::adopted_for_test(pid, start).into();
         assert_eq!(held_decision(&mut live, Some("web"), |_| true, false), HeldStep::Keep);
         assert_eq!(
             held_decision(&mut live, None, |_| panic!("not held: no pod taken back"), true),
@@ -4755,7 +4811,7 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().expect("a child process");
         let ended_pid = child.id() as i32;
         child.wait().unwrap();
-        let mut ended = kith_runtime::adopted_for_test(ended_pid, 1);
+        let mut ended: Handle = kith_runtime::adopted_for_test(ended_pid, 1).into();
         assert_eq!(
             held_decision(
                 &mut ended,

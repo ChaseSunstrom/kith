@@ -101,15 +101,28 @@ EOF
             [ "$(process Workload ticker tick)" = "$process_was" ] || fail "the pod's process changed while it ticked on"
             echo "vm.sh: handed over to 9.0.1 with the boot id $boot_id and the pod's process ($process_was) kept, $(( $(ticked Workload ticker tick) - ticks )) ticks on" >&2
 
-            # A release with another kernel is no hand-over: the node restarts into the other slot, a.
+            # b raised the floor but left the node running a's kernel. It
+            # must restart even though c has the same kernel and root digests.
             release c 9.0.2 "$(sign c)" c
-            until_says "release c (another kernel) taken" "^Done 0 9.0.2 "
-            said_in "$work/n1.log" 'kithd: update: 9.0.2 is a full update (a restart): the kernel image differs' || fail "release c was not said to be a full update for its kernel: $(grep -a 'kithd: update:' "$work/n1.log" | tail -n 3)"
+            until_says "release c (physical root below the floor) taken" "^Done 0 9.0.2 "
+            said_in "$work/n1.log" "kithd: update: 9.0.2 is a full update (a restart): the running system's own release is not proven: kith OS 9.0.0 is older than 9.0.1" || fail "release c did not require a restart for a running slot below the floor"
             said_in "$work/n1.log" 'kithd: kith OS 9.0.2 is in the other slot: restarting into it' || fail "the node did not restart into the other slot for release c"
             [ "$(booted)" = 3 ] && [ "$(starts 1 a)" = 2 ] && [ "$(starts 1 b)" = 1 ] || fail "the node did not restart once into slot a: $(booted) starts, $(starts 1 a) in a, $(starts 1 b) in b"
             again "$process_was"
             boot boot3
             [ "$bootid" != "$boot_id" ] || fail "the boot id did not change over the restart into slot a"
+            # Now c's physical slot is trusted. Reach the kernel check itself.
+            boot_id=$bootid
+            process_was=$(process Workload ticker tick)
+            [ -n "$process_was" ] || fail "no pod process before release d"
+            release d 9.0.3 "$(sign d)" d
+            until_says "release d (another kernel) taken" "^Done 0 9.0.3 "
+            said_in "$work/n1.log" 'kithd: update: 9.0.3 is a full update (a restart): the kernel image differs' || fail "release d did not require a restart for its kernel"
+            said_in "$work/n1.log" 'kithd: kith OS 9.0.3 is in the other slot: restarting into it' || fail "the node did not restart for release d"
+            [ "$(booted)" = 4 ] && [ "$(starts 1 a)" = 2 ] && [ "$(starts 1 b)" = 2 ] || fail "the node did not restart once into slot b for release d"
+            again "$process_was"
+            boot boot4
+            [ "$bootid" != "$boot_id" ] || fail "release d did not change the boot id"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node on disk files: a full release restarted it into slot b; a release that differs in kithd alone was handed over to with the boot id and the pod's process kept (it says 9.0.1, as the node does, with no restart); a release with another kernel restarted it into slot a"
+            echo "vm.sh: ok: one node on disk files: a full release restarted it into slot b; a release that differs in kithd alone was handed over to with the boot id and the pod's process kept (it says 9.0.1, as the node does, with no restart); the version floor required a restart into slot a; another kernel required a restart into slot b"
             exit 0

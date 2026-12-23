@@ -150,11 +150,11 @@ PLACES = {"apply": 2, "scale": 2, "burst": 2, "roll": 2, "crash": 2, "job": 2, "
 
 
 def compared():
-    """cmp.*: the middle run of each number ci/compare.sh wrote down beside k3s."""
+    """cmp.*: the middle run of each number ci/compare.sh wrote down beside k3s (and k3s-wg)."""
     n, compared = {}, ROOT / "ci/compare.txt"
     if compared.exists():
         runs = {}
-        for system, setting, rest in re.findall(r"^\s+(kith|k3s) (default|\d+) (.*)$", compared.read_text(), re.M):
+        for system, setting, rest in re.findall(r"^\s+(kith|k3s|k3s-wg) (default|\d+) (.*)$", compared.read_text(), re.M):
             for what, value in (pair.split("=") for pair in rest.split()):
                 if value == "-":  # (a stamp that never came in that run: no number for it)
                     continue

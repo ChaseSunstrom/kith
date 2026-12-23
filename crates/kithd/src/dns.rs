@@ -725,7 +725,10 @@ fn answering(store: &Store, me: &str) -> BTreeSet<SocketAddr> {
 /// address not yet on any card can be bound: the house address comes and goes with the leader.
 /// SO_REUSEPORT, not SO_REUSEADDR: the kernel lets only a socket of the same user share the port,
 /// so another program on the node cannot bind beside ours and take its queries.
-fn udp_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn udp_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    if let Some(socket) = crate::split::low(address, crate::root_part::Proto::Udp) {
+        return socket.map(Into::into);
+    }
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrStorage, bind, setsockopt, socket, sockopt};
     let family = if address.is_ipv4() {
         AddressFamily::Inet
@@ -798,7 +801,10 @@ async fn house(
 pub async fn bind(listen: SocketAddr) -> Result<(UdpSocket, TcpListener), String> {
     let failed = |e: std::io::Error| format!("serving DNS on {listen}: {e}");
     for _ in 0..20 {
-        let tcp = TcpListener::bind(listen).await.map_err(failed)?;
+        let tcp = match crate::split::low(listen, crate::root_part::Proto::Tcp) {
+            Some(tcp) => TcpListener::from_std(tcp.map_err(failed)?.into()).map_err(failed)?,
+            None => TcpListener::bind(listen).await.map_err(failed)?,
+        };
         let address = tcp.local_addr().map_err(failed)?;
         match udp_socket(address).and_then(UdpSocket::from_std) {
             Ok(udp) => return Ok((udp, tcp)),

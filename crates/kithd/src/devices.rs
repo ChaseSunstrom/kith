@@ -283,14 +283,44 @@ fn is_pci_address(name: &str) -> bool {
         })
 }
 
+/// Whether `name` is one step to a card on the PCI bus, as `/sys` names it: [`is_pci_address`], or one whose
+/// domain has more digits (`10000:01:00.0`, behind a controller of its own).
+pub fn is_pci_place(name: &str) -> bool {
+    let (domain, rest) = name.split_once(':').unwrap_or_default();
+    (4..=8).contains(&domain.len())
+        && domain.bytes().all(|b| b.is_ascii_hexdigit())
+        && is_pci_address(&format!("0000:{rest}"))
+}
+
+/// The minor NVIDIA's driver gives its card at `address` on the PCI bus, as it says in `proc`.
+pub fn minor(proc: &Path, address: &str) -> Option<u32> {
+    let said = read(&proc.join("driver/nvidia/gpus").join(address).join("information"))?;
+    let minor = |line: &str| line.strip_prefix("Device Minor:")?.trim().parse::<u32>().ok();
+    said.lines().find_map(minor)
+}
+
+/// [`minor`] of this node: a serving part's `/proc` has processes alone, and its root part is asked.
+fn node_minor(address: &str) -> Option<u32> {
+    static LAST: std::sync::Mutex<BTreeMap<String, u32>> = std::sync::Mutex::new(BTreeMap::new());
+    if !crate::split::serving() {
+        return minor(Path::new("/proc"), address);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match crate::root_part::more::nvidia(address) {
+        Ok(Some(minor)) => drop(last.insert(address.into(), minor)),
+        Ok(None) => drop(last.remove(address)),
+        // (Not asked of the driver, so nothing new is known: a container's card is not taken for it.)
+        Err(e) => eprintln!("kithd: the NVIDIA card at {address}: {e}"),
+    }
+    last.get(address).copied()
+}
+
 /// What NVIDIA's driver has in `dev` for its card at `address` on the PCI bus: the card's
-/// own node (`nvidiaN`, N being the minor the driver gives it in `proc`), and the nodes all
+/// own node (`nvidiaN`, N being the minor the driver gives it, by `minor`), and the nodes all
 /// its cards share. Only those that are there: the driver makes none itself (its
 /// `nvidia-modprobe` does, or udev).
-fn nvidia(proc: &Path, dev: &Path, address: &str) -> (Option<String>, Vec<String>) {
-    let said = read(&proc.join("driver/nvidia/gpus").join(address).join("information"));
-    let minor = |line: &str| line.strip_prefix("Device Minor:")?.trim().parse::<u32>().ok();
-    let minor = said.and_then(|said| said.lines().find_map(minor));
+fn nvidia(minor: Minor, dev: &Path, address: &str) -> (Option<String>, Vec<String>) {
+    let minor = minor(address);
     let there = |name: String| dev.join(&name).exists().then(|| format!("/dev/{name}"));
     let own = minor.and_then(|minor| there(format!("nvidia{minor}")));
     let shared = ["nvidiactl", "nvidia-uvm", "nvidia-uvm-tools", "nvidia-modeset"];
@@ -308,16 +338,19 @@ pub fn scan(sys: &Path, node: &str) -> Vec<Resource> {
 /// [`scan`], with the identity main stored each Device with, by its name, where this build's differs
 /// (see [`same_identities`]): what [`changes_kept`] reads, and nothing a listing stores.
 pub(crate) fn scan_kept(sys: &Path, node: &str) -> (Vec<Resource>, BTreeMap<String, String>) {
-    scan_kept_in(sys, Path::new("/proc"), Path::new("/dev"), node)
+    scan_kept_in(sys, &node_minor, Path::new("/dev"), node)
 }
 
 /// [`scan`], with the `/proc` and `/dev` in which a driver keeps what `/sys` does not say (the tests').
 #[cfg(test)]
 fn scan_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> Vec<Resource> {
-    scan_kept_in(sys, proc, dev, node).0
+    scan_kept_in(sys, &|address| minor(proc, address), dev, node).0
 }
 
-fn scan_kept_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> (Vec<Resource>, BTreeMap<String, String>) {
+/// Who says the minor of NVIDIA's card at an address.
+type Minor<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+fn scan_kept_in(sys: &Path, minor: Minor, dev: &Path, node: &str) -> (Vec<Resource>, BTreeMap<String, String>) {
     let mut found: Vec<Found> = Vec::new();
     // The further nodes that come with a Device, by its class and the kernel's name for it;
     // and NVIDIA's cards that are DRM cards, by their place on the PCI bus.
@@ -343,7 +376,7 @@ fn scan_kept_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> (Vec<Resourc
             labels.extend(place.clone().filter(|bus| is_pci_address(bus)).map(|bus| ("pci", bus)));
             let region = place.as_deref().and_then(|bus| dmem(sys, bus));
             if let Some(place) = place.filter(|_| driver.as_deref() == Some("nvidia")) {
-                let (own, mut nodes) = nvidia(proc, dev, &place);
+                let (own, mut nodes) = nvidia(minor, dev, &place);
                 nodes.extend(own);
                 also.insert(("gpu", name.clone()), nodes);
                 drawing.push(place);
@@ -446,7 +479,7 @@ fn scan_kept_in(sys: &Path, proc: &Path, dev: &Path, node: &str) -> (Vec<Resourc
             ];
             labels.extend(id(&dir.join("vendor")).map(|vendor| ("vendor", vendor)));
             labels.extend(id(&dir.join("device")).map(|model| ("model", model)));
-            let (own, nodes) = nvidia(proc, dev, &name);
+            let (own, nodes) = nvidia(minor, dev, &name);
             also.insert(("gpu", name.clone()), nodes);
             found.push(("gpu", name, own, labels));
             continue;
@@ -1231,6 +1264,24 @@ mod tests {
             let said = format!("Model: \t\t NVIDIA GeForce\nIRQ:   \t\t 130\nDevice Minor: \t {minor}\n");
             put(&proc, &format!("driver/nvidia/gpus/{address}/information"), &said);
         }
+        // (A card behind a volume management device is in a domain of five digits.)
+        put(
+            &proc,
+            "driver/nvidia/gpus/10000:01:00.0/information",
+            "Device Minor: 5\n",
+        );
+        assert_eq!(minor(&proc, "10000:01:00.0"), Some(5));
+        assert!(is_pci_place("10000:01:00.0") && is_pci_place("0000:01:00.0"));
+        for no in [
+            "..",
+            "",
+            "10000:01:00.0/..",
+            "000:01:00.0",
+            "123456789:01:00.0",
+            "0000:01:00",
+        ] {
+            assert!(!is_pci_place(no), "{no}");
+        }
         // The first draws (nvidia-drm made it a card); the others do not.
         std::fs::create_dir_all(sys.join("class/drm/card1")).unwrap();
         let card = sys.join("class/drm/card1/device");
@@ -1263,6 +1314,22 @@ mod tests {
             store.apply(resource).unwrap();
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A serving part's `/proc` has processes alone: a card has its node by the number the root part says.
+    #[test]
+    fn an_nvidia_card_has_its_node_where_proc_says_nothing_of_the_driver() {
+        let root = tree("nvidia-split");
+        let (proc, dev) = (root.join("proc"), root.join("dev"));
+        put(&dev, "nvidia0", "");
+        std::fs::create_dir_all(proc.join("1")).unwrap();
+        assert_eq!(minor(&proc, "0000:01:00.0"), None);
+        let said = nvidia(
+            &|address| (address == "0000:01:00.0").then_some(0),
+            &dev,
+            "0000:01:00.0",
+        );
+        assert_eq!(said.0.as_deref(), Some("/dev/nvidia0"));
     }
 
     /// A PCI device bound to vfio-pci is a Device a vm unit can be given: named for its place

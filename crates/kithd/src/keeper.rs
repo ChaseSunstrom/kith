@@ -32,7 +32,7 @@ const KEPT: &str = "KITH_KEPT";
 const END: &str = "KITH_END";
 /// How many ends of kithd within [`WINDOW`] restart the machine.
 const FAILURES: usize = 10;
-const WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const WINDOW: Duration = Duration::from_secs(60);
 
 /// Under the keeper: which start of kithd this is, and whether it is the last (it is to end
 /// at once, counted as a failed start).
@@ -99,6 +99,15 @@ fn block_heard() -> SigSet {
     let heard = heard_set();
     let _ = heard.thread_block();
     heard
+}
+
+/// The signals that stop kithd left to the root part, which tells its serving part (split.rs): blocked
+/// in this thread, and so in every one made after it. (Told twice, a kithd ends at once.)
+pub fn leave_signals() {
+    let mut left = SigSet::empty();
+    left.add(Signal::SIGTERM);
+    left.add(Signal::SIGINT);
+    let _ = left.thread_block();
 }
 
 /// Unblocked by kithd once its own handlers are set (main.rs `stops`): kithd is started with the

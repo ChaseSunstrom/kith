@@ -59,15 +59,24 @@ join token": update the joiner first.)
   taken, or this node's clock is far behind. The name is that of the certificate the
   message came with. Check the clocks first (`kith get node/NAME -o yaml` shows its
   `clock`). If they are right, switch that machine off and see that the others elect a leader.
+  Where the line says that they cannot go on together, see that entry below first.
 - **If a node says at its start that its stored Raft term is higher than others take**, look
   at the logs of the other voters. If they do not say it and go on without this node, delete
   its Node and join it again with an empty state. If they say it too, do not: a new node
   cannot join them, and one that is away for some minutes may not come back.
 - **When the voters cannot go on together**: a leader is there and no change is ever taken, or
-  none is elected, for minutes, with a majority of them on. A machine that was taken can do
-  this while it leads, by telling two voters different things. Raft trusts its leader and has
-  no defence against that, and no restart helps. Keep that machine off. Reads still work: save
-  what each remaining control node shows (`kith get KIND -o yaml`), as they may differ. Then:
+  none is elected, for minutes, with a majority of them on. The log of one voter then says that
+  another node `names` an entry and that another `is committed here`. No restart helps. There are
+  two causes:
+  - *An old copy of the store was put back beside a newer one.* No machine was taken. With a
+    majority of the voters on the old copy, give each other node an empty state and rejoin it,
+    one at a time: step 5 of
+    [Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store).
+  - *A machine that was taken led*, and told two voters different things. Raft trusts its leader
+    and has no defence against that. Keep that machine off.
+
+  In the second case reads still work: save what each remaining control node shows
+  (`kith get KIND -o yaml`), as they may differ. Then:
   - where you can log in to the machines and saved each voter's `raft/` before, put it back on
     a majority of them ([Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store));
   - **on kith OS there is no way to put a store back yet.** Set the machines up anew and
@@ -105,13 +114,29 @@ with its other voters after restart or a long loss of contact. This check gives
 a warning. Requests, replication, snapshot installation, leader work and worker
 views continue. Two healthy voters can still serve while the third is under repair.
 
+Check `kith get node` or the Node list in the web UI. A machine that
+reports `status.accessUnconfirmed: true` is still checking access or has
+found a difference. This is the machine's own report. A disconnected
+machine may leave a stale report, and older versions omit it. Neither
+a missing warning nor a cleared one proves agreement.
+
 Run `kith node status` on the returning host. A message saying **not current**
 names any voter that has yet to answer or explains what differed. The daemon
 also logs the warning. A laptop asking for signing status gets `current: false`
 while confirmation is pending. A brief delay can mean another voter is still
-applying the log. An older voter can also lack the comparison route. Update
-one voter at a time. Keep `continuity.json` with the matching state during a
-restore. The first copy of a store still needs a trusted source.
+applying the log. A voter serves at most two comparisons at a time, one
+per requesting control node. Two busy callers can delay everyone else.
+The caller waits up to three seconds. If the server is still sending
+the comparison after ten seconds, it closes that connection to free the
+place. The check retries automatically. Older voters can lack the
+comparison route. Update one voter at a time.
+
+Keep `continuity.json` with the matching state during a restore. If that
+file is missing or damaged, the node loses its record of earlier peer keys.
+It must rely on the voter list in its local store. In a two-voter cluster
+only one other machine confirms that list, so a compromised peer could
+confirm a false record. Check it against trusted independent records.
+The first copy of a store still needs a trusted source.
 
 If a warning persists, compare live Nodes and access rules with independent
 records on a trusted machine. Check names, certificates, trust settings and
@@ -241,10 +266,10 @@ spec:
   mesh: { rotate: 2026-q4 }   # any name, up to 64 characters, that this node has not rotated under
 ```
 
-The node makes a new key beside the old one (`mesh.next`, 0600, written whole or not at all) and
-says its public half (`status.mesh.next`). Each peer it reaches adds that key as a standby peer,
-with no addresses until it has shaken hands on it, and says so (`status.mesh.takes`). When every
-one has, the node switches its interface to the new key; when every one has shaken hands on it,
+The node makes a new key, which it keeps in memory until it takes the old one's place (`mesh.next`
+beside the old one has its public half alone), and says that half (`status.mesh.next`). Each peer it
+reaches adds that key as a standby peer, with no addresses until it has shaken hands on it, and says so
+(`status.mesh.takes`). When every one has, the node switches its interface to the new key; when every one has shaken hands on it,
 the new key replaces `mesh.key` and the node says `status.mesh.rotated`. Until then the old key
 is the node's: the file is not touched. If either wait passes two minutes (a peer down, or
 withholding its word) the node goes back to the old key and says `status.mesh.failed`; nothing is
@@ -277,6 +302,9 @@ know:
   kithd recognizes the pending key in `mesh.next` and restores the key in
   `mesh.key`. If the Node still requests a rotation it has yet to acknowledge,
   it tries again. Take the name off once it says `rotated`.
+  If the kithd you start after such a crash is an older one, it does not know that key, says that
+  `kith0` "has a different key", and the node has no mesh: `ip link del kith0`, and start kithd
+  again. (A restart of the machine does the same.)
 - It changes the node's key only. The cluster's CA and certificates stay, so `kith node` access
   and kithd's TLS are unchanged; there is no pre-shared key.
 

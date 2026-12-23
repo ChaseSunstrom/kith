@@ -64,6 +64,9 @@ impl Up {
 /// What a pod of `namespace` that leaves by the exit `name` is given here: the tunnel's
 /// number and where it asks for names. `Err` (why) when it may not start on this node.
 pub fn ready(shared: &Shared, name: &str, namespace: &str) -> Result<(u16, Vec<Ipv4Addr>), String> {
+    if crate::split::serving() {
+        return Err(crate::split::lacks("an exit"));
+    }
     if !nix::unistd::getuid().is_root() {
         return Err(format!("exit {name}: only a kithd that runs as root holds a tunnel"));
     }
@@ -230,6 +233,9 @@ fn wanted(shared: &Shared) -> BTreeMap<String, Result<Up, String>> {
 
 /// Make, change and take away this node's tunnels as the Exits say, until kithd stops.
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
+    if crate::split::serving() {
+        return;
+    }
     if !nix::unistd::getuid().is_root() {
         return;
     }

@@ -30,6 +30,7 @@ mod machine;
 mod remote;
 mod share;
 mod signing;
+mod store_copy;
 mod ui;
 mod wire;
 
@@ -72,7 +73,28 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum StoreCommand {
+    /// Save an encrypted copy of a named voter's committed store
+    Backup {
+        /// Ask this voter directly
+        #[arg(long)]
+        node: String,
+        /// Public key from kithd store-key
+        #[arg(long)]
+        recipient: String,
+        /// New file for the encrypted copy
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Back up a running voter
+    Store {
+        #[command(subcommand)]
+        command: StoreCommand,
+    },
     /// Create or update resources from files
     Apply {
         #[command(flatten)]
@@ -2333,9 +2355,12 @@ fn signature_for(
     if OLDER.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
-    let mut unsure = status["unsure"] == true && !refused;
+    // Over TLS even an open cluster requires an admin signature on a
+    // voter backup. The node and the recipient were both supplied by the user.
+    let backup = matches!(kithd.route, Route::Node { .. }) && kith_api::store_copy(path);
+    let mut unsure = status["unsure"] == true && !refused && !backup;
     let mut signers = Vec::new();
-    if status["signing"] != "required" && !refused {
+    if status["signing"] != "required" && !refused && !backup {
         match changes_who_signs(kithd, unsure, method, path, body)? {
             Some(keys) => (signers, unsure) = (keys, false),
             // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
@@ -2591,7 +2616,17 @@ fn exchange(
     let mut reply = Vec::new();
     let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
-    let read = stream.read_to_end(&mut reply);
+    let read = if kith_api::store_copy(path) {
+        // Allow for the digest line and HTTP headers. A longer reply is invalid.
+        let limit = kith_api::STORE_COPY_LIMIT + 64 * 1024;
+        let read = stream.take(limit as u64 + 1).read_to_end(&mut reply);
+        if reply.len() > limit {
+            return Err(plain("backup reply too large".into()));
+        }
+        read
+    } else {
+        stream.read_to_end(&mut reply)
+    };
     let sent = if reply.is_empty() { sent } else { Ok(()) };
     sent.and(read)
         .or_else(|e| match e.kind() {
@@ -2652,13 +2687,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         let wanted = cli.context.is_some() || (cli.store.is_none() && cli.server.is_none() && cli.socket.is_none());
         let chosen = match (wanted, cli.context.is_some()) {
             (true, true) => context::pick(&context::file()?, cli.context.as_deref())?,
-            // (The file's own current context is not asked for: one that cannot be read is said, and kith goes on without it.)
-            (true, false) => context::file()
-                .and_then(|file| context::pick(&file, None))
-                .unwrap_or_else(|e| {
-                    eprintln!("kith: {e} (going on without a context)");
-                    None
-                }),
+            // (No HOME is no file, as for a service. A file that is there and cannot be used ends it:
+            // what was meant for its cluster would change the one on this machine.)
+            (true, false) => match context::file() {
+                Ok(file) => context::pick(&file, None).map_err(|e| {
+                    let repair = context::repair(&file);
+                    format!("{e} ({repair}; --socket PATH calls the kithd of this machine)")
+                })?,
+                Err(_) => None,
+            },
             (false, _) => None,
         };
         // (An explicit --socket is not sent to a context's server.)
@@ -2695,6 +2732,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
     };
     match cli.command {
+        Command::Store {
+            command:
+                StoreCommand::Backup {
+                    node,
+                    recipient,
+                    output,
+                },
+        } => {
+            store_copy::backup(backend()?, &node, &recipient, &output)?;
+        }
         Command::Context { command } => {
             let file = context::file()?;
             match command {
@@ -3393,7 +3440,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 format!("{e}\nNo recovery key was shown. If {name} made one before this failed, the key it had opens it no more: run this again while {name} runs.")
             })?;
             println!(
-                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more.\n\n    {}\n",
+                "{name}'s recovery key, shown this once and kept nowhere: write it down. Typed at {name}'s console when it starts and no node hands its key out, it opens its state; the key {name} had before opens it no more (where {name}'s policy has `wipe` off, it does until this one is typed there once).\n\n    {}\n",
                 made["recovery"].as_str().unwrap_or_default()
             );
         }
@@ -3656,8 +3703,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if !node_key && made["key"].as_str().is_some_and(|key| !key.is_empty()) {
                 eprintln!("kith: kithd made this key itself (an older kithd): its private half was on the node");
             }
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
             let files = [
                 (format!("{name}.key"), key.as_str()),
                 (format!("{name}.crt"), made["cert"].as_str().unwrap_or_default()),
@@ -3666,10 +3711,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             for (file, text) in files {
                 let path = out.join(file);
                 // (The mode is for the key; it does the others no harm.)
-                let mut options = std::fs::OpenOptions::new();
-                let opened = options.write(true).create(true).truncate(true).mode(0o600).open(&path);
-                let written = opened.and_then(|mut file| file.write_all(text.as_bytes()));
-                written.map_err(|e| format!("error: writing {}: {e}", path.display()))?;
+                context::write_private(&path, text).map_err(|e| format!("error: writing {}: {e}", path.display()))?;
             }
             let out = out.display();
             println!(
@@ -4078,12 +4120,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 
 fn table_row(r: &Resource) -> [String; 5] {
     let m = &r.metadata;
+    let mut status = status_summary(r);
+    if r.kind == "Node" && r.status.as_ref().is_some_and(|s| s["accessUnconfirmed"] == true) {
+        if !status.is_empty() {
+            status.push_str(", ");
+        }
+        status.push_str("node reports unconfirmed access");
+    }
     [
         r.kind.clone(),
         m.namespace.clone().unwrap_or_default(),
         m.name.clone(),
         m.revision.unwrap_or(0).to_string(),
-        status_summary(r),
+        status,
     ]
 }
 
@@ -5041,6 +5090,16 @@ mod drain_tests {
             });
             serde_json::from_value::<Resource>(node).unwrap()
         };
+        let warning = |value: serde_json::Value| {
+            let n = node(
+                json!({}),
+                json!({"state":"ready","address":"local","accessUnconfirmed":value}),
+            );
+            table_row(&n)[4].clone()
+        };
+        assert_eq!(warning(json!(true)), "ready at local, node reports unconfirmed access");
+        assert_eq!(warning(json!(false)), "ready at local");
+        assert_eq!(warning(json!("untrusted")), "ready at local");
         let lan = node(
             json!({}),
             json!({ "address": "192.0.2.7:7443", "state": "ready", "serves": { "dns": 53, "ingress": true } }),

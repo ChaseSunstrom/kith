@@ -36,6 +36,7 @@
 //!   pod node b|c NUMBERS PATH  make at PATH a node of the block or character device whose
 //!                              MAJOR:MINOR the file NUMBERS holds (one of /sys), read from
 //!                              it, and say how both went
+//!   pod litter DIR N           make N files in DIR, in ten directories, and say how many
 //!   pod put FILE TEXT          after three seconds, write TEXT to FILE
 //!   pod link TARGET PATH       make PATH a link to TARGET, and say how it went
 //!   pod tick [N]               say which process it is and when it started, then `tick N`
@@ -46,9 +47,16 @@
 //!                              the name servers in /run/resolv.conf, a line each
 //!   pod memory                 run on a node: process 1's and kithd's resident memory
 //!                              ("memory: PID COMM VmRSS RssAnon", kB)
-//!   pod kill N SECONDS         run on a node (an exec unit): N times, SECONDS apart, kill
-//!                              (SIGKILL) the process named kithd that is not process 1,
-//!                              saying each pid
+//!   pod kill N SECONDS [NAME]  run on a node (an exec unit): N times, SECONDS apart, kill
+//!                              (SIGKILL) the process named kithd (or NAME) that is not
+//!                              process 1, saying each pid
+//!   pod plant PATH TARGET      run on a node started with --split: what a serving part of kithd's
+//!                              that was taken could do before it ends itself: PATH moved away
+//!                              and a link to TARGET put there, both the user 4100's, and the
+//!                              serving part killed; then wait a while
+//!   pod status NAME            run on a node: whose each process named NAME is and what it
+//!                              may do, from the kernel ("status: Uid: ..."), and its child
+//!                              of whom ("status: parent: COMM")
 //!   pod tell [PATH ...]        say whose it is, the capabilities it has and what it was
 //!                              told (its environment); then of each PATH what is mounted
 //!                              there, whether it can be written, and every file under it;
@@ -966,21 +974,64 @@ fn main() {
                 println!("memory: {pid} {} {} {}", comm.trim(), kb("VmRSS:"), kb("RssAnon:"));
             }
         }
-        ["kill", times, gap] => {
+        ["kill", times, gap, named @ ..] if named.len() < 2 => {
             let (times, gap): (u32, u64) = (times.parse().expect("N"), gap.parse().expect("SECONDS"));
+            let name = named.first().copied().unwrap_or("kithd");
             for _ in 0..times {
                 let kithd = std::fs::read_dir("/proc").expect("/proc").flatten().find_map(|entry| {
                     let pid: i64 = entry.file_name().to_str()?.parse().ok()?;
                     let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-                    (pid != 1 && comm.trim() == "kithd").then_some(pid)
+                    (pid != 1 && comm.trim() == name).then_some(pid)
                 });
                 match kithd {
                     // (62: kill, 9: SIGKILL.)
-                    Some(pid) => println!("kill: kithd {pid}: {}", syscall(62, [pid as u64, 9, 0, 0, 0])),
-                    None => println!("kill: no kithd"),
+                    Some(pid) => println!("kill: {name} {pid}: {}", syscall(62, [pid as u64, 9, 0, 0, 0])),
+                    None => println!("kill: no {name}"),
                 }
                 std::thread::sleep(Duration::from_secs(gap));
             }
+        }
+        ["plant", path, target] => {
+            std::fs::rename(path, format!("{path}.was")).expect("moved away");
+            std::os::unix::fs::symlink(target, path).expect("a link in its place");
+            std::os::unix::fs::lchown(path, Some(4100), Some(4100)).expect("the serving part's own");
+            for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+                let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                let pid = entry.file_name().to_str().and_then(|name| name.parse::<u64>().ok());
+                if let Some(pid) = pid.filter(|_| comm.trim() == "kithd-serving") {
+                    println!("plant: {path} -> {target}, and {pid} killed: {}", syscall(62, [pid, 9, 0, 0, 0]));
+                }
+            }
+            // (One that ended while no kithd ran is run again.)
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        ["status", name] => {
+            let of = |pid: &str, file: &str| std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+            for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+                let pid = entry.file_name().to_string_lossy().into_owned();
+                if of(&pid, "comm").trim() != *name {
+                    continue;
+                }
+                for line in of(&pid, "status").lines() {
+                    let (field, said) = line.split_once(':').unwrap_or((line, ""));
+                    let words = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                    match field {
+                        "Uid" | "Gid" | "Groups" | "NoNewPrivs" | "Seccomp" | "NSpid" => println!("status: {field}: {words}"),
+                        "PPid" => println!("status: parent: {}", of(&words, "comm").trim()),
+                        field if field.starts_with("Cap") => println!("status: {field}: {words}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ["litter", dir, count] => {
+            let count: u32 = count.parse().expect("a number");
+            for n in 0..count {
+                let at = format!("{dir}/{}", n % 10);
+                std::fs::create_dir_all(&at).expect("a directory to fill");
+                std::fs::write(format!("{at}/{n}"), "x").expect("a file in it");
+            }
+            println!("litter: {count} files");
         }
         ["put", file, text] => {
             std::thread::sleep(Duration::from_secs(3));

@@ -71,6 +71,14 @@ fn scheduled(text: &str, since: u64, now: u64) -> bool {
     (start..=now / 60).rev().any(|minute| schedule.due(minute * 60))
 }
 
+/// The Backups of volumes on `me` that are due between the two instants of `since` and are not made, for
+/// `why`: each with the fields that say so, as a try that failed.
+pub fn undone(store: &Store, me: &str, since: (u64, u64), why: &str) -> Vec<(String, Value)> {
+    let (checked, now) = since;
+    let said = |job: Job| (job.key, refused_fields(why, false, now, job.oversize));
+    due_after(store, me, checked, now).into_iter().map(said).collect()
+}
+
 /// The Backups of volumes on `me` that are due at `now`.
 fn due_after(store: &Store, me: &str, checked: u64, now: u64) -> Vec<Job> {
     let job = |backup: &kith_api::Resource| {

@@ -579,7 +579,7 @@ fn denied(major: u64, minor: u64, sys: &Path) -> Option<&'static str> {
 /// Why `p` may not be given, or `Ok`: it must be there and be, on this node, a character device
 /// (not followed through a link: a link could be repointed) that is not `denied`. The kernel's own
 /// type decides, so `/dev/block/8:0` and `/dev/disk/by-id/x` (links) fare as `/dev/sda` does.
-fn char_node(p: &Path, sys: &Path) -> Result<(), &'static str> {
+pub(crate) fn char_node(p: &Path, sys: &Path) -> Result<(), &'static str> {
     use nix::sys::stat::{major, minor};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let Ok(meta) = std::fs::symlink_metadata(p) else {

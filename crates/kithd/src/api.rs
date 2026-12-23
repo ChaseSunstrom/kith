@@ -89,6 +89,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     let router = router.route("/v1/forge", post(crate::forge::append));
     router
         .route("/v1/apply", post(apply))
+        .route("/v1/store/backup/{name}", post(crate::store_copy::export))
         .route("/v1/signing", get(crate::access_sign::signing))
         .route("/v1/watch", get(watch))
         .route("/v1/resources", get(list))

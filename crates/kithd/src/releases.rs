@@ -507,6 +507,14 @@ pub fn render_shim() {
 /// Render `job` in a kithd started again for it ([`render_shim`]), held to
 /// [`RENDER_MEMORY`], [`RENDER_CPU`] and [`RENDER_TIME`].
 async fn apart(job: &Job) -> Result<Output, String> {
+    if crate::split::serving() {
+        // (This process starts none: the root part does, and is told where the answer goes.)
+        let job = crate::root_part::more::carried(job)?;
+        let rendered = tokio::task::spawn_blocking(move || crate::root_part::more::render(job, RENDER_ANSWER)).await;
+        let (answer, ended) = rendered.map_err(|e| format!("rendering: {e}"))??;
+        let ended = ended.ok_or_else(|| format!("rendering took more than {} s", RENDER_TIME.as_secs()))?;
+        return came_to(&answer, ended);
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let sent = serde_json::to_vec(job).map_err(|e| e.to_string())?;
     let mut command = tokio::process::Command::new("/proc/self/exe");
@@ -536,10 +544,15 @@ async fn apart(job: &Job) -> Result<Output, String> {
         Err(_) => return Err(format!("rendering took more than {} s", RENDER_TIME.as_secs())),
         Ok(talked) => talked.map_err(|e| format!("rendering: {e}"))?,
     };
+    came_to(&answer, ended)
+}
+
+/// What a render came to: its `answer`, of a process that `ended` so.
+fn came_to(answer: &[u8], ended: std::process::ExitStatus) -> Result<Output, String> {
     if answer.len() as u64 > RENDER_ANSWER {
         return Err(format!("rendering gave more than {} MB", RENDER_ANSWER >> 20));
     }
-    match serde_json::from_slice::<Result<Output, String>>(&answer) {
+    match serde_json::from_slice::<Result<Output, String>>(answer) {
         Ok(rendered) if ended.success() => rendered,
         _ => Err(match std::os::unix::process::ExitStatusExt::signal(&ended) {
             Some(nix::libc::SIGXCPU) => format!("rendering took more than {RENDER_CPU} s of CPU"),
@@ -550,6 +563,44 @@ async fn apart(job: &Job) -> Result<Output, String> {
             ),
             None => format!("rendering stopped ({ended})"),
         }),
+    }
+}
+
+/// The user a render runs as where kithd's serving part is a process of its own: neither root nor the
+/// serving part's user, whose process it could end.
+const RENDER_ID: u32 = crate::confine::SERVING_ID + 1;
+
+/// The render of the job in `job` for a serving part that is a process of its own, its answer written to
+/// `to`: how it ended, as the wait status, or none where it was ended for the time it took.
+pub fn render_here(mut job: std::fs::File, to: std::fs::File) -> Result<Option<i32>, String> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let failed = |e: std::io::Error| format!("rendering: {e}");
+    std::io::Seek::rewind(&mut job).map_err(failed)?;
+    let mut command = std::process::Command::new("/proc/self/exe");
+    command
+        .arg(RENDER)
+        .env_clear()
+        .current_dir("/")
+        .stdin(job)
+        .stdout(to)
+        .stderr(std::process::Stdio::null());
+    if nix::unistd::getuid().is_root() {
+        // (And no group: `Command` drops those with the user.)
+        command.uid(RENDER_ID).gid(RENDER_ID);
+    }
+    let spawned = kith_runtime::spawn_awaited(|| command.spawn(), |child: &std::process::Child| Some(child.id()));
+    let (mut child, _awaited) = spawned.map_err(failed)?;
+    let until = std::time::Instant::now() + RENDER_TIME;
+    loop {
+        if let Some(ended) = child.try_wait().map_err(failed)? {
+            return Ok(Some(ended.into_raw()));
+        }
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

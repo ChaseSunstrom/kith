@@ -285,7 +285,7 @@ fn admin_keys<'a>(clusters: impl Iterator<Item = &'a serde_json::Value>) -> BTre
 
 pub use kith_store::required;
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| (b as char).to_digit(16);
     let pairs = text.as_bytes().chunks(2);
     pairs
@@ -367,7 +367,7 @@ pub fn signature<'a>(
 }
 
 /// Is `signed` neither past `now` nor made to last too far ahead of it?
-fn in_time(signed: &kith_store::Header, now: u64) -> Result<(), String> {
+pub(crate) fn in_time(signed: &kith_store::Header, now: u64) -> Result<(), String> {
     if signed.expires < now {
         return Err(format!("the signature expired {} s ago", now - signed.expires));
     }
@@ -1269,7 +1269,7 @@ pub async fn direct(
         shared.audit.record(caller, "signed", vec![what], outcome);
     };
     let never = if !kith_api::signed_over_tls(&method, &path) {
-        Some("taken only with a change the log keeps as it was signed, and with a restore")
+        Some("taken only with a change the log keeps as it was signed, and with a restore or a direct voter backup")
     } else if !person {
         Some("taken only under a person's certificate, not a pod's")
     } else {

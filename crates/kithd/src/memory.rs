@@ -12,8 +12,12 @@
 //! It is one a state directory, as what is in it is named by the Workload: two kithds of one user
 //! would else read and remove each other's (T-1842). The same state finds the same folder after a
 //! restart. Nothing is given out of a folder but by the process that has its lock: the same path may be
-//! two states, in two containers with one runtime directory. On kith OS there is one kithd, and its containers run on while it restarts with what they
-//! mount from here, so nothing moves there.
+//! two states, in two containers with one runtime directory. On kith OS there is one kithd, and its
+//! containers run on while it restarts with what they mount from here, so nothing moves there.
+//!
+//! It is root's where kithd is two processes (`--split`): the root part makes the folder, has its lock,
+//! clears it up and removes it. The serving part names it, by the same state directory, and asks for what
+//! is to be in it ([`crate::root_part::more`]).
 
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -41,14 +45,18 @@ fn held_now() -> MutexGuard<'static, BTreeMap<PathBuf, File>> {
 struct Who {
     /// The machine's own, on kith OS ([`crate::init::is_init`]).
     machines: bool,
+    /// It is run as root: its root part is, where this is the serving part of one ([`crate::split::root`]).
     root: bool,
+    /// This process is that serving part.
+    serving: bool,
 }
 
 impl Who {
     fn we() -> Who {
         Who {
             machines: crate::init::is_init(),
-            root: nix::unistd::getuid().is_root(),
+            root: crate::split::root(),
+            serving: crate::split::serving(),
         }
     }
 
@@ -82,10 +90,11 @@ pub fn dir(state: &Path) -> Option<PathBuf> {
     Some(who.dir(&who.runtime()?, state))
 }
 
-/// [`dir`], if what is in it is this process's to look through and clear up.
+/// [`dir`], if what is in it is this kithd's to look through and clear up. (The serving part cannot say:
+/// it asks the root part for each, which looks.)
 pub fn held(state: &Path) -> Option<PathBuf> {
-    let dir = dir(state)?;
-    (Who::we().machines || held_now().contains_key(&dir)).then_some(dir)
+    let (who, dir) = (Who::we(), dir(state)?);
+    (who.machines || who.serving || held_now().contains_key(&dir)).then_some(dir)
 }
 
 /// [`dir`], made, or why there is none. Not taken on its word: each directory down to it is this
@@ -96,9 +105,10 @@ pub fn made(state: &Path) -> Result<PathBuf, String> {
     let runtime = who
         .runtime()
         .ok_or("no directory in memory here (XDG_RUNTIME_DIR is not set)")?;
-    match who.machines {
-        true => found(who, &runtime, state),
-        false => taken(who, &runtime, state).map_err(|refusal| refusal.why),
+    match who {
+        Who { serving: true, .. } => Ok(who.dir(&runtime, state)),
+        Who { machines: true, .. } => found(who, &runtime, state),
+        _ => taken(who, &runtime, state).map_err(|refusal| refusal.why),
     }
 }
 
@@ -403,6 +413,7 @@ mod tests {
     const USER: Who = Who {
         machines: false,
         root: false,
+        serving: false,
     };
 
     /// A runtime directory in memory, and a directory for states: none where this machine has no memory
@@ -483,6 +494,7 @@ mod tests {
         let machines = Who {
             machines: true,
             root: true,
+            serving: false,
         };
         assert_eq!(machines.dir(run, state), Path::new("/run/kith"));
         let folder = format!("kith/of/{}", id(state));
@@ -490,8 +502,14 @@ mod tests {
         let root = Who {
             machines: false,
             root: true,
+            serving: false,
         };
         assert_eq!(root.dir(run, state), run.join(&folder));
+        // Its serving part, which is not root, names the very same.
+        for (part, whole) in [(root, run.join(&folder)), (machines, run.join("kith"))] {
+            let part = Who { serving: true, ..part };
+            assert_eq!(part.dir(run, state), whole);
+        }
         // (Two states, two folders; and the name does not say which.)
         assert_ne!(id(state), id(Path::new("/var/lib/kith2")));
         assert!(!folder.contains("var") && id(state).len() == 16);

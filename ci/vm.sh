@@ -244,8 +244,9 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    cargo feature confine-probe (target/os-probe, never shipped): `kithd confine-probe`
                    (as an exec unit) confines itself as the serving part does and says its status,
                    its mounts and what it tried and was refused, with the filter and with
-                   --no-filter (and holding a directory open: refused); then kithd
-                   killed under a pod: started again, the pod the same process
+                   --no-filter (and holding a directory open: refused); the live serving
+                   part has the same status; then the root part and the serving part each
+                   killed under a pod: both started again, the pod the same process
   --test nested    instead: one node with an image that holds bash, bubblewrap and kithd; a Job in it for
                    kith's defaults, then six variants: unconfined seccomp, userNamespaces, both, userNamespaces with cgroupDelegation, runAsUser 0;
                    each starts a user namespace, bubblewrap and kithd in agent mode, and

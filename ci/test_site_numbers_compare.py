@@ -39,3 +39,12 @@ def test_a_stamp_missing_in_every_run_is_not_a_number(tmp_path, monkeypatch):
     got = compared_of(tmp_path, monkeypatch, ["kith default control=66 boot=2.5 ready=2.6 loader=- init=-"])
     assert "cmp.kith.loader" not in got and "cmp.kith.init" not in got, got
     assert got["cmp.kith.ready"] == 2.6, got
+
+
+def test_k3s_with_wireguard_is_not_read_as_k3s(tmp_path, monkeypatch):
+    got = compared_of(tmp_path, monkeypatch, [
+        "kith default control=66 kept=26682",
+        "k3s default control=1030 kept=24081",
+        "k3s-wg default control=1040 kept=17000",
+    ])
+    assert (got["cmp.kith.kept"], got["cmp.k3s.kept"], got["cmp.k3s-wg.kept"]) == (26682, 24081, 17000), got

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The workloads ci/compare.sh runs on kith and on Kubernetes alike, and what it measures of them.
 
-    python3 ci/compare_workloads.py kith|k3s     (from compare.sh, which says where the API is)
+    python3 ci/compare_workloads.py kith|k3s|k3s-wg     (from compare.sh, which says where the API is)
 
 Each measurement below is one piece of code for both systems; what differs is how each is
 asked (`Kith`, `Kube`): the same containers, the same counts, the same clock. It prints
@@ -307,7 +307,7 @@ def idle_cpu(api, node, cpus, minutes=3):
 
 
 def main():
-    api = {"kith": Kith, "k3s": Kube}[sys.argv[1]]()
+    api = {"kith": Kith, "k3s": Kube, "k3s-wg": Kube}[sys.argv[1]]()
     cpus = int(os.environ.get("NODE_CPUS", "2"))
     out = {}
     # To try a change out, some of it alone (KITH_COMPARE_ONLY=crash,web): rows for no table.

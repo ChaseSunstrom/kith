@@ -10,15 +10,21 @@
 //! told so at once), a request that waited past [`Limits::wait`] is refused unread by the worker,
 //! a reply that the peer does not take within [`Limits::reply`] closes the socket, and so do
 //! [`Limits::bad`] messages in a row that are not requests.
+//!
+//! A serving part that is a process has three of these ([`Lane`]), so that an image being unpacked
+//! holds back neither a kill nor a connection: each has a reader, a worker and a call in flight of
+//! its own, and the units made are held by all three together ([`Units`]). To such a peer the root
+//! part gives no descriptor of a directory and takes none ([`Limits::confined`]): one leads out of
+//! the mount namespace the peer is confined to.
 //
-// ponytail: one worker, so a long Unpack holds back the calls behind it (they wait in the queue,
-// and are told busy past it). A pool of workers is for when that is measured to matter (T-0812).
+// ponytail: one worker a lane. A pool of them is for when that is measured to matter (T-0812).
 
 use super::*;
-use kith_dm_sys::{MOST_FDS, recv_fds, send_fds, socketpair};
+use kith_dm_sys::{MOST_FDS, recv_fds, send_fds};
 use std::io::ErrorKind;
 use std::net::Shutdown;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -26,6 +32,17 @@ use std::time::{Duration, Instant};
 
 /// How long the serving part waits for the root part's answer to one call (an unpack: ten times).
 pub const DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a unit's volumes may take to be given to its user, as a request of its own: what the runtime
+/// lets one walk take (`GiveLimit`), and the wait for its descriptors.
+const GIVE: Duration = Duration::from_secs(960);
+/// How long a call waits for a unit that another lane has in hand: a kill, a tune, a device given.
+const IN_HAND: Duration = Duration::from_secs(1);
+/// More than the root part takes for a program entered into a container that hangs: its wait for the
+/// container's program, and for its own helper.
+const ENTER: Duration = Duration::from_secs(75);
+/// How long is waited for the end of a unit whose making was not answered, where nothing waits for it.
+const LET_GO: Duration = Duration::from_secs(2);
 
 /// The root part of this node as a second end of a socket pair, once `--split` has made one:
 /// what [`Direct::new`] and [`Direct::today`] send a request to, in place of acting on it.
@@ -41,6 +58,9 @@ pub struct Limits {
     pub reply: Duration,
     /// Messages in a row that are no request before the peer is closed.
     pub bad: usize,
+    /// The peer is a serving part confined to its own mount namespace: no directory crosses, and
+    /// what a unit is made from is what the root part has for the names it gives.
+    pub confined: bool,
 }
 
 impl Default for Limits {
@@ -50,7 +70,127 @@ impl Default for Limits {
             wait: DEADLINE,
             reply: Duration::from_secs(10),
             bad: 8,
+            confined: false,
         }
+    }
+}
+
+/// Which of a serving part's sockets a call goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// What is done at once: a kill, sockets, the mesh, a table, a file.
+    Quick,
+    /// What waits for a process or a disk: a unit made, started or deleted.
+    Units,
+    /// A program run in a container: a probe waits no longer for another container that is made than its
+    /// own limit lets it.
+    Enter,
+    /// A volume given to its container's user: minutes, for a big one, in which all else goes on.
+    Give,
+    /// What takes as long as it is big: an image, a removal, a count, a render.
+    Bulk,
+}
+
+impl Lane {
+    fn of(call: &Call) -> Lane {
+        match call {
+            Call::Create { .. } | Call::Exec { .. } | Call::Adopt | Call::Start { .. } => Lane::Units,
+            Call::Give { .. } => Lane::Give,
+            Call::Request(request) => match request {
+                Request::Delete { .. } | Request::Pod { .. } | Request::Volume { .. } => Lane::Units,
+                Request::Unpack { .. }
+                | Request::Drop { .. }
+                | Request::Packages { .. }
+                | Request::VolumeGone { .. } => Lane::Bulk,
+                Request::More(more) => match **more {
+                    More::Enter { .. } => Lane::Enter,
+                    More::PodBack { .. } | More::Volume(_) | More::Lock(_) => Lane::Units,
+                    More::RemoveGone
+                    | More::Aside { sweep: true, .. }
+                    | More::Count { .. }
+                    | More::Unused { .. }
+                    | More::Render => Lane::Bulk,
+                    _ => Lane::Quick,
+                },
+                _ => Lane::Quick,
+            },
+        }
+    }
+}
+
+/// The units the root part made and holds for its serving part, by id.
+pub struct Units<M> {
+    held: Mutex<BTreeMap<String, M>>,
+    /// Held (to read) by whoever has a unit in hand, or makes one: its process is in no list then, and
+    /// is not to be collected as one that nobody waits for.
+    in_hand: std::sync::RwLock<()>,
+}
+
+impl<M> Default for Units<M> {
+    fn default() -> Units<M> {
+        Units {
+            held: Mutex::default(),
+            in_hand: std::sync::RwLock::default(),
+        }
+    }
+}
+
+impl<M> Units<M> {
+    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, M>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every unit there is is held, and stays so for as long as this is: none is in another lane's hand,
+    /// or being made. `None` while one is.
+    pub fn still(&self) -> Option<std::sync::RwLockWriteGuard<'_, ()>> {
+        match self.in_hand.try_write() {
+            Ok(still) => Some(still),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// For as long as a call has a unit in hand.
+    pub(super) fn in_hand(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.in_hand.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.held().contains_key(id)
+    }
+
+    /// `ask` of the unit `id`, if it is held: a call another lane has in hand is not.
+    pub fn with<T>(&self, id: &str, ask: impl FnOnce(&M) -> T) -> Option<T> {
+        self.held().get(id).map(ask)
+    }
+
+    /// `ask` of each unit held now.
+    pub fn each(&self, mut ask: impl FnMut(&str, &mut M)) {
+        self.held().iter_mut().for_each(|(id, made)| ask(id, made));
+    }
+
+    /// (A unit another lane has in hand is not here for that long, and is put back.)
+    fn take(&self, id: &str) -> Option<M> {
+        self.held().remove(id)
+    }
+
+    /// [`Units::take`], waiting for one another lane has in hand: `there` says whether the unit is made
+    /// here at all. `Err`: whether it is there still, and only in that other hand.
+    fn take_back(&self, id: &str, there: impl Fn() -> bool) -> Result<M, bool> {
+        let until = Instant::now() + IN_HAND;
+        loop {
+            // (Asked first: one put back or deleted in between is then seen at the next look.)
+            let is = there();
+            match self.take(id) {
+                Some(made) => return Ok(made),
+                None if is && Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                None => return Err(is),
+            }
+        }
+    }
+
+    fn put(&self, id: String, made: M) {
+        self.held().insert(id, made);
     }
 }
 
@@ -74,6 +214,16 @@ enum Call {
         image: Box<Image>,
         unit: Unit,
         volumes: Vec<usize>,
+        /// Its volumes were given to its user already ([`Call::Give`]).
+        #[serde(default)]
+        given: bool,
+    },
+    /// The volumes of a unit that is to be made given to its user, where that is long ([`Answer::Give`]):
+    /// while it goes on other units are made and started. Nothing is held of it.
+    Give {
+        id: String,
+        image: Box<Image>,
+        unit: Unit,
     },
     Exec {
         id: String,
@@ -86,8 +236,15 @@ enum Call {
     },
 }
 
-/// The root part's word on one call. `kept`: a `Delete` that failed and left the unit, which the
-/// caller's handle still is.
+impl Call {
+    /// What `kept` is of this call where it is refused and nothing of it was done.
+    fn left_undone(&self) -> bool {
+        matches!(self, Call::Request(Request::Delete { .. }))
+    }
+}
+
+/// The root part's word on one call. `kept`: a `Delete` that failed, or was not begun, and left the unit,
+/// which the caller's handle still is. Without it the unit is gone, and may be made on another node.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Back {
@@ -116,8 +273,47 @@ enum Answer {
     Seen(Vec<kith_mesh::Seen>),
     /// What could not be written of a unit's arrangement.
     Notes(Vec<String>),
-    /// The units taken back, by id with the mark each was started as.
-    Adopted(BTreeMap<String, String>),
+    /// A unit made.
+    Made(Facts),
+    /// None was made: its volumes are to be given to its user first, by a call of its own.
+    Give,
+    /// The units taken back and those an earlier run left that would not go ([`Taken`]), in a file beside
+    /// the message: a node has more of them than a message has room for.
+    Adopted,
+    /// What a [`More`] came to, with this many descriptors beside the message.
+    More(Box<Said>, usize),
+}
+
+/// What the serving part is told of a unit it has made: what it says of it in a status, and by what
+/// it is found among the node's processes. None of it is asked back.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    pub pid: i32,
+    /// The first of the node's ids its users are, where they are not the node's.
+    pub range: Option<u32>,
+    pub upper: Option<PathBuf>,
+    pub cgroup: PathBuf,
+    pub note: Option<String>,
+    /// When its process started, in clock ticks since the machine did.
+    #[serde(default)]
+    pub started: Option<u64>,
+}
+
+/// What an earlier run left that the start's sweep could not remove, by id.
+pub type Remains = BTreeMap<String, (Vec<PathBuf>, Facts)>;
+
+/// The units taken back, by id with the mark each was started as; and those an earlier run left that would
+/// not go, with the device nodes each still has.
+type Taken = (BTreeMap<String, (String, Facts)>, Remains);
+/// The most that is, as JSON.
+const MOST_TAKEN: u64 = 64 << 20;
+
+/// The other lanes of a serving part's socket.
+struct Beside {
+    units: Box<Socket>,
+    enter: Box<Socket>,
+    give: Box<Socket>,
+    bulk: Box<Socket>,
 }
 
 /// A unit made at the root part, as the serving part has it: the id alone (the handle is the
@@ -135,6 +331,13 @@ pub struct Socket {
     /// The least time a call may have left once it holds the lock: with less, a unit made or
     /// started would be done at the root part with no one left to hear it. (The tests set it.)
     pub(super) floor: Duration,
+    beside: Option<Beside>,
+    /// What was said of each unit made, till it is taken ([`Socket::facts`]).
+    facts: Mutex<BTreeMap<String, Facts>>,
+    remains: Mutex<Remains>,
+    /// The units whose making was not answered in time: the root part may hold each, and nobody here
+    /// does ([`Socket::let_go`]).
+    unanswered: Mutex<BTreeSet<String>>,
 }
 
 impl Socket {
@@ -147,20 +350,59 @@ impl Socket {
             call: Mutex::new(0),
             deadline,
             floor: Duration::from_secs(1),
+            beside: None,
+            facts: Mutex::default(),
+            remains: Mutex::default(),
+            unanswered: Mutex::default(),
+        }
+    }
+
+    /// A serving part's five lanes as one: each call goes by its own ([`Lane`]).
+    pub fn lanes([quick, units, enter, give, bulk]: [OwnedFd; 5]) -> Socket {
+        // (What is bulky takes its time: an unpack, a render, the count of a big disk.)
+        let (units, bulk) = (Socket::new(units, DEADLINE * 2), Socket::new(bulk, DEADLINE * 10));
+        Socket {
+            beside: Some(Beside {
+                units: Box::new(units),
+                // (Sent only with all of that time left, however long the one before it took: a program
+                // entered after its caller gave up would run on with nobody to end it.)
+                enter: Box::new(Socket {
+                    floor: ENTER,
+                    ..Socket::new(enter, ENTER * 2)
+                }),
+                give: Box::new(Socket::new(give, GIVE)),
+                bulk: Box::new(bulk),
+            }),
+            ..Socket::new(quick, DEADLINE)
+        }
+    }
+
+    fn lane(&self, lane: Lane) -> &Socket {
+        match (&self.beside, lane) {
+            (Some(beside), Lane::Units) => &beside.units,
+            (Some(beside), Lane::Enter) => &beside.enter,
+            (Some(beside), Lane::Give) => &beside.give,
+            (Some(beside), Lane::Bulk) => &beside.bulk,
+            _ => self,
         }
     }
 
     /// This end, and the root part's to give to [`serve`].
+    #[cfg(test)]
     pub fn pair(deadline: Duration) -> std::io::Result<(Socket, OwnedFd)> {
-        let (mine, theirs) = socketpair()?;
+        let (mine, theirs) = kith_dm_sys::socketpair()?;
         Ok((Socket::new(mine, deadline), theirs))
     }
 
-    /// This end closed both ways: the root part's read ends and it returns, as it does when the
-    /// serving part is gone. (The `confine-probe` build's way to end the root part alone.)
-    #[cfg(feature = "confine-probe")]
-    pub fn hangup(&self) {
-        let _ = self.end.shutdown(Shutdown::Both);
+    /// What the root part said of the unit `id` when it made it, once.
+    pub fn facts(&self, id: &str) -> Facts {
+        let mut facts = self.facts.lock().unwrap_or_else(|e| e.into_inner());
+        facts.remove(id).unwrap_or_default()
+    }
+
+    /// What an earlier run left that would not go, as the last [`Root::adopt`] was told.
+    pub fn remains(&self) -> Remains {
+        std::mem::take(&mut self.remains.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The call lock, held: a call in flight that does not end. (For the tests.)
@@ -172,6 +414,24 @@ impl Socket {
     /// One call: sent with `fds` beside it, and the answer to it (and its descriptors) waited for
     /// as long as `wait`. A reply to an earlier call, that gave up, is read and let go.
     fn ask(&self, call: Call, fds: &[BorrowedFd], wait: Duration) -> Result<(Back, Vec<OwnedFd>), String> {
+        let lane = self.lane(Lane::of(&call));
+        // (A lane of its own has a deadline of its own.)
+        let wait = if std::ptr::eq(lane, self) {
+            wait
+        } else {
+            wait.max(lane.deadline)
+        };
+        lane.ask_here(call, fds, wait)
+    }
+
+    /// How long a call of `lane` may take, and what of that has to be left when it is sent.
+    #[cfg(test)]
+    pub(super) fn times(&self, lane: Lane) -> (Duration, Duration) {
+        let lane = self.lane(lane);
+        (lane.deadline, lane.floor.min(lane.deadline / 2))
+    }
+
+    fn ask_here(&self, call: Call, fds: &[BorrowedFd], wait: Duration) -> Result<(Back, Vec<OwnedFd>), String> {
         // (One time for the whole call: the wait for the call in flight, a stuck one holds the lock,
         // and the wait for the answer share `wait`, and the send is bounded by the socket's own.)
         let until = Instant::now() + wait;
@@ -240,12 +500,53 @@ impl Socket {
         }
     }
 
-    /// A unit made at the root part by `call`, with `fds` for its output and error.
-    fn made(&self, call: Call, fds: &[BorrowedFd], id: &str) -> Result<Held, String> {
-        match self.ask(call, fds, self.deadline)?.0.said? {
-            Answer::Done => Ok(Held(id.into())),
+    /// A unit made at the root part by `call`, with `fds` for its output and error; `None`: its volumes
+    /// are to be given first.
+    fn made(&self, call: Call, fds: &[BorrowedFd], id: &str) -> Result<Option<Held>, String> {
+        self.let_go(Some(id), self.lane(Lane::Units).deadline)?;
+        let (back, _) = self.ask(call, fds, self.deadline).inspect_err(|_| {
+            // (Made all the same, or still being made: nobody here holds it.)
+            self.unanswered().insert(id.into());
+        })?;
+        match back.said? {
+            Answer::Made(facts) => {
+                let mut held = self.facts.lock().unwrap_or_else(|e| e.into_inner());
+                held.insert(id.into(), facts);
+                Ok(Some(Held(id.into())))
+            }
+            Answer::Give => Ok(None),
             _ => Err("the root part answered a creation with another reply".into()),
         }
+    }
+
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.unanswered.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Each unit whose making was not answered deleted, by its id: the root part may have made it since,
+    /// and would refuse to make it again. An error where `id`, which is to be made now, is one that may
+    /// still be there. (One that is not there is what was wanted.)
+    fn let_go(&self, id: Option<&str>, wait: Duration) -> Result<(), String> {
+        let ids = self.unanswered().clone();
+        for left in ids {
+            let delete = Call::Request(Request::Delete { id: left.clone() });
+            let gone = match self.lane(Lane::Units).ask_here(delete, &[], wait) {
+                Ok((Back { kept: true, said, .. }, _)) => Err(said.err().unwrap_or_default()),
+                Ok(_) => Ok(()),
+                Err(why) => Err(why),
+            };
+            match gone {
+                Ok(()) => drop(self.unanswered().remove(&left)),
+                Err(why) if id == Some(left.as_str()) => {
+                    return Err(format!(
+                        "`{left}` was not made in time before, and is not deleted yet: {why}"
+                    ));
+                }
+                // (Asked again with the next.)
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +565,8 @@ fn reply(answer: Answer, fds: Vec<OwnedFd>) -> Result<Reply, String> {
         },
         Answer::Sockets(n) if n == fds.len() => Reply::Sockets(fds),
         Answer::Sockets(_) => return Err(odd()),
+        Answer::More(said, n) if n == fds.len() => Reply::More(*said, fds),
+        Answer::More(..) => return Err(odd()),
         _ if !fds.is_empty() => return Err(odd()),
         Answer::Done => Reply::Done,
         Answer::Usage(usage) => Reply::Usage(usage),
@@ -272,7 +575,7 @@ fn reply(answer: Answer, fds: Vec<OwnedFd>) -> Result<Reply, String> {
         Answer::Pod(given) => Reply::Pod(given),
         Answer::Key(key) => Reply::Key(key),
         Answer::Seen(seen) => Reply::Seen(seen),
-        Answer::Notes(_) | Answer::Adopted(_) => {
+        Answer::Notes(_) | Answer::Adopted | Answer::Made(_) | Answer::Give => {
             return Err("the root part answered a request with a unit's reply".into());
         }
     })
@@ -290,6 +593,12 @@ impl Root for Socket {
             Request::Unpack { .. } => self.deadline * 10,
             _ => self.deadline,
         };
+        // (The pods changed: a Workload may be gone whose unit nobody asks for again.)
+        if let Request::More(more) = &request
+            && matches!(**more, More::PodsKeep { .. })
+        {
+            let _ = self.let_go(None, LET_GO);
+        }
         let fds: Vec<BorrowedFd> = files.iter().map(File::as_fd).collect();
         let (back, fds) = self.ask(Call::Request(request), &fds, wait)?;
         reply(back.said?, fds)
@@ -317,17 +626,31 @@ impl Root for Socket {
                 held.len()
             ));
         }
-        let call = Call::Create {
+        let call = |given: bool| Call::Create {
             id: id.into(),
             image: Box::new(image.clone()),
             unit: unit.clone(),
             volumes: held.iter().map(|(n, _)| *n).collect(),
+            given,
         };
         let fds: Vec<BorrowedFd> = [out.as_fd(), err.as_fd()]
             .into_iter()
             .chain(held.iter().map(|(_, fd)| *fd))
             .collect();
-        self.made(call, &fds, id)
+        if let Some(made) = self.made(call(false), &fds, id)? {
+            return Ok(made);
+        }
+        let give = Call::Give {
+            id: id.into(),
+            image: Box::new(image.clone()),
+            unit: unit.clone(),
+        };
+        // (One that was not answered goes on at the root part, and the next finds it further or done.)
+        self.ask(give, &[], GIVE)
+            .and_then(|(back, _)| back.said)
+            .map_err(|e| format!("giving `{id}` its volumes: {e}"))?;
+        self.made(call(true), &fds, id)?
+            .ok_or_else(|| "the root part asks again for what was given".into())
     }
 
     fn exec(&self, id: &str, unit: &Unit, out: File, err: File) -> Result<Held, String> {
@@ -335,21 +658,35 @@ impl Root for Socket {
             id: id.into(),
             unit: unit.clone(),
         };
-        self.made(call, &[out.as_fd(), err.as_fd()], id)
+        self.made(call, &[out.as_fd(), err.as_fd()], id)?
+            .ok_or_else(|| "the root part answered an exec unit with another reply".into())
     }
 
     fn adopt(&self) -> BTreeMap<String, (Held, String)> {
-        match self.said(Call::Adopt) {
-            Ok(Answer::Adopted(taken)) => taken
-                .into_iter()
-                .map(|(id, mark)| (id.clone(), (Held(id), mark)))
-                .collect(),
-            Ok(_) => {
-                eprintln!("kithd: the root part answered an adopt with another reply");
-                BTreeMap::new()
+        let taken =
+            self.ask(Call::Adopt, &[], self.deadline)
+                .and_then(|(back, mut fds)| match (back.said?, fds.pop()) {
+                    (Answer::Adopted, Some(taken)) => super::more::read_whole::<Taken>(taken.into(), MOST_TAKEN),
+                    _ => Err("it answered with another reply".into()),
+                });
+        match taken {
+            Ok((taken, remains)) => {
+                *self.remains.lock().unwrap_or_else(|e| e.into_inner()) = remains;
+                let mut facts = self.facts.lock().unwrap_or_else(|e| e.into_inner());
+                let mut adopted = BTreeMap::new();
+                for (id, (mark, said)) in taken {
+                    facts.insert(id.clone(), said);
+                    adopted.insert(id.clone(), (Held(id), mark));
+                }
+                adopted
             }
             Err(why) => {
                 eprintln!("kithd: taking units back from the root part: {why}");
+                // (It holds them all the same, and would refuse to make each again: both parts start anew,
+                // and what runs goes on.)
+                if crate::split::serving() {
+                    std::process::exit(1);
+                }
                 BTreeMap::new()
             }
         }
@@ -466,14 +803,14 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
     let mut bad = 0;
     loop {
         // (The seq a refusal is told under: the message's own when it was read, else 0.)
-        let mut seq = 0;
+        let (mut seq, mut kept) = (0, false);
         let why = match recv_fds(end.as_fd(), &mut buf, MOST_FDS) {
             Ok((0, _)) => return,
             Ok((n, fds)) => match serde_json::from_slice::<Ask>(&buf[..n]) {
                 // (More files than the call takes: refused here, closed with `fds`, not queued
                 // holding them; counted as a bad message.)
                 Ok(ask) if fds.len() > most_fds(&ask.call) => {
-                    seq = ask.seq;
+                    (seq, kept) = (ask.seq, ask.call.left_undone());
                     format!(
                         "{} files come with a call that takes at most {}",
                         fds.len(),
@@ -492,7 +829,7 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
                             let said = Err("the root part is busy: its queue is full".into());
                             let back = Back {
                                 seq: job.ask.seq,
-                                kept: false,
+                                kept: job.ask.call.left_undone(),
                                 said,
                             };
                             match tell(end, &back, &[]) {
@@ -512,7 +849,7 @@ fn read(end: &UnixDatagram, queue: SyncSender<Job>, limits: &Limits) {
         bad += 1;
         let back = Back {
             seq,
-            kept: false,
+            kept,
             said: Err(why),
         };
         if tell(end, &back, &[]).is_err() || bad >= limits.bad {
@@ -610,18 +947,148 @@ fn most_fds(call: &Call) -> usize {
         Call::Create { volumes, .. } => 2 + volumes.len(),
         Call::Exec { .. } => 2,
         Call::Request(Request::Unpack { .. }) => MOST_LAYERS,
+        Call::Request(Request::More(more)) => super::more::files_of(more),
         _ => 0,
     }
 }
 
-/// One call done by `root`, which holds the units it made (by id) in `held`.
-fn handle<H: Hands>(root: &Direct<H>, held: &mut BTreeMap<String, H::Made>, call: Call, fds: Vec<OwnedFd>) -> Out {
+/// What a confined peer's unit is made from, put in place of what the peer said: the image's root is
+/// where this node's store has that digest, and what each mount is of is held by a descriptor opened
+/// here, once: that is what is judged, given and mounted, and the path is not looked up again. The
+/// peer has directories of its own in the state directory, and would put a link there in between. No
+/// unit is the serving part's own user, whose files and process it would then have. `hostpaths`:
+/// whether the node's policy lets a mount be of anything outside kithd's directories.
+pub(super) fn own_grounds(
+    state: &Path,
+    hostpaths: bool,
+    image: &mut Image,
+    unit: &mut Unit,
+    volumes: &[usize],
+) -> Result<(), String> {
+    if !volumes.is_empty() {
+        return Err("a confined serving part brings no directory".into());
+    }
+    let hex = kith_runtime::sha256_hex(&image.digest).map_err(|e| e.to_string())?;
+    let root = state.join("runtime").join("images").join(hex).join("rootfs");
+    if !root.is_dir() {
+        return Err(format!("the image {} is not on this node", image.digest));
+    }
+    image.rootfs = root;
+    not_the_serving_user(unit, image.user.as_deref())?;
+    for mount in &mut unit.mounts {
+        let held = match crate::volumes::held_under(state, &mount.host)? {
+            Some(volume) => volume,
+            None => source(state, hostpaths, &mount.host)?,
+        };
+        mount.held = Some(kith_runtime::Held::new(held));
+    }
+    Ok(())
+}
+
+/// What `host`, no Volume's, is, open: in one of kithd's directories, by the names it says and no link
+/// on the way; anywhere else only with `hostpaths`, and then where it leads must not be one of them.
+fn source(state: &Path, hostpaths: bool, host: &Path) -> Result<OwnedFd, String> {
+    let failed = |e: std::io::Error| format!("mount of {}: {e}", host.display());
+    let memory = crate::memory::held(state);
+    let bases: Vec<PathBuf> = [Some(state), memory.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| base.canonicalize().ok())
+        .collect();
+    if let Some((base, rest)) = bases
+        .iter()
+        .find_map(|base| Some((base, host.strip_prefix(base).ok()?)))
+    {
+        let base = crate::by_fd::open(base).map_err(failed)?;
+        let rest = rest.to_str().ok_or("a path that is no text")?;
+        return kith_dm_sys::there(base.as_fd(), rest).map_err(failed);
+    }
+    let refused = |why: &str| Err(format!("mount of {}: {why}", host.display()));
+    if !hostpaths {
+        return refused("not a directory a unit's mounts are made from (hostPaths is off)");
+    }
+    // (An admin's path may have links of theirs on the way: opened once, wherever it leads.)
+    let held = File::options()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
+        .open(host)
+        .map(OwnedFd::from)
+        .map_err(failed)?;
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(failed)?;
+    match bases.iter().any(|base| real.starts_with(base)) {
+        true => refused("a link into kithd's own directories"),
+        false => Ok(held),
+    }
+}
+
+fn not_the_serving_user(unit: &Unit, image: Option<&str>) -> Result<(), String> {
+    let id = crate::confine::SERVING_ID;
+    let named = image.filter(|_| unit.user.is_none()).map(|user| {
+        let user = user.split(':').next().unwrap_or_default();
+        user.parse::<u32>().is_ok_and(|user| user == id)
+    });
+    match unit.user == Some(id) || named == Some(true) {
+        true => Err(format!(
+            "user {id} is the one kithd's serving part runs as: no unit is given it"
+        )),
+        false => Ok(()),
+    }
+}
+
+/// That a confined peer may write what it sends for a unit's output: the root part gives it to the
+/// unit's user, and would else give away whatever file of the node's the peer can open to read. (All
+/// but its own files are mounted read only for it, so none of them is open for writing.)
+fn its_own_output(files: &(File, File)) -> Result<(), String> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    for file in [&files.0, &files.1] {
+        let flags = fcntl(file.as_raw_fd(), FcntlArg::F_GETFL).map_err(|e| format!("a unit's output: {e}"))?;
+        let flags = OFlag::from_bits_retain(flags);
+        let writes = [OFlag::O_WRONLY, OFlag::O_RDWR].contains(&(flags & OFlag::O_ACCMODE));
+        if flags.contains(OFlag::O_PATH) || !writes {
+            return Err("a unit's output is not open for writing".into());
+        }
+    }
+    Ok(())
+}
+
+/// The two files of a unit's output, as they came with it.
+fn output(fds: Vec<OwnedFd>, confined: bool) -> Result<(File, File), String> {
+    let files = two(fds)?;
+    if confined {
+        its_own_output(&files)?;
+    }
+    Ok(files)
+}
+
+/// One call done by `root`, which holds the units it made (by id) in `held`. `confined`: see
+/// [`Limits::confined`].
+fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, call: Call, fds: Vec<OwnedFd>) -> Out {
+    // (To the end of the call: what it takes or makes is held again by then, or gone.)
+    let _in_hand = match &call {
+        Call::Create { .. } | Call::Exec { .. } | Call::Adopt | Call::Start { .. } => Some(held.in_hand()),
+        Call::Request(
+            Request::Kill { .. }
+            | Request::Delete { .. }
+            | Request::Tune { .. }
+            | Request::Plug { .. }
+            | Request::Unplug { .. },
+        ) => Some(held.in_hand()),
+        Call::Give { .. } | Call::Request(_) => None,
+    };
+    let grounds = |image: &mut Image, unit: &mut Unit, volumes: &[usize]| {
+        let state = root
+            .book
+            .state()
+            .ok_or_else(|| "this root part has no state directory".to_string())?;
+        own_grounds(&state, root.policy().allows("hostPaths"), image, unit, volumes)
+    };
     match call {
         Call::Create {
             id,
-            image,
+            mut image,
             mut unit,
             volumes,
+            given,
         } => {
             let mut fds = fds;
             if fds.len() < 2 + volumes.len() {
@@ -631,15 +1098,29 @@ fn handle<H: Hands>(root: &Direct<H>, held: &mut BTreeMap<String, H::Made>, call
                 ));
             }
             let dirs = fds.split_off(2);
-            let (out, err) = match two(fds) {
+            let (out, err) = match output(fds, confined) {
                 Ok(files) => files,
                 Err(why) => return Out::err(why),
             };
             if let Err(why) = take_held(&mut unit, &volumes, dirs) {
                 return Out::err(why);
             }
-            if held.contains_key(&id) {
+            if confined && let Err(why) = grounds(&mut image, &mut unit, &volumes) {
+                return Out::err(why);
+            }
+            if held.has(&id) {
                 return Out::err(format!("`{id}` is a unit held here already"));
+            }
+            // (Walked here, a big volume would hold every other unit's making and end: it is given by a
+            // call of its own first. A peer that says it was and did not ask has its unit not given it.)
+            if confined && given {
+                unit.mounts.iter_mut().for_each(|mount| mount.give = false);
+            } else if confined {
+                match root.hands.gives_long(&image, &unit) {
+                    Ok(false) => {}
+                    Ok(true) => return Out::ok(Answer::Give),
+                    Err(why) => return Out::err(why),
+                }
             }
             let create = Create {
                 id: &id,
@@ -649,49 +1130,92 @@ fn handle<H: Hands>(root: &Direct<H>, held: &mut BTreeMap<String, H::Made>, call
                 err,
             };
             Out::of(root.create(create), |made| {
-                held.insert(id, made);
-                Answer::Done
+                let facts = root.hands.facts(&made);
+                held.put(id, made);
+                Answer::Made(facts)
             })
         }
+        Call::Give {
+            id,
+            mut image,
+            mut unit,
+        } => {
+            if !confined {
+                return Out::err("only a confined serving part has volumes given before a unit is made");
+            }
+            // (Checked as the unit it is of.)
+            let given = grounds(&mut image, &mut unit, &[]).and_then(|()| root.give(&id, &image, &unit));
+            Out::of(given, |()| Answer::Done)
+        }
         Call::Exec { id, unit } => {
-            let (out, err) = match two(fds) {
+            let (out, err) = match output(fds, confined) {
                 Ok(files) => files,
                 Err(why) => return Out::err(why),
             };
-            if held.contains_key(&id) {
+            if held.has(&id) {
                 return Out::err(format!("`{id}` is a unit held here already"));
             }
+            // (The controller asks the node's policy this where it is the one that runs it: here the
+            // asker is not taken at its word.)
+            if confined && !unit.mounts.is_empty() {
+                return Out::err("an exec unit mounts nothing");
+            }
+            if confined && let Some(why) = root.policy().refusal("execUnits") {
+                return Out::err(why);
+            }
             Out::of(root.exec(&id, &unit, out, err), |made| {
-                held.insert(id, made);
-                Answer::Done
+                let facts = root.hands.facts(&made);
+                held.put(id, made);
+                Answer::Made(facts)
             })
         }
-        _ if !fds.is_empty() && !matches!(call, Call::Request(Request::Unpack { .. })) => {
+        _ if !fds.is_empty() && !matches!(call, Call::Request(Request::Unpack { .. } | Request::More(_))) => {
             Out::err("only an unpack, a create and an exec come with files")
         }
         Call::Adopt => {
             let mut marks = BTreeMap::new();
             for (id, (made, mark)) in root.adopt() {
-                marks.insert(id.clone(), mark);
-                held.insert(id, made);
+                marks.insert(id.clone(), (mark, root.hands.facts(&made)));
+                held.put(id, made);
             }
-            Out::ok(Answer::Adopted(marks))
+            let mut remains = BTreeMap::new();
+            for (id, devices, made) in root.hands.sweep(&marks.keys().cloned().collect()) {
+                if let Err(why) = root.keep(&id) {
+                    eprintln!("kithd: {why}");
+                    continue;
+                }
+                remains.insert(id.clone(), (devices, root.hands.facts(&made)));
+                held.put(id, made);
+            }
+            let taken: Taken = (marks, remains);
+            match super::more::carried(&taken) {
+                Ok(file) => Out {
+                    fds: vec![file.into()],
+                    ..Out::ok(Answer::Adopted)
+                },
+                Err(why) => Out::err(why),
+            }
         }
         Call::Start { id, mark } => {
-            let Some(made) = held.remove(&id) else {
-                return Out::err(format!("no unit `{id}` is held here"));
+            let made = match held.take_back(&id, || root.made_here(&id)) {
+                Ok(made) => made,
+                Err(true) => return Out::err(format!("the unit `{id}` is in another call's hand")),
+                Err(false) => return Out::err(format!("no unit `{id}` is held here")),
             };
             match root.start(made, &id, &mark) {
                 Ok(made) => {
-                    held.insert(id, made);
+                    held.put(id, made);
                     Out::ok(Answer::Done)
                 }
                 // (Not started: it is still a unit here, and the caller deletes it.)
                 Err((made, why)) => {
-                    held.insert(id, made);
+                    held.put(id, made);
                     Out::err(why)
                 }
             }
+        }
+        Call::Request(Request::Volume { .. } | Request::Open { .. } | Request::Restore { .. }) if confined => {
+            Out::err("no directory of the node's is given to a confined serving part")
         }
         Call::Request(request) => unit_or_request(root, held, request, fds),
     }
@@ -699,12 +1223,7 @@ fn handle<H: Hands>(root: &Direct<H>, held: &mut BTreeMap<String, H::Made>, call
 
 /// A request: of the Units family, done with the handle held for the id (a unit that is not held
 /// is asked as a request, which counts and refuses it as [`Direct`] does); any other, as it is.
-fn unit_or_request<H: Hands>(
-    root: &Direct<H>,
-    held: &mut BTreeMap<String, H::Made>,
-    request: Request,
-    fds: Vec<OwnedFd>,
-) -> Out {
+fn unit_or_request<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, request: Request, fds: Vec<OwnedFd>) -> Out {
     let id = match &request {
         Request::Kill { id }
         | Request::Delete { id }
@@ -714,13 +1233,23 @@ fn unit_or_request<H: Hands>(
         _ => None,
     };
     if let Some(id) = id {
-        let Some(mut made) = held.remove(&id) else {
+        let mut made = match held.take_back(&id, || root.made_here(&id)) {
+            Ok(made) => made,
+            // (It runs, and is only not free now: no answer that it is gone.)
+            Err(true) => {
+                return Out {
+                    kept: matches!(request, Request::Delete { .. }),
+                    ..Out::err(format!("the unit `{id}` is in another call's hand"))
+                };
+            }
             // (The same count, check and refusal as for a unit this part did not make.)
-            return Out::err(
-                root.request(request)
-                    .err()
-                    .unwrap_or_else(|| format!("no unit `{id}` is held here")),
-            );
+            Err(false) => {
+                return Out::err(
+                    root.request(request)
+                        .err()
+                        .unwrap_or_else(|| format!("no unit `{id}` is held here")),
+                );
+            }
         };
         let out = match request {
             Request::Kill { .. } => Out::of(root.kill(&mut made, &id), |()| Answer::Done),
@@ -737,7 +1266,7 @@ fn unit_or_request<H: Hands>(
                 return match root.delete(made, &id) {
                     Ok(()) => Out::ok(Answer::Done),
                     Err((Some(made), why)) => {
-                        held.insert(id, made);
+                        held.put(id, made);
                         Out {
                             kept: true,
                             ..Out::err(why)
@@ -747,7 +1276,7 @@ fn unit_or_request<H: Hands>(
                 };
             }
         };
-        held.insert(id, made);
+        held.put(id, made);
         return out;
     }
     let files: Vec<File> = fds.into_iter().map(File::from).collect();
@@ -783,6 +1312,11 @@ fn unit_or_request<H: Hands>(
         Ok(Reply::Pod(given)) => Out::ok(Answer::Pod(given)),
         Ok(Reply::Key(key)) => Out::ok(Answer::Key(key)),
         Ok(Reply::Seen(seen)) => Out::ok(Answer::Seen(seen)),
+        Ok(Reply::More(said, fds)) => Out {
+            said: Ok(Answer::More(Box::new(said), fds.len())),
+            fds,
+            kept: false,
+        },
         Err(why) => Out::err(why),
     }
 }
@@ -790,7 +1324,13 @@ fn unit_or_request<H: Hands>(
 /// The root part's end of the socket pair: serves `end` with `root` on this thread, until the peer
 /// has gone or has been closed on. A reader thread takes each message and one worker (this
 /// thread) does them in turn, so one peer holds at most one request, a queue and a reply.
+#[cfg(test)]
 pub fn serve<H: Hands>(root: &Direct<H>, end: OwnedFd, limits: &Limits) {
+    serve_units(root, end, limits, &Units::default());
+}
+
+/// [`serve`], with the units made held in `held`, which the peer's other lanes hold them in too.
+pub fn serve_units<H: Hands>(root: &Direct<H>, end: OwnedFd, limits: &Limits, held: &Units<H::Made>) {
     let end = UnixDatagram::from(end);
     // The reply's own deadline, for both threads' sends. (If it cannot be set a peer that takes
     // no reply holds a thread: the socket is not served.)
@@ -798,15 +1338,18 @@ pub fn serve<H: Hands>(root: &Direct<H>, end: OwnedFd, limits: &Limits) {
         return;
     }
     let (queue, jobs) = sync_channel(limits.queue.max(1));
-    let mut held: BTreeMap<String, H::Made> = BTreeMap::new();
     std::thread::scope(|scope| {
         let _hangup = Hangup(&end);
         scope.spawn(|| read(&end, queue, limits));
         for Job { ask, fds, at } in jobs {
             let waited = at.elapsed();
             let out = match waited > limits.wait {
-                true => Out::err(format!("waited {} s in the queue: past its deadline", waited.as_secs())),
-                false => handle(root, &mut held, ask.call, fds),
+                // (Not done: the unit of a delete is still here, and its handle is not to be let go.)
+                true => Out {
+                    kept: ask.call.left_undone(),
+                    ..Out::err(format!("waited {} s in the queue: past its deadline", waited.as_secs()))
+                },
+                false => handle(root, held, limits.confined, ask.call, fds),
             };
             let back = Back {
                 seq: ask.seq,

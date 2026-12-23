@@ -149,6 +149,10 @@ pub struct Runtime {
     /// Where each unit started is written down, for a kithd started again to take it back
     /// ([`Runtime::adopt`]): set under a keeper (kith OS), where units outlive kithd.
     pub records: Option<PathBuf>,
+    /// The group that may write a container's output files beside the user they are given to: of who
+    /// opens them again for the next run and cuts them to their size, where that is another process
+    /// than this one and no root.
+    pub output_group: Option<u32>,
     /// Set once a create of a writable root, where kithd is not root, failed for the kernel's
     /// refusal of the overlay: every later one is read-only, without trying it again.
     overlay_refused: AtomicBool,
@@ -603,6 +607,15 @@ impl Held {
         PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }
 
+    /// What is held, whatever it is: it may be one file.
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        File::from(self.0.try_clone()?).metadata()
+    }
+
+    fn is_dir(&self) -> io::Result<bool> {
+        Ok(self.metadata()?.is_dir())
+    }
+
     /// The directory opened again for reading (the descriptor held may be `O_PATH`, which reads
     /// nothing): the same directory, as a `/proc` link of a descriptor leads to its own.
     fn reopen(&self) -> io::Result<File> {
@@ -677,8 +690,14 @@ impl Runtime {
     pub fn new(root: impl Into<PathBuf>) -> Result<Runtime> {
         let root = root.into();
         let images = ImageStore::new(&root)?;
-        fs::create_dir_all(root.join("containers")).ctx("creating the runtime directory")?;
-        fs::create_dir_all(root.join("state")).ctx("creating the runtime directory")?;
+        // (Its user's alone: what containers wrote in their own layers is in the first, open to anyone as
+        // they left it, and another user may come this far, kithd's serving part.)
+        for name in ["containers", "state"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir)
+                .and_then(|()| fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)))
+                .ctx("creating the runtime directory")?;
+        }
         sweep_scratch(&root).ctx("creating the runtime directory")?;
         nix::sys::prctl::set_child_subreaper(true).ctx("becoming a child subreaper")?;
         let delegated = cgroup_parent()?;
@@ -695,6 +714,7 @@ impl Runtime {
             // Not `current_exe()`: after an upgrade replaces the file, that names a path that is gone.
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         })
     }
@@ -911,6 +931,18 @@ impl Runtime {
     /// with state, and each bundle with none: a container being made when kithd stopped, whose
     /// config.json may be empty after a power cut (and so give no range: see `take_range`).
     fn sweep_left(&self, sys: &Path, kept: &BTreeSet<String>) -> Result<(usize, Vec<Left>)> {
+        self.sweep_left_in(sys, kept, SWEEP)
+    }
+
+    /// [`Runtime::sweep_left`], waiting for what does not end at once for `patience` in all: past it each
+    /// is still killed, and is kept if it has not ended by then.
+    fn sweep_left_in(
+        &self,
+        sys: &Path,
+        kept: &BTreeSet<String>,
+        patience: std::time::Duration,
+    ) -> Result<(usize, Vec<Left>)> {
+        let until = std::time::Instant::now() + patience;
         let (states, bundles) = (self.root.join("state"), self.root.join("containers"));
         let mut left = BTreeSet::new();
         for dir in [&states, &bundles] {
@@ -924,7 +956,11 @@ impl Runtime {
             let cgroup = self.unit_cgroup(sys, &name.to_string_lossy());
             let path = sys.join(cgroup.trim_start_matches('/'));
             let swept = sweep(&state, &bundles.join(&name), &path, || {
-                end_subtree(&path); // (ends it first, then prunes the tenant's cgroups that block its removal)
+                // (Ends it first, then prunes the tenant's cgroups that block its removal.)
+                end_subtree_in(
+                    &path,
+                    END.min(until.saturating_duration_since(std::time::Instant::now())),
+                );
                 // State we cannot load (or none) is removed along with the bundle.
                 if let Ok(mut container) = Container::load(state.clone())
                     && let Err(e) = container.delete(true)
@@ -1084,29 +1120,12 @@ impl Runtime {
             // opens the file again, and may only if it is its user's (the node's id of it).
             let base = shift.unwrap_or(0);
             for output in [&stdout, &stderr] {
-                std::os::unix::fs::fchown(output, Some(base + user.uid()), Some(base + user.gid())).ctx(&what)?;
+                let (user, group) = (base + user.uid(), base + user.gid());
+                give_output(output, user, group, self.output_group).ctx(&what)?;
             }
             // (A volume is its user's on disk as it is in the container: an id-mapped mount
             // shows its owners as they are. A new one is root's until given.)
-            for volume in unit
-                .mounts
-                .iter()
-                .filter(|volume| gives(volume, user.uid(), uid.is_root()))
-            {
-                let left = give_volume(volume, &unit.namespace, user.uid(), user.gid()).ctx(format!(
-                    "{what}: giving {} to user {}",
-                    volume.host.display(),
-                    user.uid()
-                ))?;
-                if left > 0 {
-                    eprintln!(
-                        "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
-                         not given to user {}: no later start gives them, and the workload may find them not its own",
-                        volume.host.display(),
-                        user.uid()
-                    );
-                }
-            }
+            give_volumes(id, unit, user.uid(), user.gid())?;
         }
         fs::create_dir_all(&bundle).ctx(&what)?;
         let build = || {
@@ -1342,6 +1361,18 @@ pub struct Entered {
     _awaited: Awaited,
     /// The private child of the container's cgroup this process joined.
     entry: Option<EntryCgroup>,
+    /// It is the child of another process, which is asked for all of the above ([`Entered::far`]).
+    far: Option<Box<dyn Far>>,
+}
+
+/// A process another process of this machine entered a container with, as that one is asked of it.
+pub trait Far: Send + Sync {
+    /// It and all it started end.
+    fn end(&self);
+    /// Its terminal went away.
+    fn hangup(&self);
+    /// Blocks until it ends, as [`Entered::wait`].
+    fn wait(&self) -> std::result::Result<i32, String>;
 }
 
 /// A process nobody holds any more is ended: one whose handler was cancelled before it took the
@@ -1377,7 +1408,25 @@ impl Entered {
             reaped: AtomicBool::new(false),
             _awaited: awaited,
             entry: None,
+            far: None,
         })
+    }
+
+    /// One that runs elsewhere: `ends` are its input, output, error and terminal here, and `far`
+    /// is asked of the process itself.
+    pub fn far(ends: [Option<File>; 4], far: Box<dyn Far>) -> Entered {
+        let [stdin, stdout, stderr, tty] = ends;
+        Entered {
+            stdin,
+            stdout,
+            stderr,
+            tty,
+            pid: Pid::from_raw(0),
+            reaped: AtomicBool::new(false),
+            _awaited: Awaited(0),
+            entry: None,
+            far: Some(far),
+        }
     }
 
     pub fn pid(&self) -> i32 {
@@ -1395,6 +1444,9 @@ impl Entered {
     /// A terminal hangup may have ended the shell before the session closes.
     /// Its private cgroup still belongs to this entry until it is dropped.
     pub fn disconnect(&self) {
+        if let Some(far) = &self.far {
+            return far.end();
+        }
         if let Some(group) = &self.entry
             && kill_cgroup(group.path()).is_ok()
         {
@@ -1410,6 +1462,9 @@ impl Entered {
     /// Says goodbye to it as a terminal that went away does: SIGHUP to its process group, which a
     /// shell passes on to its jobs. (One that holds it off is for `kill`; same guard as there.)
     pub fn hangup(&self) {
+        if let Some(far) = &self.far {
+            return far.hangup();
+        }
         if !self.reaped.load(Ordering::SeqCst) {
             let _ = nix::sys::signal::kill(Pid::from_raw(-self.pid.as_raw()), nix::sys::signal::Signal::SIGHUP);
         }
@@ -1417,6 +1472,11 @@ impl Entered {
 
     /// Blocks until it ends: its exit code, or 128 + the signal that killed it.
     pub fn wait(&self) -> Result<i32> {
+        if let Some(far) = &self.far {
+            let code = far.wait().map_err(crate::Error)?;
+            self.reaped.store(true, Ordering::SeqCst);
+            return Ok(code);
+        }
         loop {
             match waitpid(self.pid, None) {
                 Err(nix::errno::Errno::EINTR) => {}
@@ -1640,7 +1700,7 @@ pub fn enter(root: &Path, id: &str, argv: &[String]) -> Result<Entered> {
 }
 
 /// What a process [`enter_with`] is asked beyond its program.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Options {
     /// A terminal (a pty of this many rows and columns) in place of the three pipes: the process
     /// leads a session of its own with the terminal as its controlling one.
@@ -1919,6 +1979,7 @@ pub fn enter_with(root: &Path, id: &str, argv: &[String], options: Options) -> R
         reaped: AtomicBool::new(false),
         _awaited: Awaited(pid.as_raw()),
         entry,
+        far: None,
     })
 }
 
@@ -2805,8 +2866,19 @@ fn entry_cgroup(dir: &Path) -> io::Result<Option<EntryCgroup>> {
 /// descendants, and the wait is for `dir` to have no process (up to 2 s). If processes remain nothing
 /// below `dir` is removed, and `false` says so; the caller's own removal says what is left.
 fn end_subtree(dir: &Path) -> bool {
+    end_subtree_in(dir, END)
+}
+
+/// How long a unit's processes are waited for once they are killed.
+const END: std::time::Duration = std::time::Duration::from_secs(2);
+/// The same for all together that an earlier run left, at a start. (Many on a disk that is gone end late or
+/// never: kithd serves nothing until this is over, and deletes those that are kept later.)
+const SWEEP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// [`end_subtree`], waiting for `patience`.
+fn end_subtree_in(dir: &Path, patience: std::time::Duration) -> bool {
     let _ = fs::write(dir.join("cgroup.kill"), "1");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let until = std::time::Instant::now() + patience;
     while has_processes(dir) && std::time::Instant::now() < until {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -3106,6 +3178,83 @@ impl Executor for Entry {
     }
 }
 
+/// `output` made the user's and group's `user` and `group`; or the user's and `keeper`'s, who may then
+/// write it too (its mode is of who made it: after the change of owner, which takes bits off).
+fn give_output(output: &File, user: u32, group: u32, keeper: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::os::unix::fs::fchown(output, Some(user), Some(keeper.unwrap_or(group)))?;
+    match keeper {
+        Some(_) => {
+            let mode = output.metadata()?.permissions().mode();
+            output.set_permissions(std::fs::Permissions::from_mode(mode | 0o060))
+        }
+        None => Ok(()),
+    }
+}
+
+/// How many entries a volume has at least, for giving it to be a walk that others wait for.
+const LONG: usize = 256;
+
+/// Whether to give `unit` its volumes takes long enough to be done before it is made, by [`give`]: one
+/// that is not its user's yet, or is looked through at each start, and has more than a few entries.
+/// (Only what to do first is chosen by this: a container that has the volume may change it meanwhile.)
+pub fn gives_long(image: &Image, unit: &Unit) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let root = nix::unistd::getuid().is_root();
+    if !root || !unit.mounts.iter().any(|volume| volume.give) {
+        return Ok(false);
+    }
+    let (user, _) = who(image, unit, shifts(image, unit) == Ok(true)).map_err(crate::Error)?;
+    let long = |volume: &Mount| {
+        let at = volume.source();
+        let theirs = fs::metadata(&at).is_ok_and(|meta| meta.uid() == user);
+        gives(volume, user, root) && (!theirs || volume.private) && more_than(&at, LONG)
+    };
+    Ok(unit.mounts.iter().any(long))
+}
+
+/// Whether `dir` has more than `most` entries in it, all told.
+fn more_than(dir: &Path, most: usize) -> bool {
+    let (mut seen, mut left) = (0, vec![dir.to_path_buf()]);
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > most {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                left.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// What [`Runtime::create`] does first for the container `id`, on its own: its volumes given to its user
+/// (see [`gives_long`]). A create of the same unit then has nothing of that left to do.
+pub fn give(id: &str, image: &Image, unit: &Unit) -> Result<()> {
+    let (user, group) = who(image, unit, shifts(image, unit) == Ok(true)).map_err(crate::Error)?;
+    give_volumes(id, unit, user, group)
+}
+
+fn give_volumes(id: &str, unit: &Unit, user: u32, group: u32) -> Result<()> {
+    let root = nix::unistd::getuid().is_root();
+    for volume in unit.mounts.iter().filter(|volume| gives(volume, user, root)) {
+        let left = give_volume(volume, &unit.namespace, user, group).ctx(format!(
+            "creating container `{id}`: giving {} to user {user}",
+            volume.host.display()
+        ))?;
+        if left > 0 {
+            eprintln!(
+                "kith: container `{id}`: {left} files of {} have another name or changed while given, and were \
+                 not given to user {user}: no later start gives them, and the workload may find them not its own",
+                volume.host.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether a mount is made the container's user's before it starts: one kith made for it, for a user
 /// who is not root (who can write what is anyone's), or for whoever it is where it is private.
 fn gives(volume: &Mount, uid: u32, root: bool) -> bool {
@@ -3128,7 +3277,11 @@ fn gives(volume: &Mount, uid: u32, root: bool) -> bool {
 // container's user, when a volume is big enough for that to hurt.
 fn give_volume(volume: &Mount, namespace: &str, uid: u32, gid: u32) -> io::Result<u32> {
     let given = match &volume.held {
-        Some(held) => give_fd(held.reopen()?, namespace, uid, gid),
+        Some(held) => match held.is_dir()? {
+            true => give_fd(held.reopen()?, namespace, uid, gid),
+            // (One file of a map, mounted alone.)
+            false => give_file(held, uid, gid),
+        },
         None => give_path(&volume.host, namespace, uid, gid),
     };
     // (Named, so a start that failed on it says which volume.)
@@ -3153,7 +3306,7 @@ fn still_held(unit: &Unit) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     for volume in unit.mounts.iter() {
         let Some(held) = &volume.held else { continue };
-        let (held, named) = (held.reopen()?.metadata()?, fs::symlink_metadata(&volume.host)?);
+        let (held, named) = (held.metadata()?, fs::symlink_metadata(&volume.host)?);
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
             return Err(io::Error::other(format!(
                 "{} is no longer the directory it was taken as: it was changed after it was opened",
@@ -3365,6 +3518,16 @@ fn delegate(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// [`give_volume`] for one file that is held: as a file of a volume, not given where it has another name.
+fn give_file(file: &Held, uid: u32, gid: u32) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if file.metadata()?.nlink() > 1 {
+        return Ok(1);
+    }
+    std::os::unix::fs::chown(file.path(), Some(uid), Some(gid))?;
+    Ok(0)
 }
 
 /// [`give_volume`] for a directory named by path (a volume that is not held, one file of a map).
@@ -4304,6 +4467,31 @@ mod tests {
     /// Held by a test that takes ranges: those being taken are the process's, and a test that
     /// asks which is the lowest free must not meet another's.
     static RANGE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// (To this user and one of its groups: any other takes root.)
+    #[test]
+    fn the_output_of_a_container_may_be_written_by_who_keeps_it_as_well() {
+        use nix::unistd::{Gid, Uid};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = std::env::temp_dir().join(format!("kith-output-{}", std::process::id()));
+        let (uid, gid) = (Uid::current().as_raw(), Gid::current().as_raw());
+        for (keeper, mode) in [(None, 0o600), (Some(gid), 0o660)] {
+            let _ = fs::remove_file(&path);
+            let made = fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path);
+            let output = made.unwrap();
+            give_output(&output, uid, gid, keeper).unwrap();
+            assert_eq!(
+                output.metadata().unwrap().permissions().mode() & 0o777,
+                mode,
+                "{keeper:?}"
+            );
+        }
+        fs::remove_file(&path).unwrap();
+    }
 
     /// The skip reason for a create that failed with `said`, if the host's cgroup (a CI runner's may take no
     /// pids limit) is why; None for any other failure, which the test must assert on. Noted by [`skip_note`].
@@ -8208,12 +8396,18 @@ mod tests {
         if !delegated_or_skip() {
             return;
         }
+        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("kith-scratch-swept-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(format!("{SCRATCH}stale/c"))).unwrap();
         fs::write(root.join(format!("{SCRATCH}stale/c/state.json")), "{}").unwrap();
         fs::write(root.join("enter-1.log"), "").unwrap();
+        let mode = |dir: &str| fs::metadata(root.join(dir)).unwrap().permissions().mode() & 0o7777;
+        // (As kithd made it before: open to every user of the machine.)
+        fs::create_dir_all(root.join("containers")).unwrap();
+        fs::set_permissions(root.join("containers"), fs::Permissions::from_mode(0o755)).unwrap();
         let _runtime = Runtime::new(&root).unwrap();
+        assert_eq!((mode("containers"), mode("state")), (0o700, 0o700));
         assert!(!root.join(format!("{SCRATCH}stale")).exists());
         assert!(
             root.join("enter-1.log").exists(),
@@ -8410,6 +8604,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: Some(records.clone()),
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let own = Pid::this();
@@ -8831,6 +9026,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         // (Each is made as the lowest free range, so the one a take gives after its removal is the same.)
@@ -8946,6 +9142,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.join("state")).unwrap();
@@ -9021,6 +9218,7 @@ mod tests {
             images: ImageStore::new(root.0.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.0.join("state")).unwrap();
@@ -9095,6 +9293,7 @@ mod tests {
             images: ImageStore::new(root.0.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let state = root.0.join("state/exec");
@@ -9145,6 +9344,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         let image = Image {
@@ -9188,6 +9388,43 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Many units whose processes do not end have one time for all of them, and each is killed: a start
+    /// that waited for each in turn was over a minute late, and its serving part gave it up.
+    #[test]
+    fn sweep_waits_for_all_that_an_earlier_run_left_together() {
+        let _taking = RANGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("kith-left-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let runtime = Runtime {
+            root: root.clone(),
+            cgroup_parent: format!("/kith-test-left-many-{}", std::process::id()),
+            legacy_parent: None,
+            images: ImageStore::new(root.join("images")).unwrap(),
+            shim: "/proc/self/exe".into(),
+            records: None,
+            output_group: None,
+            overlay_refused: AtomicBool::new(false),
+        };
+        let sys = root.join("sys");
+        fs::create_dir_all(root.join("containers")).unwrap();
+        let names = ["a", "b", "c", "d"];
+        let cgroup = |name: &str| sys.join(runtime.unit_cgroup(&sys, name).trim_start_matches('/'));
+        for name in names {
+            fs::create_dir_all(root.join("state").join(name)).unwrap();
+            fs::create_dir_all(cgroup(name)).unwrap();
+            fs::write(cgroup(name).join("cgroup.events"), "populated 1\n").unwrap();
+        }
+        let began = std::time::Instant::now();
+        let patience = std::time::Duration::from_millis(300);
+        let (removed, left) = runtime.sweep_left_in(&sys, &BTreeSet::new(), patience).unwrap();
+        assert!(began.elapsed() < END, "waited for each: {:?}", began.elapsed());
+        assert_eq!((removed, left.len()), (0, names.len()));
+        for name in names {
+            assert_eq!(fs::read_to_string(cgroup(name).join("cgroup.kill")).unwrap(), "1");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// An exec unit's marker is its bundle (`state/<id>`, no `containers/<id>`): a kept one's
     /// handle deletes that, not a bundle it never had.
     #[test]
@@ -9203,6 +9440,7 @@ mod tests {
             images: ImageStore::new(root.join("images")).unwrap(),
             shim: "/proc/self/exe".into(),
             records: None,
+            output_group: None,
             overlay_refused: AtomicBool::new(false),
         };
         fs::create_dir_all(root.join("state/job")).unwrap();

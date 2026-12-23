@@ -2,10 +2,10 @@
 # kith beside k3s: the same machines, started as one and then as the other, and measured
 # the same way from this machine.
 #
-#   sh ci/compare.sh                    both, three runs each, and one run each with the wait
+#   sh ci/compare.sh                    all three systems, three runs each, and one run each with the wait
 #                                       for a lost node set to about a minute; writes
 #                                       ci/compare.txt (the table README.md carries)
-#   sh ci/compare.sh --only kith        one system (kith or k3s); rows are added to what
+#   sh ci/compare.sh --only kith        one system (kith, k3s or k3s-wg); rows are added to what
 #     [--runs N] [--lost SECONDS]       was measured before (target/compare.raw)
 #   sh ci/compare.sh --table            ci/compare.txt again, from the rows there are
 #
@@ -35,6 +35,11 @@
 #
 # The kith nodes are on kith's mesh (--mesh), which its Services need; k3s has its own
 # network (flannel) as it comes.
+#
+# k3s-wg is k3s with flannel's wireguard-native backend (--flannel-backend on the server, the
+# agents follow it), so that its nodes encrypt between each other as kith's mesh does. Same
+# machines, same measuring code, its rows labelled k3s-wg; the workloads run through the same
+# Kubernetes adapter as k3s's.
 #
 # k3s and Alpine's image are fetched once into ~/.cache/kith-compare and checked against
 # the hashes below; the nodes pull three images (busybox, nginx, and httpd for its ab)
@@ -70,7 +75,7 @@ while [ $# -gt 0 ]; do
     *) sed -n '2,11p' "$0" >&2; exit 2 ;;
     esac
 done
-case $only in '' | kith | k3s) ;; *) echo "compare.sh: --only kith or --only k3s" >&2; exit 2 ;; esac
+case $only in '' | kith | k3s | k3s-wg) ;; *) echo "compare.sh: --only kith, k3s or k3s-wg" >&2; exit 2 ;; esac
 case $runs in '' | 0* | *[!0-9]*) echo "compare.sh: --runs takes a number, 1 or more" >&2; exit 2 ;; esac
 # (Under 51 s there is nothing left for k3s's pods to tolerate: it waits 50 by itself.)
 case $lost in '') ;; *[!0-9]*) echo "compare.sh: --lost takes seconds" >&2; exit 2 ;; *) [ "$lost" -ge 51 ] || { echo "compare.sh: --lost takes 51 s or more" >&2; exit 2; } ;; esac
@@ -147,12 +152,13 @@ workloads = [
     ("Requests a second over connections that are kept", "default", "kept", "", 0),
 ]
 def rows_of(lines):
-    print("| | kith | k3s |")
-    print("| --- | --- | --- |")
+    print("| | kith | k3s | k3s-wg |")
+    print("| --- | --- | --- | --- |")
     for name, setting, what, unit, digits in lines:
-        print(f"| {name} | {cell('kith', setting, what, unit, digits)} | {cell('k3s', setting, what, unit, digits)} |")
+        print(f"| {name} | {cell('kith', setting, what, unit, digits)} | {cell('k3s', setting, what, unit, digits)} | {cell('k3s-wg', setting, what, unit, digits)} |")
 print(f"kith {kith} beside k3s {k3s} (on Alpine: {alpine}): three QEMU machines each (KVM, 2 CPUs, {mem} MB),")
-print(f"the same workloads on both ({image} and, behind the Service, nginx), measured by ci/compare.sh.")
+print(f"the same workloads on all of them ({image} and, behind the Service, nginx), measured by ci/compare.sh.")
+print("k3s-wg is k3s with flannel's wireguard-native backend: its nodes encrypt between each other, as kith's mesh does.")
 print("The middle run, and the lowest and highest.")
 print()
 rows_of(lines + machines)
@@ -427,6 +433,9 @@ EOF
 
 # ---- k3s: Alpine, a server and two agents ---------------------------------------------
 k3s() { # the wait for a lost node, or nothing
+    # (k3s-wg: the same, with flannel's WireGuard backend on the server; its rows say so.)
+    label=k3s backend=''
+    [ "$only" != k3s-wg ] || { label=k3s-wg; backend=--flannel-backend=wireguard-native; }
     fetched k3s "https://github.com/k3s-io/k3s/releases/download/$(printf '%s' "$k3s_version" | sed 's/+/%2B/')/k3s" sha256sum "$k3s_sha256"
     fetched k3s-airgap-images-amd64.tar.zst "https://github.com/k3s-io/k3s/releases/download/$(printf '%s' "$k3s_version" | sed 's/+/%2B/')/k3s-airgap-images-amd64.tar.zst" sha256sum "$k3s_images_sha256"
     fetched "$alpine" "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/$alpine" sha512sum "$alpine_sha512"
@@ -471,6 +480,10 @@ k3s() { # the wait for a lost node, or nothing
             && { doas k3s kubectl version --client >/dev/null 2>&1 || true; } && cd /var/lib/rancher/k3s/data/current/bin/aux \
             && for tool in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do doas ln -sf xtables-nft-multi \$tool || exit 1; done" || fail "k3s was not put on machine $n"
     done
+    # (WireGuard-native needs the kernel's module on every node: Alpine's kernel has it as a module.)
+    if [ -n "$backend" ]; then
+        for n in 1 2 3; do on "$n" "doas modprobe wireguard" || fail "the WireGuard module did not load on machine $n"; done
+    fi
     start() { # N and k3s's arguments
         to=$1
         shift
@@ -481,7 +494,7 @@ k3s() { # the wait for a lost node, or nothing
     raised='' cidr=''
     [ "${KITH_COMPARE_MAX_PODS:-110}" -le 110 ] || { raised="--kubelet-arg=max-pods=$KITH_COMPARE_MAX_PODS"; cidr=--kube-controller-manager-arg=node-cidr-mask-size=22; }
     started=$(date +%s.%N)
-    start 1 server --node-ip 10.9.0.1 --flannel-iface eth1 --token compare --tls-san 127.0.0.1 --write-kubeconfig-mode 644 $raised $cidr
+    start 1 server --node-ip 10.9.0.1 --flannel-iface eth1 --token compare --tls-san 127.0.0.1 --write-kubeconfig-mode 644 $raised $cidr $backend
     tries=0
     until on 1 'cat /etc/rancher/k3s/k3s.yaml' >"$work/kubeconfig" 2>/dev/null && [ -s "$work/kubeconfig" ]; do
         tries=$((tries + 1))
@@ -504,7 +517,7 @@ EOF
     # (What k3s starts by itself: its DNS, its ingress and load balancer, its metrics and storage.)
     API_EVERY=1 api wait 900 /api/v1/namespaces/kube-system/pods \
         'len(j["items"]) >= 7 and all(x["status"]["phase"] == "Succeeded" or all(c.get("ready") for c in x["status"].get("containerStatuses") or [{}]) for x in j["items"])' >/dev/null || fail "k3s's own pods did not all run"
-    note "k3s: a server and two agents"
+    note "$label: a server and two agents"
 
     for n in 1 2 3; do
         role=worker
@@ -525,7 +538,7 @@ EOF
 EOF
     api call POST /apis/apps/v1/namespaces/default/daemonsets "$work/apply.json" >/dev/null || fail "the DaemonSet was not applied"
     API_EVERY=1 api wait 600 /apis/apps/v1/namespaces/default/daemonsets/mem '(j.get("status") or {}).get("numberReady") == 3' >/dev/null || fail "the memory readers did not all run"
-    note "k3s: a container on every node; idle for $settle s"
+    note "$label: a container on every node; idle for $settle s"
     sleep "$settle"
     api call GET '/api/v1/namespaces/default/pods?labelSelector=app%3Dmem' >"$work/mem.json"
     reads() { # NODE: what its container read last, in MB
@@ -545,12 +558,12 @@ print(next(x["metadata"]["name"] for x in json.load(open(sys.argv[1]))["items"] 
         api call DELETE "/apis/apps/v1/namespaces/default/deployments/a$i" >/dev/null || fail "a$i was not deleted"
     done
     applied=$(middle <"$work/applies")
-    more=$(workloads k3s "${1:-}")
+    more=$(workloads "$label" "${1:-}")
     # (A change tried out, some workloads alone, or the stress adapter's row: as kith's, no node is
     # lost for it, and the row is for no table. k3s has no restart here: its row says so with `-`.)
     if [ -n "${KITH_COMPARE_ONLY:-}" ]; then
-        printf '%s\n' "k3s tried $more" >>"$raw"  # (printf, not echo: dash's echo turns the JSON's \n escape into a newline)
-        note "k3s: $(tail -n 1 "$raw")"
+        printf '%s\n' "$label tried $more" >>"$raw"  # (printf, not echo: dash's echo turns the JSON's \n escape into a newline)
+        note "$label: $(tail -n 1 "$raw")"
         return 0
     fi
     # (What is in use on the disk, less the archive of k3s's images that was copied in.)
@@ -574,15 +587,15 @@ print(next(x["metadata"]["name"] for x in json.load(open(sys.argv[1]))["items"] 
     lose "${where#k}"
     gone=$(LOST=$where API_EVERY=0.5 api wait 1200 '/api/v1/namespaces/default/pods?labelSelector=app%3Dmove' \
         "any(x[\"spec\"].get(\"nodeName\") not in (None, os.environ[\"LOST\"]) and $is_ready for x in j[\"items\"])") || fail "the replica of the lost node $where ran nowhere else"
-    echo "k3s ${1:-default} control=$control worker=$worker apply=$applied lost=$gone before=$before ready=$ready login=$login disk=$disk $more" >>"$raw"
-    note "k3s: $(tail -n 1 "$raw")"
+    echo "$label ${1:-default} control=$control worker=$worker apply=$applied lost=$gone before=$before ready=$ready login=$login disk=$disk $more" >>"$raw"
+    note "$label: $(tail -n 1 "$raw")"
 }
 
 mkdir -p "$root/target"
 [ -n "$only" ] || : >"$raw" # (a whole comparison starts over)
 if [ -z "$only" ] || [ "$runs" != 1 ]; then
     # Each run is this script again: its machines and its files go when it ends.
-    for system in ${only:-kith k3s}; do
+    for system in ${only:-kith k3s k3s-wg}; do
         for _ in $(seq "$runs"); do sh "$0" --only "$system" --runs 1 ${lost:+--lost "$lost"} || exit $?; done
         [ -n "$only" ] || sh "$0" --only "$system" --runs 1 --lost 60 || exit $?
     done
@@ -590,4 +603,7 @@ if [ -z "$only" ] || [ "$runs" != 1 ]; then
     exit 0
 fi
 note "$only${lost:+, told to wait $lost s for a lost node}"
-"$only" $lost
+case $only in
+k3s-wg) k3s $lost ;;
+*) "$only" $lost ;;
+esac

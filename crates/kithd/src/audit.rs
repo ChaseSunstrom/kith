@@ -67,6 +67,17 @@ impl Audit {
     // A log that cannot be written is said on stderr and the request goes on: a full disk
     // must not be what keeps an admin from making room.
     pub fn record(&self, who: &impl std::fmt::Display, verb: &str, what: Vec<String>, outcome: Result<(), String>) {
+        self.record_checked(who, verb, what, outcome);
+    }
+
+    /// Backups may leave this machine only after their audit entry was written.
+    pub fn record_checked(
+        &self,
+        who: &impl std::fmt::Display,
+        verb: &str,
+        what: Vec<String>,
+        outcome: Result<(), String>,
+    ) -> bool {
         let at = kith_api::store::now();
         let mut log = self.0.lock().expect("nothing panics holding the audit log");
         if outcome.is_err() {
@@ -76,7 +87,7 @@ impl Audit {
             log.refused += 1;
             if log.refused > REFUSALS {
                 log.unwritten += 1;
-                return;
+                return false;
             }
         }
         let short = |text: &String| match text.char_indices().nth(LONGEST) {
@@ -106,7 +117,9 @@ impl Audit {
                 "kithd: writing the audit log {}: {e} (the entry: {line})",
                 path.display()
             );
+            return false;
         }
+        true
     }
 
     /// The last `lines` entries (at most [`MOST`]), oldest first: from the file moved
