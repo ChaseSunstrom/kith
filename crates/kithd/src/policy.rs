@@ -223,6 +223,8 @@ pub struct Policy {
     devices: Option<BTreeSet<&'static str>>,
     /// The ports below 1024 a pod may publish here (`low-ports=25+53`): none by default.
     low_ports: BTreeSet<u16>,
+    /// kithd is two processes (`--split`), and `vms` is off for that ([`Policy::apart`]).
+    apart: bool,
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -258,6 +260,7 @@ impl Policy {
             off: KEYS.iter().map(|(_, key, _)| *key).collect(),
             devices: Some(BTreeSet::from(["gpu"])),
             low_ports: BTreeSet::new(),
+            apart: false,
         }
     }
 
@@ -301,9 +304,20 @@ impl Policy {
         self.devices.is_some()
     }
 
+    /// The same on a node of two processes: it runs no VM (`split::NOT_YET`), which a policy says for all who
+    /// ask it, the scheduler among them.
+    pub fn apart(mut self) -> Policy {
+        self.off.insert("vms");
+        self.apart = true;
+        self
+    }
+
     /// Why what `key` names is not done on this node, where its policy has it off: the key,
     /// and the word that turns it on where the node's kithd is started.
     pub fn refusal(&self, key: &str) -> Option<String> {
+        if self.apart && key == "vms" {
+            return Some(crate::split::lacks("a VM"));
+        }
         let (word, _, what) = KEYS.iter().find(|(_, known, _)| *known == key).expect("a key of KEYS");
         (!self.allows(key)).then(|| {
             format!(
@@ -357,6 +371,7 @@ impl Policy {
             off: off.filter(|key| status[key] == false).collect(),
             devices: None,
             low_ports: BTreeSet::new(),
+            apart: false,
         }
     }
 }
