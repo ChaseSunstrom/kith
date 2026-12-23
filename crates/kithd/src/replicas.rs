@@ -1263,6 +1263,8 @@ mod tests {
         noise[6 << 20] ^= 1;
         std::fs::write(primary.join("big"), &noise).unwrap();
         std::fs::remove_file(primary.join("sub/z")).unwrap();
+        // (As where only what is further down changed: the first piece is the copy's own.)
+        std::fs::File::open(&primary).unwrap().set_times(old).unwrap();
         let delta = packed(&primary, &temp, Some(&have), Some(&hashes)).unwrap().unwrap();
         let sent = delta.metadata().unwrap().len();
         assert!(sent < 9 << 20, "{sent} of 12 MiB");
