@@ -508,7 +508,7 @@ fn turn(rotation: &Rotation, took: &BTreeSet<String>, shook: &BTreeMap<String, D
         None if waited(rotation.since) => Turn::Revert("the peers did not take the new key"),
         None => Turn::Wait,
         Some(at) => {
-            // (A handshake is dated to the second, rounded down: it reads older than it was, never newer.)
+            // (`now` was before the interface was asked: a handshake reads older than it was, never newer.)
             let since = now.saturating_duration_since(at);
             let after = |name: &String| shook.get(name).is_some_and(|ago| *ago < since);
             if rotation.need.iter().all(after) {
@@ -1808,6 +1808,10 @@ mod tests {
         assert_eq!(turn(&r, &both, &ago(10, 50), now), Turn::Wait);
         assert_eq!(turn(&r, &both, &BTreeMap::new(), now), Turn::Wait);
         assert_eq!(turn(&r, &both, &ago(10, 20), now), Turn::Commit);
+        // A millisecond after the switch is after it, and one before it is not, whoever else has shaken hands.
+        let near = |a: u64, b: u64| ago(0, 0).into_keys().zip([a, b].map(Duration::from_millis)).collect();
+        assert_eq!(turn(&r, &both, &near(39_999, 39_999), now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &near(39_999, 40_001), now), Turn::Wait);
         let late = now + ROTATE_WAIT;
         assert!(matches!(turn(&r, &both, &ago(500, 500), late), Turn::Revert(_)));
         // A rotation with nobody to agree has nothing to wait for.
