@@ -1727,7 +1727,7 @@ pub async fn netboot(
                 .iter()
                 .map(|(name, from)| serde_json::json!({ "name": name, "from": from }))
                 .collect();
-            serde_json::json!({ "mac": one.machine, "approved": one.approved, "asked": asked })
+            serde_json::json!({ "mac": one.machine, "approved": one.approved, "shown": one.shown, "asked": asked })
         };
         status["waiting"] = waited.into_iter().map(machine).collect();
         status
@@ -2288,6 +2288,8 @@ async fn join(
     if cluster.tokens.good(&request.token, false).is_none() {
         return Err(refuse(StatusCode::FORBIDDEN, JOIN_TOKEN_WRONG));
     }
+    // (Before anything is kept of it: the admin's terminal shows who asked, and a name has letters, digits and `-` alone.)
+    pki::valid_name(&request.name).map_err(|e| refuse(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     let code = request.code.as_deref();
     let passes = cluster
         .tokens
@@ -2690,12 +2692,15 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     }))
 }
 
-/// What each joiner of a test showed on its console: its name and its code.
+/// What each joiner of a test showed on its console: its name (one for each test: they run side by side) and
+/// its code.
 #[cfg(test)]
 static SHOWN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// How a join is answered whose token is held back until its machine's code is said: asked again.
 const NOT_YET: StatusCode = StatusCode::TOO_EARLY;
+/// How long a machine that shows its code asks a node that does not answer: until its token is over in any case.
+const WAITS: Duration = Duration::from_secs(if cfg!(test) { 6 } else { pki::TOKEN_LIFE.as_secs() + 300 });
 
 /// Trade a join token for an identity, at the node `address`. Let in as a worker, it runs
 /// from a view; `ingress`: it serves ingress (`--ingress`).
@@ -2763,25 +2768,32 @@ pub async fn request_join(
         code: Some(pki::code()),
     };
     let member = client_for(&ca, None, held)?;
-    let mut shown = false;
+    let mut shown: Option<tokio::time::Instant> = None;
     let reply = loop {
         let join = member.post(format!("https://{address}/v1/join")).json(&request);
         let reply = join.timeout(JOIN_WAIT).send().await;
-        // (Once it is shown, a node that is away for a moment is waited for too: its token lasts an hour.)
+        // (Once it is shown, a node that is away for a moment is waited for too: its token lasts an hour. One
+        // that answers says itself when that is over.)
         let reply = match reply {
-            Err(_) if shown => None,
+            Err(e) if shown.is_some_and(|since| since.elapsed() > WAITS) => {
+                let why = failed("joining through", e);
+                return Err(format!(
+                    "{why}: its token is over by now, so install this machine again"
+                ));
+            }
+            Err(_) if shown.is_some() => None,
             reply => Some(reply.map_err(|e| failed("joining through", e))?),
         };
         match reply {
             Some(reply) if reply.status() != NOT_YET => break reply,
-            Some(reply) if !shown && request.code.is_some() => {
+            Some(reply) if shown.is_none() && request.code.is_some() => {
                 let refusal: serde_json::Value = reply.json().await.unwrap_or_default();
                 let why = refusal["error"].as_str().unwrap_or("it waits to be let in");
                 let code = request.code.as_deref().unwrap_or_default();
                 #[cfg(test)]
                 SHOWN.lock().unwrap().push((name.to_string(), code.to_string()));
                 eprintln!("kithd: {why}\nkithd: the code of this machine is {code}");
-                shown = true;
+                shown = Some(tokio::time::Instant::now());
             }
             _ => {}
         }
@@ -4353,6 +4365,40 @@ pub(crate) mod pinned_peer {
         assert!(!refused_tls(&Error::from(ErrorKind::ConnectionRefused)));
     }
 
+    /// (T-1649) A machine that shows its code gives up on a node that is gone, once its token is over too.
+    #[tokio::test]
+    async fn join_that_waits_for_its_code_gives_up_on_a_node_that_is_gone() {
+        let ca = pki::Ca::create().unwrap();
+        let a = node(&ca, "a");
+        let token = pki::Tokens::default()
+            .mint(&a.ca, Some(&a), pki::Lets::Control)
+            .unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let home = tcp.local_addr().unwrap().to_string();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (cert, count) = (a.ca.clone(), asked.clone());
+        // (It says once that it waits, and from then on every connection to it breaks.)
+        let app = Router::new().route("/v1/ca", get(move || async move { cert })).route(
+            "/v1/join",
+            post(move || async move {
+                if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                    std::panic::resume_unwind(Box::new("gone"));
+                }
+                (NOT_YET, Json(serde_json::json!({ "error": "it waits" })))
+            }),
+        );
+        let listener = listen(tcp, pki::server_config(&a).unwrap()).unwrap();
+        let app = app.into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        let joining = request_join(&home, &token, "left-alone", 7000, None, false);
+        let said = tokio::time::timeout(WAITS * 5, joining)
+            .await
+            .expect("it asks for ever");
+        let why = said.err().expect("no node answered");
+        assert!(why.contains("its token is over by now"), "{why}");
+        assert!(asked.load(Ordering::SeqCst) > 2, "it did not wait at all");
+    }
+
     /// (T-1649) A token that crossed the network in the clear lets in the machine alone whose code was said, and
     /// not who read the token there and asked first.
     #[tokio::test]
@@ -4388,6 +4434,25 @@ pub(crate) mod pinned_peer {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(tokens.waited_for()[0].asked.len(), 2, "both asked");
+        // A name that would write a line of its own on the admin's terminal is refused, and not kept.
+        let forged = JoinRequest {
+            format: Some(kith_store::FORMAT),
+            token: token.clone(),
+            name: "x\n  52:54:00:12:34:56  joins once you say: --approve".into(),
+            port: 7000,
+            mesh: None,
+            view: true,
+            ingress: false,
+            code: Some("22222222".into()),
+        };
+        let from = Peer {
+            comparison: None,
+            addr: "127.0.0.1:9".parse().unwrap(),
+            subject: None,
+        };
+        let refused = join(State(shared.clone()), ConnectInfo(from), Json(forged)).await;
+        assert_eq!(refused.err().unwrap().0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(tokens.waited_for()[0].asked.len(), 2, "a forged name was kept");
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let has = |name: &str| shared.store.lock().unwrap().store.get(&node_key(name)).is_some();
         assert!(!machine.is_finished() && !thief.is_finished() && !has("machine") && !has("thief"));

@@ -3349,15 +3349,22 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             for machine in now["waiting"].as_array().into_iter().flatten() {
                 let mac = machine["mac"].as_str().unwrap_or_default();
-                match machine["approved"] == true {
-                    true => println!("  {mac}  may join: its code was said"),
-                    false => println!(
-                        "  {mac}  joins once you say the code it shows: kith node netboot --approve {mac}=CODE"
+                match (machine["approved"] == true, machine["shown"] == true) {
+                    (true, true) => println!("  {mac}  may join: its code was said"),
+                    (true, false) => println!(
+                        "  {mac}  has not shown the code you said. If it waits, look at its console and say it again"
+                    ),
+                    _ => println!(
+                        "  {mac}  joins once you say the code it shows on its own console: kith node netboot --approve {mac}=CODE"
                     ),
                 }
                 for one in machine["asked"].as_array().into_iter().flatten() {
                     let said = |what: &str| one[what].as_str().unwrap_or_default().to_string();
-                    println!("      {} asked from {}", said("name"), said("from"));
+                    println!(
+                        "      asked by what calls itself {}, from {} (anybody on that network can; a code is on the console alone)",
+                        said("name"),
+                        said("from")
+                    );
                 }
             }
         }

@@ -136,10 +136,14 @@ export function installPart({ $, h, api, ask, toast, say, state, may }) {
     $('netboot-on').closest('.stop').classList.toggle('on', on);
     $('netboot-off').hidden = !on;
     $('netboot-on').textContent = on ? 'Turn on again' : 'Turn on';
-    $('netboot-machines').replaceChildren(...(got.machines ?? []).map((machine) => h('li', {},
-      h('code', {}, machine.mac),
-      h('span', { class: machine.served ? 'ok' : 'dim' }, machine.served ? 'was sent the installer' : 'waiting for it to start'),
-    )));
+    const line = (mac, state, said) => h('li', {}, h('code', {}, mac), h('span', { class: state }, said));
+    const waits = (one) => (one.approved && one.shown
+      ? line(one.mac, 'ok', 'joins: its code was said')
+      : line(one.mac, 'dim', `joins once the code on its own console is said: kith node netboot --approve ${one.mac}=CODE`));
+    $('netboot-machines').replaceChildren(
+      ...(got.machines ?? []).map((one) => line(one.mac, one.served ? 'ok' : 'dim', one.served ? 'was sent the installer' : 'waiting for it to start')),
+      ...(got.waiting ?? []).map(waits),
+    );
   }
 
   async function refresh() {

@@ -1070,8 +1070,8 @@ machine that has the installer is not answered again and goes on to its disk. **
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
 erase.
 
-Once installed, the machine shows a code on its console and waits, for an hour at most. Say the code with
-`--approve`, and it joins. The boot file crosses the network in the clear, with the token to join: anybody on
+Once installed, the machine shows a code on its console and waits, for an hour or a little more. Say the code
+with `--approve`, and it joins; `kith node netboot` says whether the code you said is the one it shows. The boot file crosses the network in the clear, with the token to join: anybody on
 that network can read it, but not the code, which only the machine shows. A machine nobody stands at, with no
 screen or serial line, is installed with `--unattended`: it joins by itself, and so can whoever read its token
 first. The boot file has to hold a kithd as new as the node's; an older one shows no code.

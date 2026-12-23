@@ -896,7 +896,9 @@ off and never hears of the delete. The first two points still hold; the third is
   (`takes_late` in crates/kithd/src/cluster.rs, one function, with a table of every caller and route): for
   what brings nodes back together (Raft's messages, pings, the comparison of voters, the time, the next
   certificate) always, for all else while the node asked is current by its own calls to a majority. While
-  it is not, it says so with a 503, and the caller asks again: a leader that was just elected loses no write.
+  it is not, it says so with a 503. A node asks again then with a write of its own, so none of those is lost to a leader
+  that was just elected; who signed a write that a node hands on, or writes through a worker, is told, and asks
+  again.
 - A node that is behind and has no such Node lets it in for Raft's messages alone, and asks the voters it
   knows about it first, as it does for a certificate in its time. Otherwise a machine that joins with a clock
   some days off, or one that was away while another joined that leads by now, would never get the store. (What

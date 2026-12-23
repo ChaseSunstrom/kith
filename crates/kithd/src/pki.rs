@@ -1313,14 +1313,18 @@ struct HeldBack {
     /// The machine it was made for, by its network card.
     machine: String,
     code: Option<String>,
-    /// Who asked with another code or before one was said: the last few, for the admin to see.
-    asked: std::collections::VecDeque<(String, IpAddr)>,
+    /// Who asked with another code or before one was said, and the digest of the code it sent: the last few,
+    /// for the admin to see.
+    asked: std::collections::VecDeque<(String, IpAddr, [u8; 32])>,
 }
 
-/// A machine that is waited for: its card, whether its code was said, and who asked in vain.
+/// A machine that is waited for: its card, whether a code was said for it, whether anyone that asked sent that
+/// very code (if not, it was mistyped, or its machine is not up), and who asked in vain.
+#[derive(Default)]
 pub struct Waited {
     pub machine: String,
     pub approved: bool,
+    pub shown: bool,
     pub asked: Vec<(String, IpAddr)>,
 }
 
@@ -1469,18 +1473,29 @@ impl Tokens {
     /// The code `machine` shows on its console is `code`: the node that sends it is let in.
     pub fn say(&self, machine: &str, code: &str) -> Fallible<()> {
         let code = plain(code);
-        if code.len() != 8 {
-            return Err("a code is the eight letters and digits the machine shows on its console".into());
+        if code.len() != 8 || !code.bytes().all(|letter| LETTERS.contains(&letter)) {
+            return Err(
+                "a code is the eight letters and digits the machine shows on its console (there is no 0, 1, I or O \
+                        in one)"
+                    .into(),
+            );
         }
         let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
         tokens.retain(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
-        let mut there = tokens.iter_mut().filter_map(|ticket| ticket.held.as_mut());
-        let held = there.rfind(|held| held.machine == machine);
-        let held = held.ok_or(format!(
-            "no machine with the card {machine} is waited for here (it is for an hour)"
-        ))?;
-        held.code = Some(code);
-        Ok(())
+        // (Each token made for this card: netboot turned on again gave it a new one, and the machine may have
+        // started with the one before. Each still needs the code.)
+        let held = tokens.iter_mut().filter_map(|ticket| ticket.held.as_mut());
+        let mut there = false;
+        for held in held.filter(|held| held.machine == machine) {
+            held.code = Some(code.clone());
+            there = true;
+        }
+        match there {
+            true => Ok(()),
+            false => Err(format!(
+                "no machine with the card {machine} is waited for here (it is for an hour)"
+            )),
+        }
     }
 
     /// May the node `name` at `from`, which shows `code`, join with `token` now? Why not yet, if not.
@@ -1506,7 +1521,7 @@ impl Tokens {
         {
             return Ok(());
         }
-        let asks = (name.chars().take(63).collect(), from);
+        let asks = (name.to_string(), from, digest(&plain(code)));
         if !held.asked.contains(&asks) {
             if held.asked.len() >= ASKED {
                 held.asked.pop_front();
@@ -1523,13 +1538,29 @@ impl Tokens {
     pub fn waited_for(&self) -> Vec<Waited> {
         let tokens = self.0.lock().expect("nothing panics holding the tokens");
         let fresh = tokens.iter().filter(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
-        let held = fresh.filter_map(|ticket| ticket.held.as_ref());
-        held.map(|held| Waited {
-            machine: held.machine.clone(),
-            approved: held.code.is_some(),
-            asked: held.asked.iter().cloned().collect(),
-        })
-        .collect()
+        let mut all: Vec<Waited> = Vec::new();
+        for held in fresh.filter_map(|ticket| ticket.held.as_ref()) {
+            // (Once for a card, however many tokens were made for it.)
+            let at = all.iter().position(|one| one.machine == held.machine);
+            let at = at.unwrap_or_else(|| {
+                all.push(Waited {
+                    machine: held.machine.clone(),
+                    ..Waited::default()
+                });
+                all.len() - 1
+            });
+            let said = held.code.as_ref().map(|code| digest(code));
+            let one = &mut all[at];
+            one.approved |= said.is_some();
+            one.shown |= held.asked.iter().any(|(.., code)| said.as_ref() == Some(code));
+            for (name, from, _) in &held.asked {
+                let who = (name.clone(), *from);
+                if !one.asked.contains(&who) {
+                    one.asked.push(who);
+                }
+            }
+        }
+        all
     }
 
     /// Whether `token` is good, and then what its maker said of its node; with `spend`, it is
@@ -1552,6 +1583,38 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (T-1649) Netboot turned on again, for one more machine, gives the first one's card a new token while it
+    /// installs with the old one: the code counts for both. One that nobody shows is told apart, and what no
+    /// code has in it is refused.
+    #[test]
+    fn a_held_token_from_before_netboot_was_turned_on_again_takes_the_code_too() {
+        let ca = Ca::create().unwrap();
+        let tokens = Tokens::default();
+        let mint = || tokens.mint(&ca.cert, None, Lets::Control).unwrap();
+        let (before, again, other) = (mint(), mint(), mint());
+        let from: IpAddr = "192.0.2.7".parse().unwrap();
+        let (mac, code) = ("52:54:00:aa:bb:cc", code());
+        for (token, card) in [(&before, mac), (&again, mac), (&other, "52:54:00:aa:bb:cd")] {
+            tokens.hold(token, card);
+        }
+        assert!(tokens.passes(&before, "beta", from, Some(&code)).is_err());
+        assert!(tokens.say(mac, "0OI1-0OI1").is_err());
+        tokens.say(mac, "2222-2222").unwrap();
+        let waited = tokens.waited_for();
+        assert_eq!(waited.len(), 2, "one for each card");
+        assert!(waited[0].approved && !waited[0].shown && !waited[1].approved);
+        tokens.say(mac, &code).unwrap();
+        assert!(tokens.waited_for()[0].shown);
+        for token in [&before, &again] {
+            assert_eq!(tokens.passes(token, "beta", from, Some(&code)), Ok(()));
+            assert!(tokens.passes(token, "mallory", from, Some("3333-3333")).is_err());
+        }
+        assert!(
+            tokens.passes(&other, "beta", from, Some(&code)).is_err(),
+            "another card's"
+        );
+    }
 
     /// (T-1649) A token that was sent over the network in the clear lets nobody in by itself: only the node
     /// that shows the code an admin read on the machine's console.
@@ -1607,7 +1670,7 @@ mod tests {
         tokens
             .say(mac, &format!(" {} ", code.to_lowercase().replace('-', " ")))
             .unwrap();
-        assert!(tokens.waited_for()[0].approved);
+        assert!(tokens.waited_for()[0].approved && tokens.waited_for()[0].shown);
         assert!(tokens.passes(&token, "mallory-1", from, Some(&theirs)).is_err());
         assert_eq!(tokens.passes(&token, "beta", from, Some(&code)), Ok(()));
         // Good once, as every token is; held back, it is still a token.
