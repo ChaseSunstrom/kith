@@ -1,0 +1,22 @@
+[package]
+name = "regex"
+description = "Stands in for the regex crate in this workspace: its interface over regex-lite"
+# Above every release of the real one, so that no `cargo update` picks that again.
+version = "1.999.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The names the crates that ask for regex turn on; none of them means anything here.
+[features]
+default = ["std", "perf", "unicode"]
+std = []
+perf = []
+unicode = []
+unicode-perl = []
+
+[dependencies]
+regex-lite = "0.1"
+
+[lints]
+workspace = true

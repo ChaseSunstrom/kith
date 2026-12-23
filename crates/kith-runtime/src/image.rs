@@ -1818,6 +1818,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_is_ascii_with_a_digest_behind_it_too() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        assert!(parse_reference(&format!("nginx:e{digest}")).is_ok());
+        for tag in ["é", "1é", "١"] {
+            assert!(parse_reference(&format!("nginx:{tag}{digest}")).is_err(), "{tag}");
+            assert!(parse_reference(&format!("nginx:{tag}")).is_err(), "{tag}");
+        }
+    }
+
+    #[test]
     fn reference_parsing_preserves_oci_boundaries_and_errors() {
         // The same names go through signature matching, local image ownership and a pull.
         for host in [
