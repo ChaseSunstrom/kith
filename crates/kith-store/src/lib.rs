@@ -497,7 +497,7 @@ fn install(
         let why = format!("{release} is being deleted: nothing more is made for it");
         return Err(Error::Conflict(why));
     }
-    fields::understood(store, &resources).map_err(Error::Invalid)?;
+    fields::known(store, &resources).map_err(Error::Invalid)?;
     store.at(Some(at));
     let changes = store.apply_all(resources);
     store.at(None);
@@ -621,7 +621,7 @@ fn register(store: &mut Store, mut node: Resource, at: u64) -> Reply {
 pub fn run(store: &mut Store, command: Command) -> Reply {
     match command {
         Command::Apply { resources, at } => {
-            fields::understood(store, &resources).map_err(Error::Invalid)?;
+            fields::known(store, &resources).map_err(Error::Invalid)?;
             store.at(Some(at));
             let changes = store.apply_all(resources);
             store.at(None);
@@ -629,6 +629,10 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
         }
         Command::Delete { key } => delete_or_mark(store, &key).map(|gone| Done::Deleted(Box::new(gone))),
         Command::Rollback { key, to, at } => {
+            let mut was = store.history(&key).unwrap_or_default().iter();
+            if let Some(was) = was.find(|was| was.resource.metadata.revision == Some(to)) {
+                fields::known(store, std::slice::from_ref(&was.resource)).map_err(Error::Invalid)?;
+            }
             store.at(Some(at));
             let change = store.rollback(&key, to);
             store.at(None);

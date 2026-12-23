@@ -501,6 +501,7 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   `format-11` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones. A field added to a kind gets a row in
   `kith_store::fields::NEW` with the format it comes with: it is refused until that format's mark.
+  A test compares the kinds with `crates/kith-store/fixtures/fields-10.txt`, the fields of format 10.
 - A kithd refuses a newer format and leaves the files as they were. Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the

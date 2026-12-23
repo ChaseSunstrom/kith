@@ -1,10 +1,18 @@
 //! The fields that came with a store format. A member that was not updated refuses a field it does not
 //! know when it applies the entry, whatever the value and whoever wrote it, and so would keep another
 //! store than the members that take it. So such a field is taken only from its format's mark on, which
-//! says that every member knows it: [`crate::run`] refuses it until then, as the older member does, and
-//! kithd asks before the log ([`understood`]), for its answer says what to wait for.
+//! says that every member knows it: [`crate::run`] refuses it until then ([`known`]), as the older
+//! member does, and kithd asks before the log ([`understood`]), for its answer says what to wait for.
 //!
-//! A field added to a kind after a release gets a row in [`NEW`], and nothing else.
+//! A field added to a kind after a release gets a row in [`NEW`] (a test tells of one without). It
+//! stands last in its struct and has `#[serde(default)]`, for the reader takes a mapping written as a
+//! list too, by position, and passes over what is too much: so a list an older build took reads as
+//! before. Such a list is no longer taken before the log. One hole stays: a list so long that it fills
+//! the new field, logged by a leader that is not updated. That one passes over it and an updated member
+//! reads it, and their stores differ. Only who may write the resource can do it, and only on purpose.
+//!
+//! This is about names. A new value of an old field, a looser limit or a new kind asks for its format
+//! where it is checked.
 
 use kith_api::{Resource, store::Store};
 use serde_json::Value;
@@ -34,11 +42,43 @@ pub const NEW: &[Field] = &[
     field(11, &["Service"], "expose.link"),
 ];
 
-/// May `resources` be written while the store is in the format it is in? Not with a field that came
-/// with a later one.
+/// May `resources` be put in the log? Not with a field that came with a later format than the store is
+/// in, nor with a mapping written as a list, where nobody sees which fields it has.
 pub fn understood(store: &Store, resources: &[Resource]) -> Result<(), String> {
-    let now = crate::format_of(store);
-    held(NEW, now, resources)
+    known(store, resources)?;
+    for resource in resources {
+        // (Not left to the store, which would say the same: an older member may read what this build
+        // cannot, where a list goes on past the fields that one has.)
+        let read = resource.clone().validated()?;
+        if let Some(at) = listed(&resource.spec, &read.spec) {
+            let key = resource.key();
+            return Err(format!(
+                "{key}: spec{at} is a mapping: write its fields by name, not as a list"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Is every field of `resources` one that every member knows in the store's format? The part of
+/// [`understood`] an entry is asked again when it is applied.
+pub fn known(store: &Store, resources: &[Resource]) -> Result<(), String> {
+    held(NEW, crate::format_of(store), resources)
+}
+
+/// Where `said` has a list that was `read` as a mapping.
+fn listed(said: &Value, read: &Value) -> Option<String> {
+    match (said, read) {
+        (Value::Array(_), Value::Object(_)) => Some(String::new()),
+        (Value::Object(said), Value::Object(read)) => said
+            .iter()
+            .find_map(|(name, said)| Some(format!(".{name}{}", listed(said, read.get(name)?)?))),
+        (Value::Array(said), Value::Array(read)) => {
+            let mut items = said.iter().zip(read).enumerate();
+            items.find_map(|(n, (said, read))| Some(format!("[{n}]{}", listed(said, read)?)))
+        }
+        _ => None,
+    }
 }
 
 fn held(new: &[Field], now: u32, resources: &[Resource]) -> Result<(), String> {
@@ -144,6 +184,158 @@ mod tests {
         let source = json!({ "git": { "url": "https://git.example/r", "signers": ["k"] } });
         let resources = vec![one("Source", source)];
         run(&mut store, Command::Apply { resources, at: 3 }).unwrap();
+
+        // A revision that has one (from an import: no other way) is not gone back to before the mark.
+        let resources = vec![one("Source", json!({ "git": { "url": "https://git.example/r" } }))];
+        run(&mut store, Command::Apply { resources, at: 4 }).unwrap();
+        let mut json = serde_json::to_value(&store).unwrap();
+        assert_eq!(json.as_object_mut().unwrap().remove("fields"), Some(json!(true)));
+        let mut older: Store = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(crate::format_of(&older), 10);
+        let back = |to| Command::Rollback {
+            key: "Source/default/n".into(),
+            to,
+            at: 5,
+        };
+        let said = run(&mut older, back(1)).unwrap_err().to_string();
+        assert!(said.contains("spec.git.signers can be used only after"), "{said}");
+        assert_eq!(serde_json::to_value(&older).unwrap(), json);
+        run(&mut store, back(1)).unwrap();
+    }
+
+    /// A mapping written as a list has no names to look for: it is refused before the log in every format,
+    /// and the lists a kind has are not. What an older build logged reads as that build read it.
+    #[test]
+    fn a_mapping_written_as_a_list_is_refused_before_the_log() {
+        let mut store = Store::default();
+        run(&mut store, Command::MarkDrain).unwrap();
+        let game = |last: Value| {
+            let mut spec = json!(["g.example.com", "v1", "G", null, { "type": "object" }]);
+            spec.as_array_mut()
+                .unwrap()
+                .extend(last.as_array().unwrap().iter().cloned());
+            one("KindDefinition", spec)
+        };
+        let url = "https://git.example/r";
+        let columns = json!([{ "name": "A", "path": "spec.a" }]);
+        let nested = json!({
+            "group": "g.example.com", "version": "v1", "kind": "G", "schema": { "type": "object" },
+            "columns": [["A", "spec.a"]],
+        });
+        for _ in 0..2 {
+            for (resource, at) in [
+                (one("Source", json!({ "git": [url, null, null] })), "spec.git is"),
+                (one("Source", json!({ "git": [url, null, null, ["k"]] })), "spec.git is"),
+                (
+                    one("Source", json!([{ "url": url }, null, null, null, null, null, null])),
+                    "spec is",
+                ),
+                (game(json!([columns, null, null])), "spec is"),
+                (one("KindDefinition", nested.clone()), "spec.columns[0] is"),
+            ] {
+                let said = understood(&store, &[resource]).unwrap_err();
+                assert!(said.contains(at) && said.contains("by name, not as a list"), "{said}");
+            }
+            // (An older member passes over the text, where this one wants a list: not left to the store.)
+            let text = one("Source", json!({ "git": [url, null, null, "k"] }));
+            assert!(understood(&store, &[text]).is_err());
+            run(&mut store, Command::MarkFields).unwrap();
+        }
+        let git = json!({ "url": url, "verifySignedCommits": true, "signers": ["k"] });
+        understood(&store, &[one("Source", json!({ "git": git }))]).unwrap();
+
+        // (Applied, as from a log: the shorter list has no signers, and columns are columns.)
+        let resources = vec![
+            one("Source", json!({ "git": [url, null, null] })),
+            game(json!([columns, null, null])),
+        ];
+        run(&mut store, Command::Apply { resources, at: 2 }).unwrap();
+        assert_eq!(
+            store.get("Source/default/n").unwrap().spec,
+            json!({ "git": { "url": url } })
+        );
+        let game = &store.get("KindDefinition/n").unwrap().spec;
+        assert_eq!(
+            (&game["columns"], game.get("statusSchema"), game.get("versions")),
+            (&columns, None, None)
+        );
+    }
+
+    /// Every field under a kind's `spec` is one the last released format had (`fixtures/fields-10.txt`:
+    /// written from its schema and not changed since) or has a row here for that kind. So a field that is
+    /// added without one, or for a kind its row leaves out, is noticed.
+    #[test]
+    fn a_field_the_released_build_does_not_know_has_a_row() {
+        let released = include_str!("../fixtures/fields-10.txt");
+        let released: std::collections::BTreeSet<&str> = released.lines().collect();
+        let mut without = Vec::new();
+        for kind in kith_api::KINDS {
+            let schema = kind.schema();
+            let mut all = std::collections::BTreeSet::new();
+            walk(&schema["properties"]["spec"], &schema, "", &mut Vec::new(), &mut all);
+            assert!(!all.is_empty() || !released.iter().any(|line| line.starts_with(&format!("{} ", kind.kind))));
+            for at in all {
+                let row = NEW
+                    .iter()
+                    .filter(|field| field.kinds.contains(&kind.kind))
+                    .any(|field| {
+                        let below = at.strip_prefix(field.at);
+                        below.is_some_and(|below| below.is_empty() || below.starts_with(['.', '[']))
+                    });
+                let line = format!("{} {at}", kind.kind);
+                match (released.contains(line.as_str()), row) {
+                    (false, false) => without.push(line),
+                    (true, true) => panic!("{line} was there before: a row would refuse what older members take"),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            without.is_empty(),
+            "new, and without a row in fields::NEW: {without:#?}"
+        );
+    }
+
+    /// Every field under `here`, `at` being where that is, as a row says it.
+    fn walk<'a>(
+        here: &'a Value,
+        whole: &'a Value,
+        at: &str,
+        within: &mut Vec<&'a str>,
+        all: &mut std::collections::BTreeSet<String>,
+    ) {
+        if let Some(to) = here["$ref"].as_str()
+            && !within.contains(&to)
+        {
+            within.push(to);
+            walk(
+                whole.pointer(to.trim_start_matches('#')).unwrap(),
+                whole,
+                at,
+                within,
+                all,
+            );
+            within.pop();
+        }
+        for among in ["anyOf", "oneOf", "allOf"] {
+            for other in here[among].as_array().into_iter().flatten() {
+                walk(other, whole, at, within, all);
+            }
+        }
+        for (name, below) in here["properties"].as_object().into_iter().flatten() {
+            let at = [at, name]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(".");
+            all.insert(at.clone());
+            walk(below, whole, &at, within, all);
+        }
+        for items in ["items", "additionalProperties"] {
+            if here[items].is_object() {
+                walk(&here[items], whole, &format!("{at}[]"), within, all);
+            }
+        }
     }
 
     /// A row that names no field of its kind would hold nothing back.
