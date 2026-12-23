@@ -17,6 +17,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 /// One kithd, an Identity that may do everything, and a kubeconfig that is that Identity.
@@ -90,6 +92,7 @@ impl Cluster {
             .args(["--listen", &format!("127.0.0.1:{port}"), "--registry-port", "0"])
             // (A silent port-forward stream, and a session with none, end after this long: a debug build of kithd reads it, so a test need not wait minutes.)
             .env("KITHD_PORTFORWARD_IDLE_MS", "10000")
+            .envs(memory::own(&dir))
             .envs(host.then_some(("KITHD_PORTFORWARD_HOST", "1")))
             .stdin(Stdio::null())
             .spawn()

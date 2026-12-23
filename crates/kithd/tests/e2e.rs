@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
+#[path = "common/memory.rs"]
+mod memory;
 use common::unique;
 
 struct Daemon {
@@ -70,6 +72,7 @@ impl Daemon {
             })
             .args(["--socket", "kithd.sock"])
             .args(args)
+            .envs(memory::own(dir))
             .stdin(Stdio::null())
             .spawn()
             .unwrap()
@@ -170,6 +173,7 @@ fn a_second_signal_ends_a_stopping_kithd() {
     let mut kithd = Command::new(env!("CARGO_BIN_EXE_kithd"))
         .current_dir(&dir)
         .args(["--state", "state", "--registry-port", "0", "--socket", "kithd.sock"])
+        .envs(memory::own(&dir))
         .stdin(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -3292,6 +3296,7 @@ fn claim_makes_the_first_admin_over_tls() {
             .current_dir(&dir)
             .args(["--state", "state", "--name", "alpha", "--listen", &listen, "--claim"])
             .args(["--socket", "kithd.sock"])
+            .envs(memory::own(&dir))
             .stdin(Stdio::null())
             .stderr(std::fs::File::create(dir.join(said)).unwrap())
             .spawn()
@@ -3632,7 +3637,7 @@ spec:
     assert!(why.contains("is the Image of namespace `default`"), "{why}");
 
     if fixed.is_none() {
-        return eprintln!("the image was not run: no static program (sh ci/musl.sh, or KITH_E2E_STATIC)");
+        return eprintln!("skipped: the image was not run: no static program (sh ci/musl.sh, or KITH_E2E_STATIC)");
     }
     let run_name = unique("run");
     daemon.apply(&format!(
