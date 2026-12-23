@@ -297,7 +297,7 @@ impl Replica {
 /// Where the replicas' directories are: the state directory, or this machine's memory.
 fn base(state: &Path, memory: bool) -> Result<PathBuf, String> {
     match memory {
-        true => crate::files::memory(),
+        true => crate::memory::made(state),
         false => Ok(state.to_path_buf()),
     }
 }
@@ -453,7 +453,7 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             Ok((Said::Path(made), Vec::new()))
         }
         More::ReplicasKeep { replicas } => {
-            let memory = crate::files::memory_dir();
+            let memory = crate::memory::held(&state);
             let bases: Vec<&Path> = [Some(state.as_path()), memory.as_deref()]
                 .into_iter()
                 .flatten()
@@ -463,7 +463,8 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         }
         More::RemoveGone => {
             let _walking = rest.walking.read();
-            let bases = [Some(state), crate::files::memory_dir()];
+            let memory = crate::memory::held(&state);
+            let bases = [Some(state), memory];
             // (What a stop leaves is for the next kithd.)
             let failed = bases.iter().flatten().fold(false, |failed, base| {
                 crate::files::remove_gone(base, &|| rest.stopping.load(Ordering::Relaxed)) | failed

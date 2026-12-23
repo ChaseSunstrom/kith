@@ -40,7 +40,8 @@
 //!   pod put FILE TEXT          after three seconds, write TEXT to FILE
 //!   pod link TARGET PATH       make PATH a link to TARGET, and say how it went
 //!   pod tick [N]               say which process it is and when it started, then `tick N`
-//!                              each second, for as long as it runs (or N times, then end)
+//!                              each second, for as long as it runs (or N times, then end);
+//!                              and `held TEXT` when what is in the file /held/word changes
 //!   pod net                    run on a node: its global IPv6 addresses (SLAAC), its cards
 //!                              ("link: NAME"), its default routes ("default: IFACE GATEWAY") and
 //!                              the name servers in /run/resolv.conf, a line each
@@ -910,8 +911,15 @@ fn main() {
             println!("tick: blocked {blocked}");
             println!("tick: ignored {}", INHERITED_SIGIGN.get().map_or("?", |s| s.as_str()));
             let last: u64 = times.first().map_or(u64::MAX, |n| n.parse().expect("N"));
+            let mut held = String::new();
             for n in 1..=last {
                 println!("tick {n}");
+                if let Ok(now) = std::fs::read_to_string("/held/word")
+                    && now != held
+                {
+                    println!("held {now}");
+                    held = now;
+                }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }

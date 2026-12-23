@@ -3558,7 +3558,7 @@ fn namespace_blob_quota_checked_in_order_credits_existing_content_and_releases_o
 }
 
 /// The root socket finding of the kith audit (K-06): root's socket is `/run/kith/kithd.sock` whatever its environment says, as kithd's own
-/// `memory_dir` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
+/// `memory` has it: a root login session has `XDG_RUNTIME_DIR` and the service has none, and both must
 /// agree. Not root: `KITH_SOCKET`, then the runtime directory, then `/run` when there is no runtime directory.
 #[test]
 fn default_socket_is_roots_run_socket_whatever_the_runtime_directory() {

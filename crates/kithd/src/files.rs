@@ -15,45 +15,15 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Under which every replica's directory is, in `state` and in [`memory`].
+/// Under which every replica's directory is, in `state` and in memory ([`crate::memory`]).
 pub(crate) const REPLICAS: &str = "replicas";
 /// The link the files of a mounted map are read through: renamed over, so they change at once.
 const DATA: &str = "..data";
 
-/// A directory of this machine's memory for kithd, or why there is none: `/run/kith` where
-/// kithd is root, the user's runtime directory where it is not. Not taken on its word: it
-/// is asked what file system it is, and a Secret is not written to one with a disk under it.
-pub fn memory() -> Result<PathBuf, String> {
-    let dir = memory_dir().ok_or("no directory in memory here (XDG_RUNTIME_DIR is not set)")?;
-    if crate::split::serving() {
-        return Ok(dir);
-    }
-    in_memory(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir)
-}
-
-/// Where [`memory`] is, made or not.
-pub fn memory_dir() -> Option<PathBuf> {
-    let base = match crate::split::root() {
-        true => Some(PathBuf::from("/run")),
-        false => std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-    };
-    Some(base?.join("kith"))
-}
-
-fn in_memory(dir: &Path) -> io::Result<()> {
-    use nix::sys::statfs::{FsType, TMPFS_MAGIC, statfs};
-    // (What a system that runs from its initramfs has `/run` on, where it has no tmpfs.)
-    const RAMFS_MAGIC: FsType = FsType(0x8584_58f6);
-    std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, PermissionsExt::from_mode(0o700))?;
-    let kind = statfs(dir)?.filesystem_type();
-    match kind == TMPFS_MAGIC || kind == RAMFS_MAGIC {
-        true => Ok(()),
-        false => Err(io::Error::other(
-            "not in memory: a Secret's files are not written to a disk",
-        )),
-    }
+/// The serving part's word for the directory in memory: by the state directory it was told, which is the
+/// root part's own.
+fn told_memory() -> Option<PathBuf> {
+    crate::memory::dir(&crate::split::told()?.state)
 }
 
 /// The directory of the replica `replica` (its pod's id) under `base`, kithd's alone.
@@ -78,7 +48,7 @@ pub fn scratch(base: &Path, replica: &str, name: &str, private: bool) -> io::Res
         let ask = More::Scratch {
             replica: replica.into(),
             name: name.into(),
-            memory: Some(base) == memory_dir().as_deref(),
+            memory: Some(base) == told_memory().as_deref(),
             private,
         };
         return more::path(ask).map_err(io::Error::other);
@@ -180,7 +150,7 @@ fn replica_of(dir: &Path) -> io::Result<Replica> {
         let rest = dir.strip_prefix(base.join(REPLICAS)).ok()?;
         Some(rest.iter().map(|part| part.to_string_lossy().into_owned()).collect())
     };
-    let memory = memory_dir().and_then(|memory| of(&memory));
+    let memory = told_memory().and_then(|memory| of(&memory));
     let state = crate::split::told().and_then(|told| of(&told.state));
     match (memory.is_some(), memory.or(state).as_deref()) {
         (memory, Some([replica, files, container, name])) if files == "files" => Ok(Replica {
@@ -295,7 +265,7 @@ pub fn sweep(bases: &[&Path], keep: &BTreeSet<String>) {
 pub fn remove_gone(base: &Path, halted: &dyn Fn() -> bool) -> bool {
     if crate::split::serving() {
         // (Both bases at once, asked with the first.)
-        if Some(base) == memory_dir().as_deref() || halted() {
+        if Some(base) == told_memory().as_deref() || halted() {
             return false;
         }
         let failed = more::yes(More::RemoveGone).unwrap_or_else(|e| {
@@ -542,22 +512,5 @@ mod tests {
             !base.join(REPLICAS).join("w_default_web_0").exists()
                 && base.join(REPLICAS).join("w_default_web_1").exists()
         );
-    }
-
-    /// A Secret's files are written where the kernel says there is no disk, or not at all.
-    #[test]
-    fn a_directory_on_a_disk_is_not_memory() {
-        // (Where this was built: a disk, unless someone builds in memory.)
-        let disk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/kith-not-memory");
-        let kind = |dir: &Path| nix::sys::statfs::statfs(dir).map(|fs| fs.filesystem_type());
-        std::fs::create_dir_all(&disk).unwrap();
-        if kind(&disk).unwrap() != nix::sys::statfs::TMPFS_MAGIC {
-            let refused = in_memory(&disk).unwrap_err().to_string();
-            assert!(refused.starts_with("not in memory"), "{refused}");
-        }
-        let Ok(dir) = memory() else {
-            return eprintln!("no directory in memory on this machine: not checked here");
-        };
-        assert!(in_memory(&dir).is_ok());
     }
 }

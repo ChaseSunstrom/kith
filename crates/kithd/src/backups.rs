@@ -1473,8 +1473,9 @@ fn pieces_kept(store: &Store, state: &Path, me: &str) -> std::collections::BTree
     store.list(Some("Backup")).filter_map(path).collect()
 }
 
-/// One backup of `job`: what `status.backups` says of it.
-async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value, Refused> {
+/// One backup of `job`: what `status.backups` says of it. (Where a look at the whole copy it leans on
+/// found its bytes under another tag, that is noted in the job's entry of it.)
+async fn make(shared: &Shared, state: &Path, job: &mut Job, at: u64) -> Result<Value, Refused> {
     // (Before the volume is read: a Secret that is not there fails at once, every time.)
     let bucket = job
         .spec
@@ -1500,15 +1501,24 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     // (What changed is worth nothing without the whole copy, and a bucket's own rules may have
     // taken that away: it is looked for before anything is made against it.)
     let mut why_whole = None;
-    if let (Some((at, whole)), Some(_)) = (whole, &known)
-        && let Err(why) = is_there(shared, &job.namespace, bucket.as_ref(), whole, false).await
-    {
-        let why = format!(
-            "made whole, as the last whole copy (made at {at}) cannot be relied on: {}",
-            why.why
-        );
-        eprintln!("kithd: backup {}: {why}", job.key);
-        (known, why_whole) = (None, Some(why));
+    if let (Some((at, whole)), Some(_)) = (whole, &known) {
+        match is_there(shared, &job.namespace, bucket.as_ref(), whole, false).await {
+            Ok(None) => {}
+            Ok(Some(tag)) => {
+                let its = job.backups.iter_mut().find(|entry| entry["at"].as_u64() == Some(at));
+                if let Some(entry) = its {
+                    entry["tag"] = tag.into();
+                }
+            }
+            Err(why) => {
+                let why = format!(
+                    "made whole, as the last whole copy (made at {at}) cannot be relied on: {}",
+                    why.why
+                );
+                eprintln!("kithd: backup {}: {why}", job.key);
+                (known, why_whole) = (None, Some(why));
+            }
+        }
     }
     let archived = tokio::task::spawn_blocking(move || {
         let since = incremental.then_some(known);
@@ -1689,8 +1699,8 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             settle(&state, &lists);
         }
         checked = now;
-        let work = parallel(jobs.into_iter().map(|job| async {
-            let made = make(&shared, &state, &job, now).await;
+        let work = parallel(jobs.into_iter().map(|mut job| async {
+            let made = make(&shared, &state, &mut job, now).await;
             (job, made)
         }));
         futures_util::pin_mut!(work);
@@ -2087,9 +2097,14 @@ mod tests {
         assert_eq!(plain.path(54), "restore?at=54");
     }
 
+    /// Had by each test that restores, and by the one that counts how many run at a time: [`BUSY`] is the
+    /// whole process's, so a restore in another test holds back what that one counts.
+    static RESTORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn backups_due_together_run_three_at_a_time_and_stop_for_a_restore() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _alone = RESTORES.lock().await;
         let running = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let work = parallel((0..7).map(|_| async {
@@ -3518,6 +3533,7 @@ mod tests {
     /// changed (whole again), each listed in the status, and each restored from what the store lists.
     #[tokio::test]
     async fn an_incremental_encrypted_backup_is_made_listed_and_restored() {
+        let _alone = RESTORES.lock().await;
         let (shared, _dir) = crate::blobs::shared_with_blobs("backup-incremental", &[]).await;
         shared.write_at(Command::MarkFields).await.unwrap();
         let state = shared.logs.parent().unwrap().to_path_buf();
@@ -3566,9 +3582,9 @@ mod tests {
                 let held = shared.store.lock().unwrap();
                 due_after(&held.store, &me, 0, at)
             };
-            let job = jobs.pop().expect("one is due");
+            let mut job = jobs.pop().expect("one is due");
             assert!(jobs.is_empty());
-            let new = make(&shared, &state, &job, at).await.unwrap();
+            let new = make(&shared, &state, &mut job, at).await.unwrap();
             let (there, _) = restorable(&shared.store.lock().unwrap().store, "default", job.backups.clone());
             let (kept, gone) = kept(there, new, job.spec.keep.unwrap() as usize);
             let fields = made_fields(kept, false).as_object().unwrap().clone();
@@ -3740,6 +3756,7 @@ mod tests {
     /// open as well.
     #[tokio::test]
     async fn an_incremental_backup_in_a_bucket_leans_on_a_whole_copy_that_is_there() {
+        let _alone = RESTORES.lock().await;
         for name in ["examplebucket", "untagged"] {
             let (bucket, objects) = fake_s3().await;
             let (shared, _dir) = crate::blobs::shared_with_blobs(&format!("backup-{name}"), &[]).await;
@@ -3786,10 +3803,10 @@ mod tests {
             let day = 86_400;
             let round = async |at: u64| {
                 std::fs::write(files.held().join("note"), at.to_string()).unwrap();
-                let job = due_after(&shared.store.lock().unwrap().store, &me, 0, at)
+                let mut job = due_after(&shared.store.lock().unwrap().store, &me, 0, at)
                     .pop()
                     .expect("one is due");
-                let new = make(&shared, &state, &job, at).await.unwrap();
+                let new = make(&shared, &state, &mut job, at).await.unwrap();
                 let (kept, _) = kept(job.backups.clone(), new.clone(), 9);
                 let statuses = vec![(key.to_string(), made_fields(kept, false).as_object().unwrap().clone())];
                 shared.submit(Command::Patch { statuses }).await.unwrap();
@@ -3898,8 +3915,8 @@ mod tests {
             {
                 let at = (9 + 2 * n as u64) * day;
                 objects.lock().unwrap().insert(how.into(), Vec::new());
-                let job = due_at(at).expect("one is due");
-                let lost = make(&shared, &state, &job, at).await.err().unwrap();
+                let mut job = due_at(at).expect("one is due");
+                let lost = make(&shared, &state, &mut job, at).await.err().unwrap();
                 assert!(lost.why.contains("was sent, and is not in the bucket"), "{}", lost.why);
                 objects.lock().unwrap().remove(how);
                 assert!(
@@ -3931,14 +3948,31 @@ mod tests {
                 // tried again soon, not a day later.
                 let there: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
                 objects.lock().unwrap().insert("busy".into(), Vec::new());
-                let job = due_at(22 * day).expect("one is due");
-                let busy = make(&shared, &state, &job, 22 * day).await.err().unwrap();
+                let mut job = due_at(22 * day).expect("one is due");
+                let busy = make(&shared, &state, &mut job, 22 * day).await.err().unwrap();
                 assert!(busy.why.contains("503") && !busy.oversize, "{}", busy.why);
                 objects.lock().unwrap().remove("busy");
                 assert!(
                     there.iter().eq(objects.lock().unwrap().keys()),
                     "something was left behind"
                 );
+                // The bucket gives the same bytes another tag later: they are read once, and the tag is noted
+                // with the whole copy, which would else be read before each one that leans on it.
+                objects.lock().unwrap().remove("retags");
+                assert_eq!(made_since(&round(23 * day).await), Some(20 * day));
+                let status = shared
+                    .store
+                    .lock()
+                    .unwrap()
+                    .store
+                    .get(key)
+                    .unwrap()
+                    .status
+                    .clone()
+                    .unwrap();
+                let listed = status["backups"].as_array().unwrap();
+                let whole = listed.iter().find(|entry| entry["at"] == 20 * day).unwrap();
+                assert!(!whole["tag"].as_str().unwrap().contains("another-"), "{whole}");
             }
         }
     }

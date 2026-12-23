@@ -335,7 +335,8 @@ fn give(shared: &Shared, pod: &Path, unit: &str) -> std::io::Result<PathBuf> {
 /// pod has no young certificate. Why not, if none could be made (the container is then not
 /// started).
 pub async fn files(shared: &Shared, pod: &str, unit: &str, identity: &str) -> Result<PathBuf, String> {
-    let dir = crate::files::of(&crate::files::memory()?, pod).map_err(|e| e.to_string())?;
+    let state = shared.logs.parent().ok_or("kithd has no state directory")?;
+    let dir = crate::files::of(&crate::memory::made(state)?, pod).map_err(|e| e.to_string())?;
     let workload = workload_of(pod).ok_or(format!("{pod} is no Workload's pod"))?;
     if !fresh(&dir, identity) {
         let made = make(shared, &dir, workload).await;
@@ -361,7 +362,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             _ = tokio::time::sleep(ROUND) => {}
             _ = stopping.changed() => return,
         }
-        let Some(memory) = crate::files::memory_dir() else {
+        let Some(memory) = shared.logs.parent().and_then(crate::memory::held) else {
             continue;
         };
         let pods = std::fs::read_dir(memory.join(crate::files::REPLICAS))

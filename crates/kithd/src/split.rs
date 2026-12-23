@@ -1096,6 +1096,8 @@ pub fn start(start: Start) -> Result<Running, String> {
 pub enum Over {
     /// As it was told to, or by its own decision with nothing wrong.
     Well,
+    /// Told to stop, it was killed or fell before it had: what it did not stop runs on.
+    Cut(String),
     /// Any other way, in words.
     Failed(String),
 }
@@ -1247,9 +1249,11 @@ pub fn attend(
 
 /// What an end of the serving part is. Told to stop, it is over however it went.
 fn over(asked: bool, status: &std::process::ExitStatus) -> Over {
-    match asked || status.success() {
-        true => Over::Well,
-        false => Over::Failed(format!("the serving part ended ({status})")),
+    let said = || format!("the serving part ended ({status})");
+    match (status.success(), asked) {
+        (true, _) => Over::Well,
+        (false, true) => Over::Cut(said()),
+        (false, false) => Over::Failed(said()),
     }
 }
 
@@ -2448,7 +2452,11 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         let status = std::process::ExitStatus::from_raw;
         assert_eq!(over(false, &status(0)), Over::Well);
-        assert_eq!(over(true, &status(9)), Over::Well);
+        assert_eq!(over(true, &status(0)), Over::Well);
+        // (It had to be killed, or fell: kithd ends as it was told, and what the part did not stop runs on.)
+        for cut in [9, 1 << 8] {
+            assert!(matches!(over(true, &status(cut)), Over::Cut(_)), "{cut}");
+        }
         for failed in [9, 1 << 8] {
             assert!(matches!(over(false, &status(failed)), Over::Failed(_)), "{failed}");
         }

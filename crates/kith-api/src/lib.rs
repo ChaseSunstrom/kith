@@ -406,7 +406,7 @@ pub fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
 
 /// Where kithd listens and `kith` connects: `$KITH_SOCKET`, else `/run/kith/kithd.sock` for root, else
 /// `$XDG_RUNTIME_DIR/kith/kithd.sock`. `root` is whether the process runs as uid 0: the caller says so
-/// (this crate has no uid of its own), and it is the same test kithd's `memory_dir` makes.
+/// (this crate has no uid of its own), and it is the same test kithd's `memory` makes.
 pub fn default_socket(root: bool) -> Option<std::path::PathBuf> {
     let var = |name: &str| std::env::var_os(name);
     socket_choice(

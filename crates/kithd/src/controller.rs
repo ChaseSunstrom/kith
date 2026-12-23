@@ -2840,7 +2840,7 @@ impl Controller {
             .values()
             .flat_map(|slot| [pod_of(&slot.owner, slot.replica), storage_pod(slot)])
             .chain(held_pods.iter().cloned());
-        let memory = crate::files::memory_dir();
+        let memory = crate::memory::held(&state);
         let bases: Vec<&Path> = [Some(state.as_path()), memory.as_deref()]
             .into_iter()
             .flatten()
@@ -4126,7 +4126,7 @@ fn files_of(shared: &Shared, namespace: &str, unit: &Run) -> Result<Vec<Files>, 
 /// Secret, on the state disk for a ConfigMap, under its replica's directory either way.
 fn files_dir(state: &Path, id: &str, slot: &Slot, files: &Files) -> Result<PathBuf, String> {
     let base = match files.secret {
-        true => crate::files::memory()?,
+        true => crate::memory::made(state)?,
         false => state.to_path_buf(),
     };
     let replica = crate::files::of(&base, &pod_of(&slot.owner, slot.replica)).map_err(|e| e.to_string())?;
@@ -4505,7 +4505,7 @@ async fn prepare(
                 }
             } else if let Some(name) = &mount.scratch {
                 let base = match mount.memory {
-                    Some(true) => crate::files::memory()?,
+                    Some(true) => crate::memory::made(state)?,
                     _ => state.to_path_buf(),
                 };
                 let private = mount.private == Some(true);
@@ -6322,6 +6322,59 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         mount_input(&root, &sys, id, &mut slot, &mut beside).unwrap();
         assert_eq!(beside.mounts.len(), 1, "preserve an explicit database");
         assert!(slot.input_db.is_none());
+    }
+
+    /// Two kithds of one user, each of a cluster of its own with a Workload of the same name (T-1842): a
+    /// Secret's files are never those of the other's, and what one of them has no use for it does not
+    /// take from under the other's container.
+    #[test]
+    fn two_kithds_of_one_user_never_share_a_secrets_files() {
+        let (one, other) = (
+            crate::scratch::Scratch::new("memory-one"),
+            crate::scratch::Scratch::new("memory-other"),
+        );
+        /// Takes back what the test made in this machine's memory, however it ends.
+        struct Ends<'a>(&'a Path);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                crate::memory::end(self.0);
+            }
+        }
+        let _ends = (Ends(&one), Ends(&other));
+        let (id, slot) = (
+            "kith-w_default_t1842_0_web",
+            slot_of("Workload/default/t1842", &[], "web"),
+        );
+        let secret = |value: &str| Files {
+            mount: 0,
+            secret: true,
+            data: [("key".to_string(), value.to_string())].into(),
+            mode: 0o444,
+        };
+        let (mine, theirs) = (secret("mine"), secret("theirs"));
+        let Ok(dir) = files_dir(&one, id, &slot, &mine) else {
+            return eprintln!("no directory in memory on this machine: not checked here");
+        };
+        write_files(&one, id, &slot, std::slice::from_ref(&mine)).unwrap();
+        write_files(&other, id, &slot, std::slice::from_ref(&theirs)).unwrap();
+        let read = |state: &Path, files: &Files| {
+            std::fs::read_to_string(files_dir(state, id, &slot, files).unwrap().join("key")).unwrap()
+        };
+        assert_eq!(std::fs::read_to_string(dir.join("key")).unwrap(), "mine");
+        assert_eq!(
+            (read(&one, &mine), read(&other, &theirs)),
+            ("mine".into(), "theirs".into())
+        );
+        // The other has nothing running any more, and clears up: its own.
+        let base = files_dir(&other, id, &slot, &theirs).unwrap();
+        let base = base
+            .ancestors()
+            .find(|at| at.ends_with("replicas"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        crate::files::sweep(&[base], &BTreeSet::new());
+        assert_eq!(std::fs::read_to_string(dir.join("key")).unwrap(), "mine");
     }
 
     /// The database follows the input devices a unit has as they are plugged and taken: a device

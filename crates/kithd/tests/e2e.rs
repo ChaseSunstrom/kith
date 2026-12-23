@@ -19,6 +19,8 @@ struct Daemon {
     dir: PathBuf,
     args: &'static [&'static str],
     kith: PathBuf,
+    /// Its XDG_RUNTIME_DIR, where it is not this process's.
+    runtime: Option<PathBuf>,
 }
 
 impl Daemon {
@@ -27,6 +29,10 @@ impl Daemon {
     }
 
     fn start_with(name: &str, args: &'static [&'static str]) -> Daemon {
+        Daemon::start_in(name, args, None)
+    }
+
+    fn start_in(name: &str, args: &'static [&'static str], runtime: Option<&Path>) -> Daemon {
         // `kith` is another package's binary: cargo only builds it when asked.
         let built = Command::new(env!("CARGO"))
             // (With `remote`: a context test calls kithd's TLS port with it; it is the same kith otherwise.)
@@ -39,10 +45,11 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut daemon = Daemon {
-            child: Daemon::spawn(&dir, args),
+            child: Daemon::spawn(&dir, args, runtime),
             dir,
             args,
             kith: kithd.with_file_name("kith"),
+            runtime: runtime.map(Path::to_path_buf),
         };
         // Fail at once if kithd exited (a socket path it could not bind, say), not after the wait.
         wait_for("kithd to serve", || {
@@ -57,8 +64,9 @@ impl Daemon {
         daemon
     }
 
-    fn spawn(dir: &Path, args: &[&str]) -> Child {
+    fn spawn(dir: &Path, args: &[&str], runtime: Option<&Path>) -> Child {
         Command::new(env!("CARGO_BIN_EXE_kithd"))
+            .envs(runtime.map(|dir| ("XDG_RUNTIME_DIR", dir)))
             // A relative state directory has to work too.
             .current_dir(dir)
             .args(["--state", "state"])
@@ -78,7 +86,7 @@ impl Daemon {
     /// Stop it and start it again on the same state.
     fn restart(&mut self) {
         self.stop();
-        self.child = Daemon::spawn(&self.dir, self.args);
+        self.child = Daemon::spawn(&self.dir, self.args, self.runtime.as_deref());
         wait_for("kithd to serve again", || self.dir.join("kithd.sock").exists());
     }
 
@@ -593,6 +601,7 @@ fn readme_first_run_is_what_happens() {
                         .spawn()
                         .unwrap();
                     daemon = Some(Daemon {
+                        runtime: None,
                         child,
                         dir: dir.clone(),
                         args: &[],
@@ -3285,6 +3294,7 @@ fn claim_makes_the_first_admin_over_tls() {
             .unwrap()
     };
     let mut daemon = Daemon {
+        runtime: None,
         child: spawn("said"),
         dir: dir.clone(),
         args: &[],
@@ -3694,4 +3704,78 @@ fn a_template_that_grows_past_its_limits_is_refused() {
         .unwrap_or_default()
         .to_string();
     assert!(said.contains("more memory"), "{said}");
+}
+
+/// Two kithds of one user, each of a cluster of its own, with a Workload and a Secret of the same names
+/// (T-1842): each container reads its own cluster's Secret, whatever the other kithd does: it starts, sweeps,
+/// is stopped, is killed and starts again. Once both are stopped, nothing of either is in memory.
+#[test]
+fn two_kithds_of_one_user_keep_their_secrets_apart() {
+    if std::env::var_os("KITH_E2E").is_none() {
+        eprintln!("skipped: set KITH_E2E=1 (needs network and a delegated cgroup)");
+        return;
+    }
+    /// A runtime directory in memory for these two alone.
+    struct Runtime(PathBuf);
+    impl Drop for Runtime {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let within = std::env::var_os("XDG_RUNTIME_DIR").map_or("/dev/shm".into(), PathBuf::from);
+    let runtime = Runtime(within.join(format!("kith-e2e-{}", std::process::id())));
+    std::fs::create_dir(&runtime.0).unwrap();
+    let image = std::env::var("KITH_E2E_IMAGE").unwrap_or("mirror.gcr.io/library/busybox:1.36".into());
+    let start = |name: &str| {
+        let daemon = Daemon::start_in(name, &[], Some(&runtime.0));
+        // (A fixture Secret: nothing of it is secret.)
+        daemon.apply(&format!(
+            "apiVersion: kith.dev/v1
+kind: Secret
+metadata: {{ name: word }} # pragma: allowlist secret
+spec: {{ data: {{ word: of-{name} }} }}
+---
+apiVersion: kith.dev/v1
+kind: Workload
+metadata: {{ name: web }}
+spec:
+  template:
+    containers:
+      - name: main
+        image: {image}
+        command: [sh, -c, 'while true; do echo \"$(cat /held/word 2>&1)\"; sleep 0.2; done']
+        volumeMounts: [{{ secret: word, path: /held }}]
+"
+        ));
+        daemon
+    };
+    let log = |daemon: &Daemon| daemon.log("w_default_web_0_main");
+    // (Its container says this many more lines, each its own word and nothing else.)
+    let reads = |daemon: &Daemon, word: &str| {
+        let was = log(daemon).lines().count();
+        wait_for("the container to read its Secret on", || {
+            log(daemon).lines().count() > was + 15
+        });
+        let said = log(daemon);
+        let odd: Vec<&str> = said.lines().filter(|line| *line != word).collect();
+        assert!(odd.is_empty(), "{word}: {odd:?}");
+    };
+    let mut one = start("two-one");
+    reads(&one, "of-two-one");
+    let mut other = start("two-other");
+    reads(&other, "of-two-other");
+    reads(&one, "of-two-one");
+    other.stop();
+    reads(&one, "of-two-one");
+    let folders = || std::fs::read_dir(runtime.0.join("kith/of")).map_or(0, Iterator::count);
+    assert_eq!(folders(), 1, "the one that was stopped left something");
+    // Killed, and started again on what it left.
+    one.child.kill().unwrap();
+    one.child.wait().unwrap();
+    assert_eq!(folders(), 1);
+    one.child = Daemon::spawn(&one.dir, one.args, one.runtime.as_deref());
+    reads(&one, "of-two-one");
+    assert_eq!(folders(), 1);
+    one.stop();
+    assert_eq!(folders(), 0, "nothing stays in memory");
 }

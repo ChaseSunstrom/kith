@@ -108,6 +108,47 @@ fn a_confined_peers_unit_is_made_from_what_the_root_part_has_and_not_from_what_i
     assert!(socket::own_grounds(&state, false, &mut says("4100"), &mut as_user(Some(5)), &[]).is_ok());
 }
 
+/// With hostPaths on an admin's path may have links on the way, which a container may have put there: none
+/// leads to what any kithd on the machine has in memory, this one's or another's.
+#[test]
+fn a_link_to_another_kithds_folder_in_memory_is_no_mount_of_a_unit() {
+    let (_, state) = book("confined-links");
+    let state = state.canonicalize().unwrap();
+    stored(&state, DIGEST);
+    let (_, other) = book("confined-links-other");
+    let Ok(theirs) = crate::memory::made(&other) else {
+        eprintln!("skipped: no directory in memory here");
+        return;
+    };
+    std::fs::write(theirs.join("key"), "theirs").unwrap();
+    let kith = theirs.parent().unwrap().parent().unwrap();
+    let (_, shared) = book("confined-links-shared");
+    let ask = |host: &Path| {
+        let mut unit = Unit {
+            mounts: vec![mount(host, "/data")],
+            ..plain()
+        };
+        socket::own_grounds(&state, true, &mut lying(DIGEST), &mut unit, &[])
+    };
+    let mut said = Vec::new();
+    for (name, to) in [("folder", theirs.as_path()), ("all", kith)] {
+        let link = shared.join(name);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        said.push((name, ask(&link)));
+    }
+    said.push(("below", ask(&shared.join("folder/key"))));
+    // (A link elsewhere is an admin's, and so is a path that says itself where it is.)
+    let elsewhere = shared.join("elsewhere");
+    std::os::unix::fs::symlink("/etc", &elsewhere).unwrap();
+    let open = (ask(&elsewhere), ask(&theirs.canonicalize().unwrap()));
+    crate::memory::end(&other);
+    for (name, said) in said {
+        let why = said.expect_err(name);
+        assert!(why.contains("a link into"), "{name}: {why}");
+    }
+    assert_eq!(open, (Ok(()), Ok(())));
+}
+
 /// A file of the peer's own, open to write: what a unit's output goes to.
 fn written() -> File {
     more::carried(&"").unwrap()
@@ -856,6 +897,79 @@ fn the_files_of_a_replica_are_written_by_the_root_part_under_the_names_asked() {
         assert!(!state.join("replicas/w_a_b_0").exists() && state.join("replicas/w_a_b_1").exists());
     });
     assert!(book.crossed(Kind::More) > 0);
+}
+
+/// A Secret's files and scratch in memory, asked of the root part: in the folder of its own state directory
+/// (T-1842), of which it has the lock; none where another kithd has that; and cleared there as on the disk.
+#[test]
+fn what_is_in_memory_is_made_by_the_root_part_in_the_folder_it_has() {
+    let (book, state) = book("more-memory");
+    let state = state.canonicalize().unwrap();
+    /// Takes back what the test made in this machine's memory, however it ends.
+    struct Ends<'a>(&'a Path);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            crate::memory::end(self.0);
+        }
+    }
+    let _ends = Ends(&state);
+    if crate::memory::made(&state).is_err() {
+        return eprintln!("no directory in memory on this machine: not checked here");
+    }
+    let folder = crate::memory::dir(&state).unwrap();
+    let held = Held3::default();
+    let root = held.root(&book);
+    over_socket(&root, &confined(), |socket| {
+        let map = BTreeMap::from([("key".to_string(), "of this state".to_string())]);
+        let write = || {
+            let at = Replica {
+                replica: "w_a_b_0".into(),
+                container: "c".into(),
+                name: "0".into(),
+                memory: true,
+            };
+            told(
+                &socket,
+                More::Files { at, mode: 0o444 },
+                vec![more::carried(&map).unwrap()],
+            )
+        };
+        let Ok(Said::Path(dir)) = write() else {
+            panic!("not written")
+        };
+        assert_eq!(dir, folder.join("replicas/w_a_b_0/files/c/0"));
+        assert_eq!(std::fs::read_to_string(dir.join("key")).unwrap(), "of this state");
+        let scratch = More::Scratch {
+            replica: "w_a_b_0".into(),
+            name: "tmp".into(),
+            memory: true,
+            private: false,
+        };
+        let Ok(Said::Path(made)) = told(&socket, scratch, Vec::new()) else {
+            panic!("no scratch")
+        };
+        assert_eq!(made, folder.join("replicas/w_a_b_0/scratch/tmp"));
+        let none = More::ReplicasKeep {
+            replicas: Default::default(),
+        };
+        assert!(matches!(told(&socket, none, Vec::new()), Ok(Said::Yes(true))));
+        assert!(matches!(
+            told(&socket, More::RemoveGone, Vec::new()),
+            Ok(Said::Yes(false))
+        ));
+        assert!(!folder.join("replicas/w_a_b_0").exists());
+        // Another kithd has the folder of a state directory at this path: nothing is written into it.
+        crate::memory::end(&state);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let theirs = File::create(folder.join("lock")).unwrap();
+        theirs.try_lock().unwrap();
+        let why = write().unwrap_err();
+        assert!(why.contains("another kithd runs on this state directory"), "{why}");
+        assert!(!folder.join("replicas").exists());
+        drop(theirs);
+        assert!(write().is_ok());
+    });
 }
 
 #[test]

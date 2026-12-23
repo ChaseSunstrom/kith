@@ -574,7 +574,7 @@ fn check_mesh(request: &Request, told: &Option<MeshTold>) -> Result<(), String> 
 pub struct Ground {
     /// The state directory the serving part was started with.
     pub state: Option<PathBuf>,
-    /// The directory in memory for kithd (`files::memory_dir`).
+    /// The directory in memory for kithd (`memory::held`).
     pub memory: Option<PathBuf>,
     /// The device nodes the node's claims came to ([`Book::claim`]).
     pub devices: BTreeSet<PathBuf>,
@@ -1866,7 +1866,7 @@ impl<'a, H: Hands> Direct<'a, H> {
     fn ground(&self) -> Ground {
         Ground {
             state: self.book.state(),
-            memory: crate::files::memory_dir(),
+            memory: self.book.state().and_then(|state| crate::memory::held(&state)),
             devices: self
                 .book
                 .devices

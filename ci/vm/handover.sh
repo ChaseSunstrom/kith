@@ -33,12 +33,23 @@ EOF
                 done
             }
             booted() { grep -ac 'Kernel command line' "$work/n1.log"; }
+            # (With a Secret as a file, which is in kithd's memory and mounted from there: T-1842.)
+            word() { printf '{"apiVersion":"kith.dev/v1","kind":"Secret","metadata":{"name":"word"},"spec":{"data":{"word":"%s"}}}' "$1"; }
+            holding() { # WORD: wait until the pod says that it holds it
+                waited=0
+                until said Workload ticker tick | grep '^held ' | tail -n 1 | grep -qx "held $1"; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 120 ] || fail "the pod does not hold the Secret's file as it is ($1): $(said Workload ticker tick | grep '^held ')"
+                    sleep 1
+                done
+            }
             cat >"$work/apply.json" <<EOF
-[{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"ticker"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
-  {"name":"tick","image":"kith.test/pod:1","command":["/bin/pod","tick"]}]}}}]
+[$(word one),{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"ticker"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
+  {"name":"tick","image":"kith.test/pod:1","command":["/bin/pod","tick"],"volumeMounts":[{"secret":"word","path":"/held"}]}]}}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the pod was not applied"
             ticking 3
+            holding one
             # (A restart starts the pod again: its log then says another process, as the old one's may be there still.)
             again() { # PROCESS: wait until the pod is a process other than that one, ticking
                 waited=0
@@ -83,6 +94,10 @@ EOF
             [ "$bootid" = "$boot_id" ] || fail "the boot id changed over the hand-over: $boot_id, then $bootid"
             [ "$(process Workload ticker tick)" = "$process_was" ] || fail "the pod's process is not the one it was: $process_was, then $(process Workload ticker tick)"
             ticking $((ticks + 4))
+            # (What the new kithd writes, the container of before it reads: they mean the same directory.)
+            printf '[%s]' "$(word two)" >"$work/apply.json"
+            any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Secret was not given another word"
+            holding two
             [ "$(process Workload ticker tick)" = "$process_was" ] || fail "the pod's process changed while it ticked on"
             echo "vm.sh: handed over to 9.0.1 with the boot id $boot_id and the pod's process ($process_was) kept, $(( $(ticked Workload ticker tick) - ticks )) ticks on" >&2
 
