@@ -1128,8 +1128,8 @@ Every node started with `--dns` answers the same names.
   [Ingress](#ingress-a-host-of-its-own-with-a-certificate)) under a zone are answered with one A
   record per ingress node's LAN address (IPv4 only), at the zone's TTL and clients; the longer
   zone wins. An A or CNAME DNSRecord of that name overrides them; they beat a `*.apps` wildcard.
-  Refused hosts, ones the Namespace does not keep, and roaming or unreachable nodes are left
-  out.
+  Refused hosts, ones the Namespace does not keep, and nodes that are roaming, unreachable or
+  still waiting for their ingress ports are left out.
 - **Who serves:** a node's `status.serves` says its `dns` port and `ingress: true`, from its own
   flags (cleared by a restart without them), and `waiting: <why>` while the ingress has not got its
   ports. Its LAN address is the one it was admitted from
