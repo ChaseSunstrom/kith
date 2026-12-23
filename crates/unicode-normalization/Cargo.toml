@@ -1,0 +1,19 @@
+[package]
+name = "unicode-normalization"
+description = "Stands in for the unicode-normalization crate in this workspace: NFC by the tables kithd has already, icu_normalizer's"
+# Above every 0.1 release of the real one, so that no `cargo update` picks that again.
+version = "0.1.999"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+# (In the tree through url's idna, with the same tables.)
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+
+[lints]
+workspace = true

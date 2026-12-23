@@ -23,6 +23,8 @@ similar = "2"
 # The regex engine that oci-spec and libcontainer ask for, small (crates/regex says why).
 [patch.crates-io]
 regex = { path = "crates/regex" }
+# The NFC that olpc-cjson asks for, by the tables idna has (crates/unicode-normalization says why).
+unicode-normalization = { path = "crates/unicode-normalization" }
 
 # PLAN.md §5: unsafe only in future `*-sys` crates, which opt out explicitly.
 [workspace.lints.rust]
