@@ -357,7 +357,8 @@
             dd if="$work/state.img" of="$1" bs=512 seek="$state_start" conv=notrunc status=none
             # (Room for an image that is pulled: the state grows to the disk's end at the first start.)
             # (quota: room for what its pods write. pods: room above its reserve, which its
-            # full pod crosses on purpose.)
+            # full pod crosses on purpose. share: room for its encrypted volume's 24 MiB file, which
+            # the image's state of 32 MiB has not, beside what else is in it.)
             # (One test name per line, so a lane that adds a test does not collide here:
             # every one of these wants the big disk, so they run the same line.)
             case $test${KITH_E2E:-} in
@@ -367,6 +368,7 @@
                 nested*) truncate -s 2G "$1" ;;
                 nofile1) truncate -s 2G "$1" ;;
                 pods) truncate -s 512M "$1" ;;
+                share*) truncate -s +64M "$1" ;;
             esac
         }
       fi

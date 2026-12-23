@@ -261,7 +261,8 @@ EOF
             any GET "/v1/logs/Job/default/sealed-again?stderr=true" >"$work/sealed.err" 2>/dev/null || true
             grep -q '/vault/key: File exists' "$work/sealed.err" || fail "what was written in the encrypted volume was not there after the restart: $(cat "$work/sealed.err")"
             read -r state_start state_sectors <"$work/state.at"
-            ! dd if="$work/n2.raw" bs=512 skip="$state_start" count="$state_sectors" status=none | grep -aq kith-volume || fail "the encrypted volume's file system is in the clear on its node's disk"
+            # (To the end of the disk, which the state has grown to since: it is the last partition.)
+            ! dd if="$work/n2.raw" bs=512 skip="$state_start" status=none | grep -aq kith-volume || fail "the encrypted volume's file system is in the clear on its node's disk"
             # NOT RUN: written with the batch, to be run on the VM box, which must confirm it. A key
             # that is not the state's does not read its file system back: a random 64-byte XTS key
             # decrypts the state's superblock (sectors 2 and 3 of the state, as xts_check.py does),
