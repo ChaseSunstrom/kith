@@ -1382,7 +1382,7 @@ pub(crate) mod tests {
         assert!(within(network("fd00::/8").unwrap(), network("fd12::/32").unwrap()));
     }
 
-    fn config() -> Config {
+    fn home() -> Config {
         Config {
             interface: "kith0".into(),
             networks: vec![network("192.168.4.0/22").unwrap()],
@@ -1406,14 +1406,14 @@ pub(crate) mod tests {
         }
         settle(&mut store);
         let links = vec![network("10.1.0.0/16").unwrap()];
-        let asked = wanted(&store, ids(), "n1", &config(), links.clone(), &Held::new());
+        let asked = wanted(&store, ids(), "n1", &home(), links.clone(), &Held::new());
         assert!(
             asked.people.len() == 3 && asked.internet.len() == 2 && asked.notes.is_empty(),
             "{asked:?}"
         );
         let sent = serde_json::to_vec(&Asked::of(&asked)).unwrap();
         let read: Asked = serde_json::from_slice(&sent).unwrap();
-        assert_eq!(read.held_to(&config(), ids(), &[[9; 32]], links).unwrap(), asked);
+        assert_eq!(read.held_to(&home(), ids(), &[[9; 32]], links).unwrap(), asked);
         // A field more is another version's, and is not read past.
         let mut more: Value = serde_json::from_slice(&sent).unwrap();
         more["people"][0]["endpoint"] = "192.0.2.1:1".into();
@@ -1441,7 +1441,7 @@ pub(crate) mod tests {
         };
         let asked = |levels: Vec<AskedLevel>, people: Vec<AskedPerson>| {
             let stale = false;
-            Asked { stale, levels, people }.held_to(&config(), (mesh, people64), &own, Vec::new())
+            Asked { stale, levels, people }.held_to(&home(), (mesh, people64), &own, Vec::new())
         };
         assert!(asked(vec![family()], vec![one(2, six(2), 1), one(3, six(3), 2)]).is_ok());
         for (why, people) in [
@@ -1575,7 +1575,7 @@ pub(crate) mod tests {
         let Some((_guard, state)) = alone() else { return };
         let mut part = Part {
             table: kith_mesh::people::send_without_masquerade,
-            ..Part::new(config(), 51821)
+            ..Part::new(home(), 51821)
         };
         let asked = |offsets: &[u16]| Asked::of(&asks(offsets, Vec::new()));
         assert!(part.pass(asked(&[2]), None).is_err(), "it is not up");
