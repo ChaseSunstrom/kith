@@ -354,7 +354,7 @@ sh ci/vm.sh --test update              # a node updates itself in QEMU, and goes
    that version reads, so an updated node can go back. On Kith OS, release the older system again
    under a newer version ([the floor](#rolling-a-release-through-the-cluster) refuses it under its old one).
 4. Once the last node is updated, the store moves to the new format, within about half a minute. The
-   old kithd then refuses to start on it, changes nothing, and says so (`… is in format 10 and this
+   old kithd then refuses to start on it, changes nothing it holds, and says so (`… is in format 10 and this
    kithd reads up to format 4: start the kithd that wrote it, or a newer one`). From then on only the
    stopped `raft/` copies of a majority of the voters lead back. On Kith OS there is no way back.
 
@@ -662,7 +662,8 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
   `format-10` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
-- A kithd refuses a newer format and leaves the files as they were. Going back to an older
+- A kithd refuses a newer format and changes nothing the store holds (`log.redb` itself differs by some
+  bytes after that: the database notes in its file that it was opened). Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
   test `every_command_has_a_format`): adding, renaming or removing one does not compile until it

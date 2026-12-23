@@ -496,11 +496,46 @@ fn store_of(node: &Node) -> PathBuf {
     node.dir.join("state").join("raft")
 }
 
-/// Each file of the store of `node` (stopped), and what is in it.
-fn store_files(node: &Node) -> BTreeMap<PathBuf, Vec<u8>> {
-    let files = std::fs::read_dir(store_of(node)).unwrap();
-    let files = files.map(|file| file.unwrap().path()).filter(|path| path.is_file());
-    files.map(|path| (path.clone(), std::fs::read(path).unwrap())).collect()
+/// All that the store of `node` (stopped) holds: each file with its bytes, and of the log, a redb database,
+/// each key of each table with its value. (Not the log's own bytes: to open the database is to write in it
+/// where its free pages are, and every kithd opens it to read which format it is.)
+fn held_by_store(node: &Node) -> BTreeMap<String, Vec<u8>> {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+    let (mut held, mut tables) = (BTreeMap::new(), BTreeSet::new());
+    for file in std::fs::read_dir(store_of(node)).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name != "log.redb" {
+            held.insert(name, std::fs::read(path).unwrap());
+            continue;
+        }
+        // (Read only: what looks must not write either. It fails on a file that was not closed whole.)
+        let log = redb::ReadOnlyDatabase::open(&path).unwrap().begin_read().unwrap();
+        tables.extend(log.list_tables().unwrap().map(|table| table.name().to_string()));
+        for row in log
+            .open_table(TableDefinition::<u64, &[u8]>::new("log"))
+            .unwrap()
+            .iter()
+            .unwrap()
+        {
+            let (index, entry) = row.unwrap();
+            held.insert(format!("log {}", index.value()), entry.value().to_vec());
+        }
+        for row in log
+            .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap()
+            .iter()
+            .unwrap()
+        {
+            let (key, value) = row.unwrap();
+            held.insert(format!("meta {}", key.value()), value.value().to_vec());
+        }
+    }
+    assert!(
+        tables.iter().eq(["log", "meta"]),
+        "other tables than this knows: {tables:?}"
+    );
+    held
 }
 
 /// A short certificate for alpha, beta and gamma, as a kithd that knows them makes it.
@@ -618,26 +653,23 @@ fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
 }
 
 /// `beta`, its store in this kithd's format, is started on the `older` kithd, which reads formats up to
-/// `reads`: that one says so and nothing else, stops at once, and changes nothing in the store. Then beta
-/// is started on this kithd again.
+/// `reads`: that one says so and nothing else, stops at once, and changes nothing the store holds. Then
+/// beta is started on this kithd again.
 fn refused_and_unchanged(beta: &mut Node, older: &Path, reads: u32) {
     // (The last format is said by the leader. beta has it once it has what was written after.)
     written_everywhere("last-format", beta, &[&*beta]);
     beta.stop();
-    let (kept, console) = (store_files(beta), beta.console().len());
-    let log = store_of(beta).join("log.redb");
-    assert!(kept.contains_key(&log), "{:?}", kept.keys());
+    let (kept, console) = (held_by_store(beta), beta.console().len());
+    let format = kith_store::FORMAT.to_string();
+    assert_eq!(kept["meta format"], format.as_bytes());
+    assert!(kept.keys().any(|key| key.starts_with("log ")), "{:?}", kept.keys());
     run_from_here_on(Some(older));
     let started = Instant::now();
-    let mut refused = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+    beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
     let mut ended = None;
     while ended.is_none() && started.elapsed() < deadline_for(Duration::from_secs(5)) {
         std::thread::sleep(Duration::from_millis(20));
-        ended = refused.try_wait().unwrap();
-    }
-    if ended.is_none() {
-        let _ = refused.kill();
-        let _ = refused.wait();
+        ended = beta.child.try_wait().unwrap();
     }
     let last = beta.console()[console..].to_string();
     assert!(
@@ -645,15 +677,20 @@ fn refused_and_unchanged(beta: &mut Node, older: &Path, reads: u32) {
         "the older kithd did not stop at once on a store it cannot read: {ended:?}\n{last}"
     );
     let why = format!(
-        "kithd: {} is in format {} and this kithd reads up to format {reads}: start the kithd that wrote it, or a \
-         newer one\n",
-        log.display(),
-        kith_store::FORMAT
+        "kithd: {} is in format {format} and this kithd reads up to format {reads}: start the kithd that wrote it, or \
+         a newer one\n",
+        store_of(beta).join("log.redb").display()
     );
     assert_eq!(last, why);
+    let now = held_by_store(beta);
+    let changed: Vec<_> = kept
+        .keys()
+        .chain(now.keys())
+        .filter(|key| kept.get(*key) != now.get(*key))
+        .collect();
     assert!(
-        store_files(beta) == kept,
-        "the older kithd changed the store it refused"
+        changed.is_empty(),
+        "the older kithd changed the store it refused: {changed:?}"
     );
     run_from_here_on(None);
     beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);

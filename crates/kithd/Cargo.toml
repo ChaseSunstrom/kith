@@ -96,6 +96,8 @@ crypto_box = { version = "0.9.1", features = ["seal"] }
 log = { version = "0.4", features = ["release_max_level_off"] }
 
 [dev-dependencies]
+# (What a store holds, read without kithd: the upgrade test compares it.)
+redb = "4"
 # The seeded rules of the tests (generated inputs, state models): in the tree, not the daemon.
 kith-rules = { path = "../kith-rules" }
 # (A process on this host in the place of a container's, to test exec's terminal with.)
