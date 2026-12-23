@@ -451,7 +451,49 @@ class HomeDns(unittest.TestCase):
         self.cluster = [r for r in whole if r["metadata"]["name"] != "nas"]
         self.round("unifi", server)
         self.assertEqual((own in there.policies, "mine" in there.policies), (True, True))
-        self.assertEqual(len([s for s in self.said if "is there 2 times" in s]), 1, self.said)
+        unsure = [s for s in self.said if "its own is not known" in s]
+        self.assertEqual(len(unsure), 1, self.said)
+
+    def test_one_it_made_again_is_still_its_own(self):
+        """Its own is taken away by hand and still wanted: it makes another, in a round that stops early or by a
+        gateway that does not say what it calls it. That one goes when the name does."""
+        whole = list(self.cluster)
+        for says_so in (True, False):
+            with self.subTest(says_so=says_so):
+                self.cluster = list(whole)
+                there, state = UniFi(), str(self.state / f"again-{says_so}.json")
+
+                def answer(method, path, query, body, headers):
+                    if method == "POST" and json.loads(body)["type"] == "AAAA_RECORD":
+                        return 500, {"message": "not that one"}
+                    status, said = there(method, path, query, body, headers)
+                    return (status, "") if method == "POST" and not says_so else (status, said)
+
+                server = self.unifi(answer)
+                self.round("unifi", server, DNS_STATE=state)
+                (own,) = [at for at, p in there.policies.items() if p.get("ipv4Address") == "192.0.2.20"]
+                del there.policies[own]
+                # (Three the gateway refuses end the round early.)
+                self.cluster += [self.record(f"v{n}", "all", f"z{n}", "AAAA", [f"2001:db8::{n}"]) for n in (1, 2, 3)]
+                with self.assertRaises(push.Failed):
+                    self.round("unifi", server, DNS_STATE=state)
+                self.assertEqual(len([p for p in there.policies.values() if p.get("ipv4Address") == "192.0.2.20"]), 1)
+                self.cluster = [r for r in whole if r["metadata"]["name"] != "nas"]
+                self.round("unifi", server, DNS_STATE=state)
+                self.assertEqual([p for p in there.policies.values() if p.get("ipv4Address") == "192.0.2.20"], [])
+
+    def test_a_policy_made_in_the_place_of_its_own_is_left(self):
+        there = UniFi()
+        server = self.unifi(there)
+        self.round("unifi", server)
+        (own,) = [at for at, p in there.policies.items() if p.get("ipv4Address") == "192.0.2.20"]
+        # The owner takes it away by hand and makes the same one.
+        there.policies["mine"] = {**there.policies.pop(own), "id": "mine"}
+        self.cluster = [r for r in self.cluster if r["metadata"]["name"] != "nas"]
+        for _ in range(2):
+            self.round("unifi", server)
+        self.assertIn("mine", there.policies)
+        self.assertEqual(len([s for s in self.said if "its own is not known" in s]), 1, self.said)
 
     def test_remove_takes_back_all_it_made_and_nothing_else(self):
         there = UniFi()

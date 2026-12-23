@@ -473,9 +473,12 @@ spec:
   A whole copy stays for as long as a kept one needs it, so there can be one or more over `keep`. If it
   is lost, so are those: raise `copies`, or leave `incremental` out where each copy must stand alone.
   Before each one kithd looks whether the whole copy is there as it was made (it reads a Blob; it asks
-  a bucket for the object's length and tag), and else makes a whole one, whose `message` in
+  a bucket for the object's length and tag, and reads the object where the tag is another), and else makes a whole one, whose `message` in
   `status.backups` says why. A bucket with a rule that deletes what is older than N days takes the
-  whole copy first: give it 30 days more than you keep copies.
+  whole copy first: give it 30 days more than you keep copies. The keys must be allowed to read: with
+  keys that may only write each copy is whole, on the bucket's word alone, its `message` says so, and it
+  cannot be restored or cleared away with them. A copy the bucket turns out not to have, or to have
+  with other bytes, is an error: what is there of it is removed, and the next try is at the next interval.
   The node reads the whole volume every time, and needs room for the archive beside it.
 - `encryptedWith` encrypts each copy before it leaves the node, in the cluster's blob store or the
   bucket. It is an [age](https://age-encryption.org) file: **keep the passphrase somewhere outside the
@@ -484,7 +487,8 @@ spec:
   way: it takes kith to put together. For the day the cluster is gone, have a Backup without
   `incremental`. A passphrase is one line, of characters that can be typed.
 - A restore takes the very file that was made, by its hash in `status.backups`: one that was changed,
-  or another copy in its place, is refused.
+  or another copy in its place, is refused. (That hash is compared at a restore only: in between, a
+  bucket is asked for length and tag. Try a restore into a spare Volume now and then.)
 - To change the passphrase, set `passphrase` to the new one and keep the old one in the same Secret
   under a name that starts so (`passphrase-2025`), until no copy made with it is kept.
 - A restore opens the copy on the volume's node, and the archive is in kithd's state directory in the

@@ -609,13 +609,14 @@ pub fn zones_serving(
     };
     let views = lists.iter().filter(|clients| !clients.is_empty()).map(view).collect();
     let records = assemble(&[]);
-    // (The block lists come from `blocklist`, put in by `run`.)
+    // (The block lists come from `blocklist`, put in by `run`, as the other nodes that answer are.)
     (
         Zones {
             records,
             views,
             blocks: Vec::new(),
             local: None,
+            peers: BTreeSet::new(),
         },
         status,
     )
@@ -681,7 +682,9 @@ fn is_self(upstream: SocketAddr, listen: SocketAddr) -> bool {
 
 /// The resolvers of `all` that are not this server, listening on `listen`, nor the house address
 /// `house` (whichever node holds it, it is asked of this one: a resolver named so loops), nor
-/// one of `nodes`, the cluster's others that answer DNS: each would ask the next of them.
+/// one of `nodes`, the cluster's others that answer DNS: each would ask the next of them. (Where
+/// those are all there is, they are asked: one of them may have been told whom to ask. That such a name
+/// does not go round between them is `Zones::peers`' work.)
 fn others(
     all: &[SocketAddr],
     listen: SocketAddr,
@@ -690,20 +693,29 @@ fn others(
 ) -> Arc<[SocketAddr]> {
     let at_house = house.map(|address| SocketAddr::new(address.into(), listen.port()));
     let plain = |at: &SocketAddr| SocketAddr::new(at.ip().to_canonical(), at.port());
-    all.iter()
+    let not_us =
+        |upstream: &SocketAddr| !is_self(*upstream, listen) && !at_house.is_some_and(|house| is_self(*upstream, house));
+    let (ours, theirs): (Vec<_>, Vec<_>) = all
+        .iter()
         .copied()
-        .filter(|upstream| !is_self(*upstream, listen) && !at_house.is_some_and(|house| is_self(*upstream, house)))
-        .filter(|upstream| !nodes.contains(&plain(upstream)))
-        .collect()
+        .filter(not_us)
+        .partition(|upstream| nodes.contains(&plain(upstream)));
+    if theirs.is_empty() { ours } else { theirs }.into()
 }
 
-/// Where the nodes other than `me` answer DNS for the LAN.
+/// Where the nodes other than `me` answer DNS for the LAN, by each address a node has.
 fn answering(store: &Store, me: &str) -> BTreeSet<SocketAddr> {
     let others = store.list(Some("Node")).filter(|node| node.metadata.name != me);
     others
-        .filter_map(|node| {
-            let port = node.status.as_ref()?["serves"]["dns"].as_u64()?;
-            Some(SocketAddr::new(node.lan_address()?, u16::try_from(port).ok()?))
+        .flat_map(|node| {
+            let port = node.status.as_ref().and_then(|status| status["serves"]["dns"].as_u64());
+            let port = port.and_then(|port| u16::try_from(port).ok());
+            let at = |address: &str| Some(address.parse::<SocketAddr>().ok()?.ip().to_canonical());
+            let addresses = node.node_addresses().filter_map(at);
+            let addresses = addresses.filter(|at| !at.is_loopback() && !at.is_unspecified());
+            addresses
+                .filter_map(move |at| Some(SocketAddr::new(at, port?)))
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -947,6 +959,7 @@ pub async fn run(
                         built.local = compose_names(&state.store, mesh, shared.members.me(), clients.clone());
                     }
                     built.blocks = lists_now.borrow().to_vec();
+                    built.peers = answering(&state.store, shared.members.me());
                     zones.send_replace(Arc::new(built));
                     let stale = |(key, report): &(String, Value)| {
                         let live = state.store.get(key).and_then(|resource| resource.status.as_ref());
@@ -2068,6 +2081,10 @@ spec: {}
         let asks = |me: &str, listen: &str| others(&lease, at(listen), None, &answering(&store, me)).to_vec();
         assert_eq!(asks("a", "10.9.0.1:53"), lease[2..]);
         assert_eq!(asks("b", "10.9.0.2:53"), lease[2..]);
+        // A lease of the other alone: that one is asked, as it was before nodes were left out.
+        let only = |lease: &[SocketAddr]| others(lease, at("10.9.0.1:53"), None, &answering(&store, "a")).to_vec();
+        assert_eq!(only(&lease[..2]), lease[1..2]);
+        assert_eq!(only(&[lease[1], lease[3]]), lease[3..]);
     }
 
     /// The addresses `client` is told `name` is (type AAAA), sorted.

@@ -894,6 +894,70 @@ async fn upstreams_told_later_are_asked() {
     }
 }
 
+/// Two servers of one cluster whose resolvers name each other: a name neither knows does not go round
+/// between them, over UDP or TCP, and the client is told at once. With a resolver of its own on one of them
+/// both answer.
+#[tokio::test]
+async fn a_name_from_another_server_of_ours_is_passed_on_to_none_of_them() {
+    let sockets = async || {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // (The one port for both, as a server has it: the next try where it is taken.)
+        UdpSocket::bind(tcp.local_addr().unwrap())
+            .await
+            .ok()
+            .map(|udp| (udp, tcp))
+    };
+    let pair = async || loop {
+        if let Some(pair) = sockets().await {
+            return pair;
+        }
+    };
+    let (a, b) = (pair().await, pair().await);
+    let (at_a, at_b) = (a.0.local_addr().unwrap(), b.0.local_addr().unwrap());
+    let peers = Zones {
+        peers: [at_a, at_b].into(),
+        ..zones()
+    };
+    let (_zones, rx) = watch::channel(Arc::new(peers));
+    let (_a, a_asks) = watch::channel(Arc::from(vec![at_b]));
+    let (b_tells, b_asks) = watch::channel(Arc::from(vec![at_a]));
+    tokio::spawn(serve(a.0, a.1, rx.clone(), a_asks, vec![], Arc::default()));
+    tokio::spawn(serve(b.0, b.1, rx, b_asks, vec![], Arc::default()));
+    let q = query(0x4321, "example.com", A, None);
+    // (The servers ask from 127.0.0.1, so a client is at another address of this machine.)
+    let ask = async |to: SocketAddr| {
+        let s = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        s.send_to(&q, to).await.unwrap();
+        let mut buf = vec![0; 4096];
+        let (n, _) = timeout(Duration::from_secs(5), s.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let udp = decode(buf[..n].to_vec());
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        let mut s = s.connect(to).await.unwrap();
+        [
+            udp,
+            decode(timeout(Duration::from_secs(5), frame(&mut s, &q)).await.unwrap()),
+        ]
+    };
+    for to in [at_a, at_b] {
+        let began = std::time::Instant::now();
+        for r in ask(to).await {
+            assert_eq!(r.rcode(), 2);
+        }
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "it went round: {took:?}");
+    }
+    b_tells.send(vec![at_a, fake_upstream().await].into()).unwrap();
+    for to in [at_b, at_a] {
+        for r in ask(to).await {
+            assert_eq!(r.data(&r.an[0]), [1, 2, 3, 4]);
+        }
+    }
+}
+
 async fn udp_ask(to: SocketAddr, q: &[u8]) -> Reply {
     let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     s.send_to(q, to).await.unwrap();
