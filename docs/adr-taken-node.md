@@ -574,6 +574,12 @@ text above, the safe way was taken, and each is said here:
   (`access_sign::direct`): the request is then the admin's, relayed and logged as one from a
   socket is, so format 7 can check its access changes in a snapshot. The audit log names the
   Identity it came under, and has a line for one that does not hold too.
+  - **A store backup goes directly to the named voter.** Even in open mode,
+    TLS requires a personal certificate and the admin signature. The signed
+    path includes the voter name and the signed body names the recipient.
+    No node relays it. The response contains only the digest and encrypted
+    copy. A copy from an untrusted voter can misrepresent its own state.
+    Compare independently verified copies from the other voters.
   - **Only these operations and restore accept a signature.** The signature is for every node, and on a route
     whose nonce no log entry keeps a taken node could send it again to another: a `kith run`,
     and hold what it runs. Any other route refuses it over an Identity's connection, before

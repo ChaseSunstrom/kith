@@ -2732,3 +2732,26 @@ fn closed_stderr_preserves_the_error_exit_code() {
     let status = run().stderr(writer).status().unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn store_backup_requires_a_live_voter_and_never_replaces_a_file() {
+    let sb = Sandbox::new("store-backup");
+    std::fs::write(sb.path().join("archive"), "kept").unwrap();
+    let out = kith_command(sb.path())
+        .env("KITH_STORE", sb.path().join("local"))
+        .args([
+            "store",
+            "backup",
+            "--node",
+            "elm",
+            "--recipient",
+            &"ab".repeat(32),
+            "--output",
+            "archive",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("voter"));
+    assert_eq!(std::fs::read(sb.path().join("archive")).unwrap(), b"kept");
+}

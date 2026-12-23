@@ -131,14 +131,24 @@ pub fn logs_there(path: &str) -> String {
     format!("{path}{and}here=true")
 }
 
+/// Largest encrypted store copy, including the sealed box overhead.
+pub const STORE_COPY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// A direct read bound to one voter and a recipient in its signed body.
+pub fn store_copy(path: &str) -> bool {
+    path.strip_prefix("/v1/store/backup/")
+        .is_some_and(|node| check_name(node).is_ok())
+}
+
 /// Does the admin's signature go with `method` `path` over an Identity's connection (`kith --server`)?
 /// Only with a change that a log entry carries as it was signed, whose nonce every node then keeps, and
-/// with a restore. A signature is for every node, so on any other route a taken node that was sent one
+/// with a restore or an encrypted backup bound to a voter. A signature is for every node,
+/// so on any other route a taken node that was sent one
 /// could send it again to another: a `kith run`, say, and hold what it runs. The one list for kithd,
 /// which refuses the signature elsewhere, and the CLI, which signs these: a route the log comes to
 /// carry signed is one line here, and one row in this list's test.
 pub fn signed_over_tls(method: &str, path: &str) -> bool {
-    if method == "POST" && drain_request(path).is_some() {
+    if method == "POST" && (drain_request(path).is_some() || store_copy(path)) {
         return true;
     }
     let route = path.split('?').next().unwrap_or("");

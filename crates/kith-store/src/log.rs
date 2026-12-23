@@ -340,3 +340,54 @@ impl RaftLogStorage<TypeConfig> for Log {
         })
     }
 }
+
+impl Log {
+    /// Read the high-water mark and the records it covers in one transaction.
+    /// The state machine may have advanced since its clone. Compaction past
+    /// that clone or a missing entry means the caller needs a new cut.
+    pub(crate) fn committed_suffix(
+        &self,
+        applied: LogId<u64>,
+        mut append: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let bad = "committed log unavailable or changed during backup";
+        let txn = self.db.begin_read().map_err(|_| bad)?;
+        let meta = txn.open_table(META).map_err(|_| bad)?;
+        let id = |key: &str| -> Result<Option<LogId<u64>>, String> {
+            match meta.get(key).map_err(|_| bad)? {
+                Some(raw) => serde_json::from_slice(raw.value()).map_err(|_| bad.into()),
+                None => Ok(None),
+            }
+        };
+        let end = id("committed")?.ok_or(bad)?;
+        if end.index < applied.index || end.index - applied.index > crate::backup::MAX_TAIL {
+            return Err(bad.into());
+        }
+        let table = txn.open_table(LOG).map_err(|_| bad)?;
+        let entry = |index| -> Result<_, String> {
+            let bytes = table.get(index).map_err(|_| bad)?.ok_or(bad)?;
+            let record: Entry<TypeConfig> = serde_json::from_slice(bytes.value()).map_err(|_| bad)?;
+            if record.log_id.index != index {
+                return Err(bad.into());
+            }
+            Ok((record.log_id, bytes))
+        };
+        if id("purged")? != Some(applied) && entry(applied.index)?.0 != applied {
+            return Err(bad.into());
+        }
+        append(&serde_json::to_vec(&end).map_err(|_| bad)?)?;
+        let mut last = applied;
+        while last.index < end.index {
+            let (next, bytes) = entry(last.index + 1)?;
+            if next.leader_id < last.leader_id {
+                return Err(bad.into());
+            }
+            append(bytes.value())?;
+            last = next;
+        }
+        if last != end {
+            return Err(bad.into());
+        }
+        Ok(end.index)
+    }
+}

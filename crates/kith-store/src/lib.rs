@@ -14,12 +14,14 @@
 #![allow(clippy::result_large_err)]
 
 mod authority;
+mod backup;
 mod log;
 mod machine;
 #[cfg(test)]
 mod tests;
 
 pub use authority::{ACCESS_KINDS, Continuity, NodeAccess, required};
+pub use backup::{BackupError, CopySummary, verify_copy};
 pub use log::{Log, PreviewError};
 pub use machine::{Machine, State};
 pub use openraft;

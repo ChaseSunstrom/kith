@@ -5145,3 +5145,142 @@ fn signed_drain_through_a_follower(test: &str, remote: bool) {
     assert_eq!(change(&undrain, 6), "409");
     assert!([&alpha, &beta, &gamma].iter().all(|n| shows(n, false)));
 }
+
+/// The signing key never has to be sent to the voter, nor does the restore
+/// key. Exercise the same TLS route the admin uses on a shell-less machine.
+#[test]
+fn store_copy_three_voters_under_required_signing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b, c, id, key) = three_with_admin("store_copy");
+    let voters = [("alpha", &a), ("beta", &b), ("gamma", &c)];
+    let laptop = a.dir.join("laptop");
+    std::fs::create_dir(&laptop).unwrap();
+    a.ok(&["identity", "cert", "alice", "--out", "laptop"]);
+    let daemon = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kithd"));
+        cmd.current_dir(&laptop).env("TMPDIR", &laptop);
+        cmd
+    };
+    let generated = daemon().args(["store-key", "private"]).output().unwrap();
+    assert!(generated.status.success());
+    let recipient = String::from_utf8(generated.stdout).unwrap().trim().to_owned();
+    let inspect = |name: &str, digest: &str| {
+        let out = daemon()
+            .args(["verify-store", name, "--key", "private", "--sha256", digest])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let summary = String::from_utf8(out.stdout).unwrap();
+        assert!(summary.contains("3 voters") && summary.contains("committed through"));
+    };
+    let body = serde_json::to_string(&recipient).unwrap();
+    let download = |node: &Node, path: &str, nonce: Option<u32>| {
+        let mut curl = Command::new("curl");
+        curl.current_dir(&laptop).args([
+            "--cert",
+            "alice.crt",
+            "--key",
+            "alice.key",
+            "--output",
+            "answer",
+            "--noproxy",
+            "*",
+        ]);
+        let header = nonce.map(|n| signed_by_admin(&id, "*", "POST", path, body.as_bytes(), n));
+        let headers = header.as_deref().map(|s| [("x-kith-signed", s)]);
+        ask(
+            curl,
+            "POST",
+            &format!("https://{}{path}", node.address()),
+            headers.as_ref().map_or(&[][..], |h| h.as_slice()),
+            Some(&body),
+        )
+        .0
+    };
+    // On an open cluster the local admin can ask unsigned. A laptop still needs both credentials.
+    assert_eq!(download(&a, "/v1/store/backup/alpha", None), "403");
+    assert_eq!(download(&a, "/v1/store/backup/alpha", Some(99)), "200");
+    let local = a.ok(&[
+        "store",
+        "backup",
+        "--node",
+        "alpha",
+        "--recipient",
+        &recipient,
+        "--output",
+        "local",
+    ]);
+    let local_path = a.dir.join("local");
+    assert_eq!(
+        std::fs::metadata(&local_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    inspect(local_path.to_str().unwrap(), local.trim());
+    assert_eq!(
+        a.kith(&[
+            "store",
+            "backup",
+            "--node",
+            "alpha",
+            "--recipient",
+            &recipient,
+            "--output",
+            "local"
+        ])
+        .0,
+        2
+    );
+    let cluster = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
+        "spec":{"adminKey":key,"signing":"required"}}])
+    .to_string();
+    assert_eq!(as_admin(&a, &id, "/v1/apply", 41, &cluster).0, "200");
+    wait_for("all voters require signatures and know the laptop", || {
+        voters.iter().all(|(_, node)| {
+            node.kith(&["get", "cluster/home", "-o", "json"]).1.contains("required")
+                && node
+                    .kith(&["get", "identity/alice", "-o", "json"])
+                    .1
+                    .contains("publicKey")
+        })
+    });
+    let public: Vec<_> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&recipient[i..i + 2], 16).unwrap())
+        .collect();
+    let fingerprint = ring::digest::digest(&ring::digest::SHA256, &public).as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    for (i, (name, node)) in voters.into_iter().enumerate() {
+        let path = format!("/v1/store/backup/{name}");
+        assert_eq!(download(node, &path, None), "403");
+        assert_eq!(download(node, &path, Some(100 + i as u32)), "200");
+        let response = std::fs::read(laptop.join("answer")).unwrap();
+        let (line, bytes) = response.split_at(65);
+        let digest = std::str::from_utf8(&line[..64]).unwrap();
+        assert_eq!(line[64], b'\n');
+        std::fs::write(laptop.join(name), bytes).unwrap();
+        inspect(name, digest);
+        let audit = std::fs::read_to_string(node.dir.join("state/audit.log")).unwrap();
+        let seen = |ok: bool| {
+            audit
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|v| {
+                    v["verb"] == "store-backup"
+                        && v["ok"] == ok
+                        && (!ok || (v["what"][2] == digest && v["what"][3] == fingerprint))
+                })
+        };
+        assert!(seen(false) && seen(true));
+        assert!(!audit.contains(&recipient));
+    }
+    assert_eq!(as_admin(&a, &id, "/v1/store/backup/beta", 105, &body).0, "403");
+    assert!(
+        !std::fs::read_dir(&laptop).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"kith-restore-"))
+    );
+}

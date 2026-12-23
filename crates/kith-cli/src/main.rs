@@ -28,6 +28,7 @@ mod launch;
 mod machine;
 mod remote;
 mod signing;
+mod store_copy;
 mod ui;
 mod wire;
 
@@ -70,7 +71,28 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum StoreCommand {
+    /// Save an encrypted copy of a named voter's committed store
+    Backup {
+        /// Ask this voter directly
+        #[arg(long)]
+        node: String,
+        /// Public key from kithd store-key
+        #[arg(long)]
+        recipient: String,
+        /// New file for the encrypted copy
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Back up a running voter
+    Store {
+        #[command(subcommand)]
+        command: StoreCommand,
+    },
     /// Create or update resources from files
     Apply {
         #[command(flatten)]
@@ -2294,9 +2316,12 @@ fn signature_for(
     if OLDER.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(None);
     }
-    let mut unsure = status["unsure"] == true && !refused;
+    // Over TLS even an open cluster requires an admin signature on a
+    // voter backup. The node and the recipient were both supplied by the user.
+    let backup = matches!(kithd.route, Route::Node { .. }) && kith_api::store_copy(path);
+    let mut unsure = status["unsure"] == true && !refused && !backup;
     let mut signers = Vec::new();
-    if status["signing"] != "required" && !refused {
+    if status["signing"] != "required" && !refused && !backup {
         match changes_who_signs(kithd, unsure, method, path, body)? {
             Some(keys) => (signers, unsure) = (keys, false),
             // (Where the node cannot say, a passphrase at hand signs, and with none kithd decides.)
@@ -2552,7 +2577,17 @@ fn exchange(
     let mut reply = Vec::new();
     let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
-    let read = stream.read_to_end(&mut reply);
+    let read = if kith_api::store_copy(path) {
+        // Allow for the digest line and HTTP headers. A longer reply is invalid.
+        let limit = kith_api::STORE_COPY_LIMIT + 64 * 1024;
+        let read = stream.take(limit as u64 + 1).read_to_end(&mut reply);
+        if reply.len() > limit {
+            return Err(plain("backup reply too large".into()));
+        }
+        read
+    } else {
+        stream.read_to_end(&mut reply)
+    };
     let sent = if reply.is_empty() { sent } else { Ok(()) };
     sent.and(read)
         .or_else(|e| match e.kind() {
@@ -2656,6 +2691,16 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         }
     };
     match cli.command {
+        Command::Store {
+            command:
+                StoreCommand::Backup {
+                    node,
+                    recipient,
+                    output,
+                },
+        } => {
+            store_copy::backup(backend()?, &node, &recipient, &output)?;
+        }
         Command::Context { command } => {
             let file = context::file()?;
             match command {

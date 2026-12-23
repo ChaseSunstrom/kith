@@ -392,14 +392,93 @@ refused with the other slot untouched. A node whose image holds keys and whose s
 encrypted takes no update from a stick: the handover that may have retired the image's keys is
 in that state, which is not open when the stick is read. Use the cluster's update there.
 
+### Back up a running voter
+
+**This release can make and verify a copy. It has no command to restore it
+to a Kith OS node. If a majority of voters is lost, these copies alone cannot
+bring the cluster back, on the first upgrade or any later one.**
+
+Kith OS runs kithd as the first process. There is no shell for stopping
+the service and copying files. On a release with `store backup`, run the
+following commands on the admin's computer. Use a private directory and
+encrypted storage for the key and for temporary files. Generate the
+recipient once. Keep the private key separate from the copies.
+
+```sh
+recipient=$(kithd store-key recovery.key)
+digest=$(kith --server "$server" --identity "$identity" store backup \
+    --node "$voter" --recipient "$recipient" --output "$voter.copy")
+kithd verify-store "$voter.copy" --key recovery.key --sha256 "$digest"
+```
+
+Connect to each voter directly with its own server address and name.
+The server checks an admin signature over the voter name and recipient,
+even on an open cluster over TLS. The local admin socket on a service
+host also takes unsigned requests under open signing. Workers and relays
+cannot supply copies. Each success must be written to the voter's audit
+log, with the node, committed index, digest and first 16 hex digits of
+the SHA-256 of the public recipient key bytes. A failed download can still
+have a successful audit entry. The client writes the file privately and
+publishes it under the requested name only after syncing it. It refuses
+to replace an existing file.
+
+Record the SHA-256 printed at creation separately with the voter, time,
+format and committed index. Use that trusted digest when verifying
+later. Anyone with the public key can encrypt a file. A fresh digest
+from a replacement file cannot establish its origin. Verification
+decrypts into memory, writes a private disposable store, replays through
+the committed index and checks that the result opens again. It reports
+the voter, format, index and counts. It starts no workloads and changes
+no live cluster. Use a trusted machine. During verification, Ctrl-C, TERM and terminal hangup
+take effect after cleanup. A crash or forced kill can leave sensitive files in a
+`kith-restore-*` directory under `TMPDIR` or the system temporary directory.
+After verification stops, remove any such directory left by that run.
+
+A copy contains a snapshot at the applied index and the committed log
+after it. It includes Secrets, access history and wrapped keys. Protect
+old copies after any key removal. A voter may lag the leader. Wait for
+replication, pause administrative changes and verify a separate copy
+from **every** voter. Each has its own cut. There is no simultaneous
+cluster-wide snapshot. One export runs per daemon, in memory, with a
+64 MiB encrypted file limit and at most 65,536 entries after the snapshot.
+The voter allows two minutes to send the response. A full 64 MiB copy
+needs about 4.5 Mbit/s of sustained throughput, plus transport overhead.
+An interrupt during the final local write waits for the client to finish
+saving the copy and printing the digest or to clean up a failed write.
+Discard any incomplete download. Retry after catch-up if the log changed
+or the voter lagged.
+If the copy is too large, stop the upgrade. Preserve the running voters
+and their state. Save the accessible resources and workload data separately
+as described below. Defer the upgrade if those are insufficient. Deleting
+live data to fit the limit can also destroy the history you need.
+The copy omits node and CA private keys, the local vote, audit files,
+workload volumes, images and external services. Back those up separately.
+The trial restore cannot reinstall a machine or replace its identity.
+
+**The first upgrade from an older Kith OS may have no restorable store
+backup.** Installing a newer client alone cannot add this endpoint. A
+failed slot can fall back before the format advances. After a new format
+is committed an old slot may no longer read the store. If a majority
+cannot recover on a compatible build, the worst case is loss of the
+entire cluster store and its history, including Secrets and access
+decisions. Reinstallation and rebuilding the cluster may be necessary.
+
+An export through the resource API can help reconstruct the desired
+configuration visible to the caller. Check which Secret values the
+caller can actually read and protect the export. Reads can span multiple
+revisions. They cannot restore the Raft log, membership, history, nonce
+records, withdrawals, private identities or volume contents. Reconcile
+revocations and rotate credentials before allowing access again. Decide
+whether to accept this risk **before** starting the first upgrade.
+
 ### What an update keeps: the format of the store
 
 ```sh
-cargo test -p kith-store format        # this build reads a state written in formats 1 to 9
+cargo test -p kith-store format        # this build reads a state written in formats 1 to 10
 ```
 
 A node's copy of the cluster's resources is two files in its state, `raft/log.redb` and
-`raft/snapshot.json`, each saying its format, 1 through 9 (a file from before the number is 1).
+`raft/snapshot.json`, each saying its format, 1 through 10 (a file from before the number is 1).
 Format 2 keeps when each resource was first made, apart from its history (which is trimmed): it
 says which of two Services naming one host was there first. A state stays in format 1 until the
 cluster's leader marks the store with one entry in the log, once every other node that keeps the
@@ -408,16 +487,23 @@ leader's log names who it waits for and every node orders hosts as before; a nod
 or never updated, holds the mark back. From the entry on, a kithd from before refuses the
 files. So:
 
-1. Before updating, back the store up on **every voter**, one at a time.
-   Record the voter names and the current store format. Stop kithd on one voter, copy its entire
-   `raft/` directory and label the copy with that node's name. Restart kithd and
-   wait for that voter to catch up before stopping the next. Keep the copies
-   together as one backup. Finish this step before starting the first update.
+1. **On Kith OS this release can make and check a copy but cannot restore
+   it to a node. These copies alone cannot recover a lost majority on this
+   or any later upgrade.** Consider the risk above before proceeding.
+   Before updating, back the store up on **every voter** that supports it.
+   Record the voter names and current store format. Take and verify one
+   copy at a time. On a host with a service manager, stop kithd on one
+   voter, copy its entire `raft/` directory and label the copy with that
+   node's name. Restart kithd and wait for that voter to catch up before
+   stopping the next. Keep the copies together as one backup. Finish this
+   step before starting the first update.
 2. Update one node at a time. Until the last is updated, any can be put back on its old kithd.
 3. Half a minute or less after the last answers, the leader says `the store keeps from now on
-   when each resource was first made`, and there is no going back short of that backup. A
-   cluster of one node has nobody to wait for: it marks its store as soon as the new kithd
-   starts.
+   when each resource was first made`. After the mark Kith OS needs a build
+   that reads format 2. On service hosts you can also restore the complete
+   stopped directories as described below. A cluster of one node has nobody
+   to wait for. It can mark the store as soon as the new kithd becomes
+   leader and any slot trial has succeeded.
 4. Format 3 comes the same way, once every node's kithd says it reads format 3: the leader
    says `the store keeps from now on the nonces of signed entries`. It is format 2 with a book
    of the nonces of signed writes in the log, kept so that each is run once; a kithd that
@@ -427,18 +513,18 @@ files. So:
    refuses a signature that expired more than five minutes earlier or a proposal
    more than five minutes behind the latest accepted time. Keep the nodes' clocks
    in sync. A node running a slot still on trial holds back the upgrade. Once the
-   leader records `MarkTimed`, rolling back requires a build that reads format 5
-   or the backup from before the upgrade.
+   leader records `MarkTimed`, Kith OS needs a build that reads format 5.
+   Only service hosts with stopped directory copies can return to an earlier format.
 7. Format 6 starts at `MarkGuarded`. It protects volume deletion and changes
    the checks on a node's own signed writes.
 8. Format 7 starts at `MarkWitnessed`. Under required signing, sign the full list
    of voters in the Cluster immediately after the mark. See [voter changes](cluster.md).
-   After this mark, rolling back to a build that cannot read format 7 requires
-   the saved copies from before the update. Follow the whole-cluster recovery
-   steps below. A trial slot holds back each mark.
+   After this mark Kith OS needs a build that reads format 7. The whole-cluster
+   recovery steps below apply only to stopped service directories. A trial
+   slot holds back each mark.
 9. Format 8 starts at `MarkHooks`. Release deletion now runs the recorded
-   [delete hooks](packages.md). Once the mark is in the log, rolling back
-   requires a build that reads format 8 or the backup from before the upgrade.
+   [delete hooks](packages.md). Once the mark is in the log, use a build
+   that reads format 8. Only service hosts can restore stopped directories.
 
 **Format 9** starts at `MarkRegistration`. A new roaming Node, its mesh
 address and its certificate key print enter the store in one write.
@@ -450,17 +536,19 @@ before the mark can finish under the same name. A joining control node
 must report that it reads the current format.
 When a node leaves, a status patch with `mesh: null` now removes the
 Node’s `mesh` field. Earlier patches keep their original meaning.
-After the mark, use a build that reads format 9 or recover from the
-backup made before the upgrade.
+After the mark, use a build that reads format 9. Only service hosts can
+restore stopped directories from before the upgrade.
 
 **Format 10** starts at `MarkDrain`. Wait for every member to support it
 before using signed `kith node drain` or `kith node undrain`. Each replica
 then checks the operation, Node name, spec revision and creation entry.
-With required signing,
-a dry run can still show the plan before the upgrade. After the mark, use
-a build that reads format 10 or restore the backup from before the upgrade.
+With required signing, a dry run can still show the plan before the
+upgrade. After the mark, use a build that reads format 10. Only service
+hosts can restore stopped directories from before the upgrade.
 
-**Restoring a whole cluster** discards changes made since the backup. Never start
+**Restoring a whole cluster from stopped service directories** discards
+changes made since the backup. These steps need the original machines'
+complete directory copies. An encrypted trial copy is a different file. Never start
 one old copy beside a live majority. To repair a single member of a healthy
 cluster, let it catch up from that cluster.
 

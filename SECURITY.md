@@ -1148,7 +1148,18 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     passed to the leader for an Identity) is refused unsigned, naming the node that passed
     it, and written in the audit log; the local socket unsigned is the node itself, which
     reads, and writes nothing. Over TLS, an Identity can carry the admin's signature
-    on apply, delete, rollback and restore. Format 10 adds drain and undrain.
+    on apply, delete, rollback, restore and direct voter backup. Format 10 adds
+    drain and undrain. A store backup contains Secrets and wrapped keys.
+    A personal certificate and the admin signature are both required over
+    TLS even on an open cluster. The signature binds the voter in the path
+    and the recipient public key in the body. A worker, relay or different
+    voter cannot provide the copy. The voter encrypts it in memory to that
+    recipient and requires a successful audit write before responding.
+    A sealed box alone cannot identify its sender. Keep the SHA-256 received
+    through the trusted connection separately and supply it at verification.
+    Verification writes plaintext into a private temporary directory on the
+    admin's computer. Use encrypted temporary storage and protect the private
+    key and any earlier copies after revoking access.
     The drain signature covers the operation, Node name, spec revision and
     creation entry. A change of spec or a replacement invalidates the request.
     Its body is empty. Whoever holds the admin passphrase and any Identity's certificate
@@ -1854,8 +1865,10 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   start for one an earlier version kept; a file that is not a store is left as it is
   and said on standard error), but a disk that took no write, or a copy or backup of
   that file from before, has what it had; a backup or a copy of a
-  control node's state taken before (kith's own backups are of Volumes and hold no
-  store), a worker's `view.json` (a worker is sent its own NodeKey) until the worker
+  control node's state taken before. **An encrypted store backup retains
+  wrapped keys forgotten after the copy was made.** Protect those copies and
+  the recipient private key. Volume backups do not contain the store. Other
+  places that can retain a wrapped key include a worker's `view.json` (a worker is sent its own NodeKey) until the worker
   hears of the change, and on a control node's disk the freed pages of the log file and
   the blocks of the snapshot it replaced, until something writes over them. Whoever
   reads those finds the node's key, wrapped under the secret that was on the erased

@@ -254,7 +254,7 @@ impl State {
 
 /// The snapshot file: a state and the description Raft keeps of it.
 #[derive(Serialize, Deserialize)]
-struct Saved {
+pub(crate) struct Saved {
     /// [`crate::FORMAT`] when it was written.
     #[serde(default = "first")]
     format: u32,
@@ -389,9 +389,13 @@ fn snapshot(saved: Saved) -> Result<Snapshot<TypeConfig>, Failed> {
     })
 }
 
-impl RaftSnapshotBuilder<TypeConfig> for Machine {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, Failed> {
-        let state = self.state().clone();
+impl State {
+    pub(crate) fn position(&self) -> Option<LogId<u64>> {
+        self.applied
+    }
+
+    pub(crate) fn saved(self) -> Saved {
+        let state = self;
         let id = state
             .applied
             .map_or("empty".to_string(), |id| format!("{}-{}", id.leader_id, id.index));
@@ -400,11 +404,28 @@ impl RaftSnapshotBuilder<TypeConfig> for Machine {
             last_membership: state.membership.clone(),
             snapshot_id: id,
         };
-        let saved = Saved {
+        Saved {
             format: crate::format_of(&state.store),
             meta,
             state,
-        };
+        }
+    }
+}
+
+pub(crate) fn copy_position(bytes: &[u8], file: &Path) -> Result<LogId<u64>, String> {
+    let saved = read(bytes, file)?;
+    if saved.state.membership != saved.meta.last_membership
+        || saved.state.applied != saved.meta.last_log_id
+        || saved.format != crate::format_of(&saved.state.store)
+    {
+        return Err("inconsistent backup snapshot".into());
+    }
+    saved.state.applied.ok_or_else(|| "missing snapshot index".into())
+}
+
+impl RaftSnapshotBuilder<TypeConfig> for Machine {
+    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, Failed> {
+        let saved = self.state().clone().saved();
         self.save(&saved)?;
         snapshot(saved)
     }

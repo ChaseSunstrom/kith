@@ -314,6 +314,14 @@ not hold (DNS over HTTPS around the filter, bandwidth, IPv6 to the internet, a c
 configuration until it is deleted) is in [SECURITY.md](../../SECURITY.md) ("A person's device").
 `sh ci/vm.sh --test access` drives it with two phones in virtual machines: a Service reached, a
 level narrowed and a peer removed with a connection open, and an Exit's level leaving by it.
+### Store backups
+
+A [voter backup](os.md#back-up-a-running-voter) contains Secrets and access
+history. Over TLS, use a personal certificate and the admin signing key
+even when signing is open. The signature covers the specific voter's name
+and the public recipient key supplied on the command line. No Role alone
+grants this read. Keep the recipient private key off the cluster.
+
 ## Signed writes: `spec.signing: required` and `open`
 
 `spec.signing` on the Cluster is `open` (the default) or `required`. Under `open` a write the
