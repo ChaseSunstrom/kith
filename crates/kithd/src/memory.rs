@@ -11,20 +11,30 @@
 //!
 //! It is one a state directory, as what is in it is named by the Workload: two kithds of one user
 //! would else read and remove each other's (T-1842). The same state finds the same folder after a
-//! restart. On kith OS there is one kithd, and its containers run on while it restarts with what they
+//! restart. Nothing is given out of a folder but by the process that has its lock: the same path may be
+//! two states, in two containers with one runtime directory. On kith OS there is one kithd, and its containers run on while it restarts with what they
 //! mount from here, so nothing moves there.
 
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 const FOLDERS: &str = "of";
 const NOTE: &str = "state";
 const LOCK: &str = "lock";
 /// How long a start waits for a lock that somebody has for a moment, to see whether it is let go of.
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The folders this process has the lock of, each with it, until [`end`] or the process's own end.
+static HELD: Mutex<BTreeMap<PathBuf, File>> = Mutex::new(BTreeMap::new());
+
+fn held_now() -> MutexGuard<'static, BTreeMap<PathBuf, File>> {
+    HELD.lock().expect("nothing panics holding the folders")
+}
 
 /// Which kithd this is, for where its directory is.
 #[derive(Clone, Copy)]
@@ -72,18 +82,28 @@ pub fn dir(state: &Path) -> Option<PathBuf> {
     Some(who.dir(&who.runtime()?, state))
 }
 
+/// [`dir`], if what is in it is this process's to look through and clear up.
+pub fn held(state: &Path) -> Option<PathBuf> {
+    let dir = dir(state)?;
+    (Who::we().machines || held_now().contains_key(&dir)).then_some(dir)
+}
+
 /// [`dir`], made, or why there is none. Not taken on its word: each directory down to it is this
-/// user's alone and no link, and the last is asked what file system it is. A Secret is written to
-/// nothing else.
+/// user's alone and no link, the last is asked what file system it is, and this process has its lock,
+/// or takes it now. A Secret is written to nothing else.
 pub fn made(state: &Path) -> Result<PathBuf, String> {
     let who = Who::we();
     let runtime = who
         .runtime()
         .ok_or("no directory in memory here (XDG_RUNTIME_DIR is not set)")?;
-    made_in(who, &runtime, state)
+    match who.machines {
+        true => found(who, &runtime, state),
+        false => taken(who, &runtime, state),
+    }
 }
 
-fn made_in(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
+/// The directory of `state`, made and looked at.
+fn found(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
     let dir = who.dir(runtime, state);
     let kith = runtime.join("kith");
     let said = |at: &Path, e: io::Error| format!("{}: {e}", at.display());
@@ -96,10 +116,28 @@ fn made_in(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
         }
     }
     in_memory(&last).map_err(|e| said(&dir, e))?;
-    if !who.machines {
-        note(&dir, state).map_err(|e| said(&dir, e))?;
-    }
     Ok(dir)
+}
+
+/// The folder of `state`, with its lock.
+fn taken(who: Who, runtime: &Path, state: &Path) -> Result<PathBuf, String> {
+    let mut held = held_now();
+    let folder = found(who, runtime, state)?;
+    let said = |why: String| format!("{}: {why}", folder.display());
+    // (Somebody may have removed the folder from under this process: the lock is then of no use.)
+    if !held.get(&folder).is_some_and(|lock| is_at(lock, &folder.join(LOCK))) {
+        held.remove(&folder);
+        match lock(&folder).map_err(|e| said(e.to_string()))? {
+            Some(lock) => drop(held.insert(folder.clone(), lock)),
+            None => {
+                return Err(said(
+                    "another kithd runs on this state directory: nothing is written beside its Secrets".into(),
+                ));
+            }
+        }
+    }
+    note(&folder, state).map_err(|e| said(e.to_string()))?;
+    Ok(folder)
 }
 
 /// The directory `at`, made if it is not there: one that is this user's and open to nobody else, or an
@@ -219,12 +257,6 @@ fn note(folder: &Path, state: &Path) -> io::Result<()> {
 
 // ---- Who lives in it ----
 
-/// The folder of a kithd that runs. It is let go of when this is dropped, and gone after [`Living::end`].
-pub struct Living {
-    folder: PathBuf,
-    _lock: File,
-}
-
 /// The lock of `folder`, if nobody has it.
 fn lock(folder: &Path) -> io::Result<Option<File>> {
     let at = folder.join(LOCK);
@@ -235,55 +267,58 @@ fn lock(folder: &Path) -> io::Result<Option<File>> {
         Err(TryLockError::Error(e)) => return Err(e),
     }
     // (Whoever had it before may have removed the folder, this file with it.)
-    let (is, held) = (std::fs::symlink_metadata(&at)?, file.metadata()?);
-    let same = (is.dev(), is.ino()) == (held.dev(), held.ino());
-    same.then_some(file)
-        .map(Some)
-        .ok_or_else(|| io::ErrorKind::NotFound.into())
+    match is_at(&file, &at) {
+        true => Ok(Some(file)),
+        false => Err(io::ErrorKind::NotFound.into()),
+    }
+}
+
+/// Whether `file` is what is at `at` now.
+fn is_at(file: &File, at: &Path) -> bool {
+    let is = |of: io::Result<std::fs::Metadata>| of.ok().map(|of| (of.dev(), of.ino()));
+    is(file.metadata()).is_some_and(|this| is(std::fs::symlink_metadata(at)) == Some(this))
 }
 
 /// Moves into the folder of `state`, for as long as this kithd runs, and clears away what nobody lives in:
 /// the folders of states that were deleted, and what kithds from before there were folders left in
-/// the one place they shared. Nothing on kith OS, whose kithd is the machine's.
-pub fn begin(state: &Path) -> Result<Option<Living>, String> {
+/// the one place they shared. Nothing on kith OS, whose kithd is the machine's. (Where it cannot be had
+/// now, [`made`] tries again when it is needed.)
+pub fn begin(state: &Path) -> Result<(), String> {
     let who = Who::we();
     let Some(runtime) = who.runtime().filter(|_| !who.machines) else {
-        return Ok(None);
+        return Ok(());
     };
-    let living = live(who, &runtime, state)?;
-    clear(&runtime.join("kith"), &living.folder);
+    let folder = patiently(|| taken(who, &runtime, state))?;
+    clear(&runtime.join("kith"), &folder);
     // (Root may be at work beside the machine's own kithd, which has its files there for good.)
     if !(who.root && kith_os()) {
         clear_shared(&runtime.join("kith"));
     }
-    Ok(Some(living))
+    Ok(())
 }
 
-fn live(who: Who, runtime: &Path, state: &Path) -> Result<Living, String> {
+fn patiently<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     let until = std::time::Instant::now() + PATIENCE;
     loop {
-        let folder = made_in(who, runtime, state)?;
-        let why = match lock(&folder) {
-            Ok(Some(lock)) => return Ok(Living { folder, _lock: lock }),
-            Ok(None) => "another kithd runs on this state directory".to_string(),
-            Err(e) => e.to_string(),
-        };
-        if std::time::Instant::now() >= until {
-            return Err(format!("{}: {why}", folder.display()));
+        match attempt() {
+            Err(_) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(100)),
+            done => return done,
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
-impl Living {
-    /// Nothing runs any more: the folder goes, and all that is in it.
-    pub fn end(self) {
-        if let Err(e) = remove(&self.folder) {
-            eprintln!(
-                "kithd: {}: its files in memory were not removed: {e}",
-                self.folder.display()
-            );
-        }
+/// Nothing runs on `state` any more: its folder goes, with all that is in it, if this process has it.
+pub fn end(state: &Path) {
+    if let Some(folder) = dir(state) {
+        end_of(&folder);
+    }
+}
+
+fn end_of(folder: &Path) {
+    // (The lock is let go of last.)
+    let Some(_lock) = held_now().remove(folder) else { return };
+    if let Err(e) = remove(folder) {
+        eprintln!("kithd: {}: its files in memory were not removed: {e}", folder.display());
     }
 }
 
@@ -334,8 +369,15 @@ fn clear(kith: &Path, own: &Path) {
 fn clear_shared(kith: &Path) {
     for name in [crate::files::REPLICAS, crate::files::GONE] {
         let old = kith.join(name);
-        if let Err(e) = remove(&old) {
-            eprintln!("kithd: {}: left by an earlier kithd: {e}", old.display());
+        let any = std::fs::read_dir(&old).is_ok_and(|mut entries| entries.next().is_some());
+        match remove(&old) {
+            Err(e) => eprintln!("kithd: {}: left by an earlier kithd: {e}", old.display()),
+            Ok(()) if any => eprintln!(
+                "kithd: cleared {}: Secrets' files that kithds of an earlier version kept there for all states \
+                 together (one that still runs has to be updated too: its containers' files were there)",
+                old.display()
+            ),
+            Ok(()) => {}
         }
     }
 }
@@ -394,6 +436,22 @@ mod tests {
         }
     }
 
+    fn taken(runtime: &Path, state: &Path) -> Result<PathBuf, String> {
+        super::taken(USER, runtime, state)
+    }
+
+    /// A kithd that was killed: its lock is free, and all it had is there.
+    fn killed(folder: &Path) {
+        held_now().remove(folder).expect("it was held");
+    }
+
+    /// The folder a kithd that was killed left for the state `name`.
+    fn left(runtime: &Path, states: &Path, name: &str) -> PathBuf {
+        let folder = taken(runtime, &state(states, name)).unwrap();
+        killed(&folder);
+        folder
+    }
+
     fn state(states: &Path, name: &str) -> PathBuf {
         let state = states.join(name);
         std::fs::create_dir_all(&state).unwrap();
@@ -437,22 +495,55 @@ mod tests {
             return;
         };
         let state = state(&states, "mine");
-        let first = live(USER, &runtime, &state).unwrap();
-        let secret = first.folder.join("replicas/w_default_web_0/files");
+        let folder = taken(&runtime, &state).unwrap();
+        let secret = folder.join("replicas/w_default_web_0/files");
         std::fs::create_dir_all(&secret).unwrap();
         std::fs::write(secret.join("key"), "x").unwrap();
         let mode = |at: &Path| std::fs::metadata(at).unwrap().mode() & 0o777;
         for private in ["kith", "kith/of"] {
             assert_eq!(mode(&runtime.join(private)), 0o700, "{private}");
         }
-        assert_eq!((mode(&first.folder), mode(&first.folder.join(NOTE))), (0o700, 0o600));
-        // (Killed: nothing is removed.)
-        let folder = first.folder.clone();
-        drop(first);
-        let again = live(USER, &runtime, &state).unwrap();
-        assert!(again.folder == folder && secret.join("key").exists());
+        assert_eq!((mode(&folder), mode(&folder.join(NOTE))), (0o700, 0o600));
+        killed(&folder);
+        assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
+        assert!(secret.join("key").exists());
         assert_eq!(Note::read(&folder).unwrap(), Note::of(&state).unwrap());
-        again.end();
+        end_of(&folder);
+        assert!(!folder.exists());
+    }
+
+    /// Two kithds with one state path and one runtime directory, each in mounts of its own: whoever comes
+    /// second gets no folder and writes nothing, until the first is gone. Then it has it, and clears it up.
+    #[test]
+    fn a_folder_another_kithd_has_is_given_to_nobody() {
+        let Some((runtime, states)) = places("two") else { return };
+        let state = state(&states, "data");
+        let folder = left(&runtime, &states, "data");
+        let theirs = lock(&folder).unwrap().expect("it is free");
+        std::fs::write(folder.join("theirs"), "x").unwrap();
+        let before = || {
+            let mut names: Vec<_> = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let was = before();
+        let said = taken(&runtime, &state).unwrap_err();
+        assert!(said.contains("another kithd runs on this state directory"), "{said}");
+        assert_eq!(before(), was);
+        assert!(!held_now().contains_key(&folder));
+        // (It ends: that takes nothing of the first's.)
+        end_of(&folder);
+        assert!(folder.join("theirs").exists());
+        drop(theirs);
+        assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
+        // Its folder is removed from under it: it makes another, locked again.
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
+        assert!(lock(&folder).unwrap().is_none());
+        end_of(&folder);
         assert!(!folder.exists());
     }
 
@@ -463,23 +554,23 @@ mod tests {
             return;
         };
         let state = state(&states, "mine");
-        let folder = made_in(USER, &runtime, &state).unwrap();
+        let folder = found(USER, &runtime, &state).unwrap();
         std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o750)).unwrap();
-        let said = made_in(USER, &runtime, &state).unwrap_err();
+        let said = found(USER, &runtime, &state).unwrap_err();
         assert!(said.contains("open to others"), "{said}");
         std::fs::remove_dir_all(&folder).unwrap();
         let elsewhere = states.join("elsewhere");
         DirBuilder::new().mode(0o700).create(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &folder).unwrap();
-        assert!(made_in(USER, &runtime, &state).is_err());
+        assert!(found(USER, &runtime, &state).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         // (`kith` itself is shut to others where it was made open, as a service manager makes it.)
         std::fs::remove_file(&folder).unwrap();
         std::fs::set_permissions(runtime.join("kith"), PermissionsExt::from_mode(0o755)).unwrap();
-        made_in(USER, &runtime, &state).unwrap();
+        found(USER, &runtime, &state).unwrap();
         assert_eq!(std::fs::metadata(runtime.join("kith")).unwrap().mode() & 0o777, 0o700);
         if in_memory(&opened(&states).unwrap()).is_err() {
-            let said = made_in(USER, &states, &state).unwrap_err();
+            let said = found(USER, &states, &state).unwrap_err();
             assert!(said.contains("not in memory"), "{said}");
         }
     }
@@ -493,12 +584,12 @@ mod tests {
             return;
         };
         let kith = runtime.join("kith");
-        let folder = |name: &str| made_in(USER, &runtime, &state(&states, name)).unwrap();
+        let folder = |name: &str| left(&runtime, &states, name);
         let own = folder("own");
         let (there, deleted) = (folder("there"), folder("deleted"));
         std::fs::remove_dir(states.join("deleted")).unwrap();
         // (Moved away from under it while it runs.)
-        let lived = live(USER, &runtime, &state(&states, "lived")).unwrap();
+        let lived = taken(&runtime, &state(&states, "lived")).unwrap();
         std::fs::rename(states.join("lived"), states.join("moved")).unwrap();
         // (On a disk that is not mounted now: the directory it is mounted at is there, and is another.)
         let unmounted = folder("disk/state");
@@ -523,7 +614,7 @@ mod tests {
         for (kept, why) in [
             (&own, "its own"),
             (&there, "its state is there"),
-            (&lived.folder, "a kithd runs on it"),
+            (&lived, "a kithd runs on it"),
             (&unmounted, "its disk is away"),
             (&within_gone, "nothing can be said of it"),
             (&shut, "it cannot be looked at"),
@@ -532,21 +623,20 @@ mod tests {
             assert!(kept.exists(), "{why}");
         }
         // Once that kithd is gone too, so is its state.
-        drop(lived);
-        let left = made_in(USER, &runtime, &states.join("own")).unwrap();
-        clear(&kith, &left);
-        assert!(!kith.join("of").join(id(&states.join("lived"))).exists());
+        killed(&lived);
+        clear(&kith, &own);
+        assert!(!lived.exists());
     }
 
-    /// One state has one kithd in its folder; what the kithds from before shared goes, and only that.
+    /// What the kithds from before shared goes, and only that.
     #[test]
-    fn a_start_clears_the_place_that_was_shared_and_waits_for_its_own() {
+    fn a_start_clears_the_place_that_was_shared() {
         let Some((runtime, states)) = places("shared") else {
             return;
         };
         let state = state(&states, "mine");
-        let living = live(USER, &runtime, &state).unwrap();
-        assert!(lock(&living.folder).unwrap().is_none(), "it is lived in");
+        let folder = taken(&runtime, &state).unwrap();
+        assert!(lock(&folder).unwrap().is_none(), "it is lived in");
         let kith = runtime.join("kith");
         for old in ["replicas/w_default_web_0", "gone/x.1"] {
             std::fs::create_dir_all(kith.join(old)).unwrap();
@@ -555,6 +645,7 @@ mod tests {
         std::fs::write(kith.join("kithd.sock"), "").unwrap();
         clear_shared(&kith);
         assert!(!kith.join("replicas").exists() && !kith.join("gone").exists());
-        assert!(kith.join("kithd.sock").exists() && living.folder.join(NOTE).exists());
+        assert!(kith.join("kithd.sock").exists() && folder.join(NOTE).exists());
+        end_of(&folder);
     }
 }

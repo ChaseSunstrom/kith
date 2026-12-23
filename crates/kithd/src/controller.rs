@@ -2485,7 +2485,7 @@ impl Controller {
             .values()
             .flat_map(|slot| [pod_of(&slot.owner, slot.replica), storage_pod(slot)])
             .chain(held_pods.iter().cloned());
-        let memory = crate::memory::dir(&state);
+        let memory = crate::memory::held(&state);
         let bases: Vec<&Path> = [Some(state.as_path()), memory.as_deref()]
             .into_iter()
             .flatten()
@@ -5247,6 +5247,14 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             crate::scratch::Scratch::new("memory-one"),
             crate::scratch::Scratch::new("memory-other"),
         );
+        /// Takes back what the test made in this machine's memory, however it ends.
+        struct Ends<'a>(&'a Path);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                crate::memory::end(self.0);
+            }
+        }
+        let _ends = (Ends(&one), Ends(&other));
         let (id, slot) = (
             "kith-w_default_t1842_0_web",
             slot_of("Workload/default/t1842", &[], "web"),

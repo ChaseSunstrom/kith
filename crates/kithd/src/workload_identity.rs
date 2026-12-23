@@ -362,7 +362,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
             _ = tokio::time::sleep(ROUND) => {}
             _ = stopping.changed() => return,
         }
-        let Some(memory) = shared.logs.parent().and_then(crate::memory::dir) else {
+        let Some(memory) = shared.logs.parent().and_then(crate::memory::held) else {
             continue;
         };
         let pods = std::fs::read_dir(memory.join(crate::files::REPLICAS))
