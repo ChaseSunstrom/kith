@@ -122,7 +122,7 @@ pub fn namespace(resource: &Resource) -> String {
 
 /// Is this Service headless? One that cannot be read is not.
 pub fn headless(service: &Resource) -> bool {
-    kith_yaml::from_json::<ServiceSpec>(&service.spec).is_ok_and(|spec| spec.headless == Some(true))
+    kith_yaml::from_value::<ServiceSpec>(&service.spec).is_ok_and(|spec| spec.headless == Some(true))
 }
 
 /// The address of every Service in the store that has one: a headless Service has none.
@@ -310,7 +310,7 @@ fn table(store: &Store, prefix: Ipv6Addr, services: Option<Range>) -> Table {
     let down = unreachable(store);
     let claims = services.map(|range| v4::claims(store, &range)).unwrap_or_default();
     for service in store.list(Some("Service")) {
-        let Ok(spec) = kith_yaml::from_json::<ServiceSpec>(&service.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<ServiceSpec>(&service.spec) else {
             continue;
         };
         // (A headless Service has no address to listen on: its name answers the replicas.)
@@ -498,7 +498,7 @@ fn egress_rule(rule: &PolicyRule, prefix: Option<Ipv6Addr>) -> Option<Egress> {
 /// The NetworkPolicies for `target`: of its namespace, with a selector its labels fit.
 fn policies<'a>(store: &'a Store, target: &'a Resource) -> impl Iterator<Item = NetworkPolicySpec> + 'a {
     store.list(Some("NetworkPolicy")).filter_map(move |policy| {
-        let spec = kith_yaml::from_json::<NetworkPolicySpec>(&policy.spec).ok()?;
+        let spec = kith_yaml::from_value::<NetworkPolicySpec>(&policy.spec).ok()?;
         let has = |(label, value): (&String, &String)| target.metadata.labels.get(label) == Some(value);
         (namespace(policy) == namespace(target) && spec.selector.iter().all(has)).then_some(spec)
     })
@@ -517,7 +517,7 @@ struct Held {
 
 /// Whether `policy` selects a Workload or Job of its namespace whose template `holds` is true of.
 fn selects_template(store: &Store, policy: &Resource, holds: impl Fn(&kith_api::kinds::Template) -> bool) -> bool {
-    let Ok(spec) = kith_yaml::from_json::<NetworkPolicySpec>(&policy.spec) else {
+    let Ok(spec) = kith_yaml::from_value::<NetworkPolicySpec>(&policy.spec) else {
         return false;
     };
     ["Workload", "Job"]
@@ -567,7 +567,7 @@ fn peers_of(rules: &[PolicyRule]) -> Vec<&Peer> {
 /// rules (see [`Held`]): a policy with egress rules is not enforced where they are not written.
 fn policy_report(policy: &Resource, unsent: bool, held: Held) -> Value {
     // (`policies` skips one that cannot be read: the pods it was meant for are not held by it.)
-    let Ok(spec) = kith_yaml::from_json::<NetworkPolicySpec>(&policy.spec) else {
+    let Ok(spec) = kith_yaml::from_value::<NetworkPolicySpec>(&policy.spec) else {
         return json!({ "state": "error", "message": "cannot read this NetworkPolicy: it holds no pod" });
     };
     let mut gaps = Vec::new();

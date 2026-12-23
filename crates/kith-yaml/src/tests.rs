@@ -347,25 +347,40 @@ fn json_is_read_with_its_own_types() {
         ("mode", json!({ "custom": { "step": -1 } })),
         ("count", json!(1.5)),
         ("other", json!(1)),
-        ("mode", json!({ "rolling": 5 })),
-        ("mode", json!({ "rolling": "" })),
     ] {
         let mut sent = base.clone();
         sent[field] = bad;
         let said = serde_json::from_value::<Typed>(sent.clone()).unwrap_err().to_string();
         let ours = from_json::<Typed>(&sent).unwrap_err().msg;
         assert_eq!(ours, said, "{field}: {sent}");
+        assert_eq!(from_value::<Typed>(&sent).unwrap_err().msg, said, "{field}: {sent}");
     }
 }
 
+/// What a type has no place for: the log's reader passes over it, as it always did (an entry
+/// refused now would leave this node's store unlike the others'); the other refuses it in
+/// serde_json's words.
 #[test]
-fn an_array_of_json_is_not_read_in_part() {
+fn what_is_left_over_is_the_logs_to_take() {
     let long = json!([1, 2, 3]);
     let said = serde_json::from_value::<(u8, u8)>(long.clone())
         .unwrap_err()
         .to_string();
-    assert_eq!(from_json::<(u8, u8)>(&long).unwrap_err().msg, said);
-    assert_eq!(from_json::<(u8, u8)>(&json!([1, 2])).unwrap(), (1, 2));
+    assert_eq!(from_json::<(u8, u8)>(&long).unwrap(), (1, 2));
+    assert_eq!(from_value::<(u8, u8)>(&long).unwrap_err().msg, said);
+    assert_eq!(from_value::<(u8, u8)>(&json!([1, 2])).unwrap(), (1, 2));
+
+    let sent = |mode: Json| json!({ "name": "a", "version": "v", "enabled": false, "mode": mode });
+    let plain: Typed = from_json(&sent(json!("rolling"))).unwrap();
+    for under in [json!(5), json!(""), json!({ "a": [1] })] {
+        let odd = sent(json!({ "rolling": under }));
+        assert_eq!(from_json::<Typed>(&odd).unwrap(), plain, "{odd}");
+        let said = serde_json::from_value::<Typed>(odd.clone()).unwrap_err().to_string();
+        assert_eq!(from_value::<Typed>(&odd).unwrap_err().msg, said, "{odd}");
+    }
+    let null = sent(json!({ "rolling": null }));
+    assert_eq!(from_json::<Typed>(&null).unwrap(), plain);
+    assert_eq!(from_value::<Typed>(&null).unwrap(), plain);
 }
 
 /// A field read apart: the rest and its faults are what the whole struct's reader would give,

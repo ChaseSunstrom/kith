@@ -63,7 +63,7 @@ fn shared(of: &Resource, name: &str, host: &str, key: &str, until: u64) -> Resul
         "spec": { "selector": selector, "ports": [port],
                   "expose": { "host": host, "via": "edge", "link": { "key": hash, "until": until } } },
     });
-    serde_json::from_value::<Resource>(resource)
+    kith_yaml::from_value::<Resource>(&resource)
         .or_else(fail)?
         .validated()
         .or_else(fail)

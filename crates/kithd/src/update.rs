@@ -1598,7 +1598,7 @@ impl Keys {
         if handover.is_null() || !self.given.is_empty() {
             return Ok(None);
         }
-        let named: Vec<String> = kith_yaml::from_json(&handover["keys"]).unwrap_or_default();
+        let named: Vec<String> = kith_yaml::from_value(&handover["keys"]).unwrap_or_default();
         let key = |key: &String| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
         if named.is_empty() || named.len() > 8 || !named.iter().all(key) {
             return Err("the release's handover names 1 to 8 keys (64 hex digits each), and this one does not".into());

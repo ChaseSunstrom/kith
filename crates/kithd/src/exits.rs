@@ -90,7 +90,7 @@ fn named(resource: &Resource) -> Option<String> {
 }
 
 fn spec(exit: &Resource) -> Option<ExitSpec> {
-    kith_yaml::from_json(&exit.spec).ok()
+    kith_yaml::from_value(&exit.spec).ok()
 }
 
 /// Whether `resources` may be applied: one whose pods name an exit only from a namespace
@@ -207,7 +207,7 @@ fn wanted(shared: &Shared) -> BTreeMap<String, Result<Up, String>> {
             }
             let secret = state.store.get(&format!("Secret/kith-system/{}", spec.secret));
             let secret =
-                secret.and_then(|secret| kith_yaml::from_json::<kith_api::kinds::SecretSpec>(&secret.spec).ok());
+                secret.and_then(|secret| kith_yaml::from_value::<kith_api::kinds::SecretSpec>(&secret.spec).ok());
             let text = secret.and_then(|secret| secret.data.get("wg0.conf").cloned());
             let text = text.ok_or_else(|| format!("Secret kith-system/{} has no wg0.conf", spec.secret))?;
             let (tunnel, said) = parse(&text).map_err(|why| format!("wg0.conf: {why}"))?;

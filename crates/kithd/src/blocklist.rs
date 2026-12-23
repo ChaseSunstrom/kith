@@ -430,7 +430,7 @@ fn wants(shared: &Shared, lists: &Lists) -> Vec<(Want, Option<Value>)> {
     let state = shared.store.lock().expect("nothing panics holding the store");
     let mut wants = Vec::new();
     for resource in state.store.list(Some("DNSBlockList")) {
-        let Ok(spec) = kith_yaml::from_json::<DnsBlockListSpec>(&resource.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<DnsBlockListSpec>(&resource.spec) else {
             continue;
         };
         let source = match &spec.config_map {

@@ -34,7 +34,7 @@ pub fn address_of(service: &Resource) -> Option<Ipv4Addr> {
 /// Can the Service have an address? Not a headless one, nor one whose spec cannot be read (the
 /// table serves neither).
 fn addressable(service: &Resource) -> bool {
-    kith_yaml::from_json::<ServiceSpec>(&service.spec).is_ok() && !headless(service)
+    kith_yaml::from_value::<ServiceSpec>(&service.spec).is_ok() && !headless(service)
 }
 
 /// The addresses of `range` that the Services' statuses hold, each with the first key that holds it

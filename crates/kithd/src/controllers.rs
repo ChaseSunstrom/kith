@@ -99,7 +99,7 @@ pub(crate) fn admits(store: &Store, resources: &mut [Resource]) -> Result<Vec<us
 /// What the module made of `resource`: only its spec, labels and annotations are its to change.
 fn changed(resource: &Resource, answer: Value) -> Result<Resource, String> {
     let mut changed: Resource =
-        kith_yaml::from_json(&answer).map_err(|e| format!("what it answered is not the resource: {e}"))?;
+        kith_yaml::from_value(&answer).map_err(|e| format!("what it answered is not the resource: {e}"))?;
     let what = |r: &Resource| {
         (
             r.api_version.clone(),
@@ -311,7 +311,7 @@ fn desired(store: &Store, owner: &Resource, answer: &Value) -> Result<Vec<Resour
     }
     for resource in answered {
         let mut resource: Resource =
-            kith_yaml::from_json(resource).map_err(|e| format!("a resource it answered: {e}"))?;
+            kith_yaml::from_value(resource).map_err(|e| format!("a resource it answered: {e}"))?;
         let namespaced = match kith_api::kind(&resource.kind) {
             Some(kind) => kind.namespaced,
             None => store

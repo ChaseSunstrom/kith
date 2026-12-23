@@ -95,7 +95,7 @@ fn image(distro: &str) -> Result<String, String> {
 }
 
 fn make(value: Value) -> Result<Resource, String> {
-    let resource: Resource = kith_yaml::from_json(&value).or_else(fail)?;
+    let resource: Resource = kith_yaml::from_value(&value).or_else(fail)?;
     resource.submitted()?;
     resource.validated().or_else(fail)
 }

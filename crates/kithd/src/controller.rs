@@ -1716,9 +1716,9 @@ fn bound(resource: &Resource) -> Vec<u32> {
 /// The template of a Workload, NodeWorkload or Job, and how many replicas (or runs) it has.
 pub(crate) fn template_of(resource: &Resource) -> Result<(Template, u32), String> {
     match resource.kind.as_str() {
-        "Workload" => kith_yaml::from_json::<WorkloadSpec>(&resource.spec).map(|s| s.template),
-        "Job" => kith_yaml::from_json::<JobSpec>(&resource.spec).map(|s| s.template),
-        "NodeWorkload" => kith_yaml::from_json::<NodeWorkloadSpec>(&resource.spec).map(|s| s.template),
+        "Workload" => kith_yaml::from_value::<WorkloadSpec>(&resource.spec).map(|s| s.template),
+        "Job" => kith_yaml::from_value::<JobSpec>(&resource.spec).map(|s| s.template),
+        "NodeWorkload" => kith_yaml::from_value::<NodeWorkloadSpec>(&resource.spec).map(|s| s.template),
         kind => return Err(format!("a {kind} runs nothing")),
     }
     .map(|template| (template, count_of(resource)))
@@ -2156,7 +2156,7 @@ impl Controller {
             };
             counts.insert(key.clone(), replicas);
             let strategy = resource.spec["strategy"].clone();
-            let strategy = kith_yaml::from_json::<Option<Strategy>>(&strategy).ok().flatten();
+            let strategy = kith_yaml::from_value::<Option<Strategy>>(&strategy).ok().flatten();
             if strategy == Some(Strategy::BlueGreen) {
                 note.push("strategy blueGreen is not done yet: this Workload is updated rolling".into());
             }
@@ -3510,7 +3510,7 @@ impl Controller {
         completions: u32,
         units: usize,
     ) -> (Vec<u32>, Instant) {
-        let spec: JobSpec = kith_yaml::from_json(&resource.spec).expect("read once already");
+        let spec: JobSpec = kith_yaml::from_value(&resource.spec).expect("read once already");
         let job = self.jobs.entry(key.into()).or_insert_with(|| Progress::found(resource));
         let mine = |slots: &BTreeMap<String, Slot>, run: Option<u32>| -> Vec<String> {
             let of_run = |slot: &&Slot| slot.owner == key && run.is_none_or(|run| slot.replica == run);
@@ -4033,8 +4033,8 @@ fn map_of(shared: &Shared, namespace: &str, secret: bool, name: &str) -> Result<
     }
     // Both kinds are `data: {key: value}`.
     let data = match secret {
-        true => kith_yaml::from_json::<SecretSpec>(&spec).map(|s| s.data),
-        false => kith_yaml::from_json::<ConfigMapSpec>(&spec).map(|s| s.data),
+        true => kith_yaml::from_value::<SecretSpec>(&spec).map(|s| s.data),
+        false => kith_yaml::from_value::<ConfigMapSpec>(&spec).map(|s| s.data),
     };
     data.map_err(|e| format!("{key}: {e}"))
 }
@@ -4797,7 +4797,7 @@ fn image_rules(store: &kith_api::store::Store) -> Vec<(String, Vec<String>)> {
         // (Keys and identities alike, as a node is handed them: what is neither is left out,
         // and a rule left with none runs nothing under it.)
         let keys = rule["signedBy"].as_array().into_iter().flatten();
-        let signer = |said: &Value| kith_yaml::from_json::<kith_api::kinds::Signer>(said).ok();
+        let signer = |said: &Value| kith_yaml::from_value::<kith_api::kinds::Signer>(said).ok();
         let keys = keys.filter_map(signer).map(|signer| signer.text()).collect();
         // (A rule's registry by its one name, as an image's is read: `ghcr.io:443/acme` is `ghcr.io/acme`.)
         let prefix = rule["prefix"].as_str().unwrap_or_default();

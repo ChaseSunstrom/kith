@@ -35,7 +35,7 @@ pub const YIELD_MILLIS: u64 = 50;
 
 /// A seat as read: where it is and what it keeps for its holder.
 fn seat(store: &Store, name: &str) -> Option<SeatSpec> {
-    kith_yaml::from_json(&store.get(&format!("Seat/{name}"))?.spec).ok()
+    kith_yaml::from_value(&store.get(&format!("Seat/{name}"))?.spec).ok()
 }
 
 pub type Holders = BTreeMap<String, Vec<String>>;
@@ -52,7 +52,7 @@ pub fn holders(store: &Store, claims: &crate::claims::Claims) -> Holders {
         let names = owner.spec["template"]["deviceClaims"].as_array().into_iter().flatten();
         let seats = names.filter_map(|name| {
             let claim = store.get(&format!("DeviceClaim/{namespace}/{}", name.as_str()?))?;
-            let claim = kith_yaml::from_json::<DeviceClaimSpec>(&claim.spec).ok()?;
+            let claim = kith_yaml::from_value::<DeviceClaimSpec>(&claim.spec).ok()?;
             // (A client of a seat holds none of it.)
             claim.seat.filter(|_| claim.access != Some(Access::Client))
         });
@@ -74,7 +74,7 @@ pub fn reserves(store: &Store, held: &Holders) -> (BTreeMap<String, Amount>, BTr
     let reserve = |spec: &SeatSpec| spec.reserve.as_ref().map(Amount::of_resources);
     let mut nodes: BTreeMap<String, Amount> = BTreeMap::new();
     for found in store.list(Some("Seat")) {
-        let Ok(spec) = kith_yaml::from_json::<SeatSpec>(&found.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<SeatSpec>(&found.spec) else {
             continue;
         };
         if let Some(amount) = reserve(&spec) {
@@ -162,7 +162,7 @@ pub fn tunes(store: &Store, me: &str) -> BTreeMap<String, Tune> {
         let Some(rule) = owner.spec["template"].get("yieldTo") else {
             continue;
         };
-        let Ok(rule) = kith_yaml::from_json::<YieldTo>(rule) else {
+        let Ok(rule) = kith_yaml::from_value::<YieldTo>(rule) else {
             continue;
         };
         let tune = tunes.entry(owner.key()).or_default();
@@ -364,7 +364,7 @@ fn plan(store: &Store, me: &str, dev: &Path) -> Vec<Plan> {
         };
         for device in &spec.devices {
             let found = store.get(&format!("Device/{device}"));
-            let Some(device) = found.and_then(|d| kith_yaml::from_json::<DeviceSpec>(&d.spec).ok()) else {
+            let Some(device) = found.and_then(|d| kith_yaml::from_value::<DeviceSpec>(&d.spec).ok()) else {
                 continue;
             };
             if device.node != me {

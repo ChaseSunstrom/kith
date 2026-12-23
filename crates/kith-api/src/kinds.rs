@@ -35,7 +35,7 @@ impl<'de> Deserialize<'de> for Signer {
         use serde::de::Error;
         match serde_json::Value::deserialize(reader)? {
             serde_json::Value::String(key) => Ok(Signer::Key(key)),
-            said @ serde_json::Value::Object(_) => kith_yaml::from_json(&said)
+            said @ serde_json::Value::Object(_) => kith_yaml::from_value(&said)
                 .map(Signer::Identity)
                 .map_err(|e| D::Error::custom(format!("signedBy: an identity: {e}"))),
             _ => Err(D::Error::custom(

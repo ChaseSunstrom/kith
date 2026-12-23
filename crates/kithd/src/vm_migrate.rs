@@ -1040,7 +1040,7 @@ fn placement(
         return refuse(format!("node {to} is not Ready"));
     }
     let template: Template =
-        serde_json::from_value(resource.spec["template"].clone()).map_err(|e| Error::Invalid(format!("{key}: {e}")))?;
+        kith_yaml::from_value(&resource.spec["template"]).map_err(|e| Error::Invalid(format!("{key}: {e}")))?;
     if template.vms.is_empty() {
         return refuse("it is not a VM".into());
     }

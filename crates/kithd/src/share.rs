@@ -550,7 +550,7 @@ fn reached(node: &kith_api::Resource) -> Vec<Ipv4Addr> {
 fn lans(store: &Store, me: &str) -> Vec<(String, Dir, Lan)> {
     let mut found: Vec<(String, Dir, Lan)> = Vec::new();
     for share in store.list(Some("Share")) {
-        let Ok(spec) = kith_yaml::from_json::<ShareSpec>(&share.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<ShareSpec>(&share.spec) else {
             continue;
         };
         let namespace = share.metadata.namespace.as_deref().unwrap_or("default");
@@ -585,7 +585,7 @@ pub fn writes(store: &Store) -> Vec<(String, Option<Value>)> {
     // Which Share gives each volume over NFS: the first by name.
     let mut nfs: BTreeMap<Dir, String> = BTreeMap::new();
     for share in store.list(Some("Share")) {
-        let Ok(spec) = kith_yaml::from_json::<ShareSpec>(&share.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<ShareSpec>(&share.spec) else {
             continue;
         };
         let namespace = share.metadata.namespace.as_deref().unwrap_or("default");

@@ -289,7 +289,7 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
         .filter(|resource| ["Repository", "Source"].contains(&resource.kind.as_str()))
         .filter_map(|resource| {
             let named = resource.spec["credentials"].clone();
-            kith_yaml::from_json::<kith_api::kinds::RegistryCredentials>(&named).ok()
+            kith_yaml::from_value::<kith_api::kinds::RegistryCredentials>(&named).ok()
         })
         .map(|login| {
             (
@@ -307,7 +307,7 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
 /// CronJob's is the template of the Job it makes.
 fn unconfined(resource: &Resource) -> bool {
     let template = match resource.kind.as_str() {
-        "CronJob" => kith_yaml::from_json::<CronJobSpec>(&resource.spec)
+        "CronJob" => kith_yaml::from_value::<CronJobSpec>(&resource.spec)
             .ok()
             .map(|spec| spec.job.template),
         "Workload" | "Job" | "NodeWorkload" => crate::controller::template_of(resource)

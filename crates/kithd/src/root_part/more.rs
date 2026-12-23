@@ -685,7 +685,7 @@ fn not_given(path: &Path) -> Option<String> {
     }
     let named = path.to_string_lossy();
     let handed = crate::devices::scan(sys, "here").iter().any(|device| {
-        let spec = serde_json::from_value::<kith_api::kinds::DeviceSpec>(device.spec.clone());
+        let spec = kith_yaml::from_value::<kith_api::kinds::DeviceSpec>(&device.spec);
         spec.is_ok_and(|spec| {
             let own = || spec.path.iter().chain(&spec.nodes).any(|node| *node == *named);
             let render = spec.class == kith_api::kinds::DeviceClass::Gpu && named.starts_with("/dev/dri/renderD");

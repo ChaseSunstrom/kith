@@ -24,11 +24,27 @@ pub fn from_node<T: DeserializeOwned>(node: &Node) -> Result<T, Error> {
 }
 
 /// Read JSON by the same code as YAML, with JSON's types: a number, a bool or a null is no
-/// string nor a variant's name, as serde_json has it. The errors have no position. (Prefer it to
-/// `serde_json::from_value`, which takes the value and is a second reader of the type. A map with
-/// keys that are not strings is that one's alone.)
+/// string nor a variant's name, as serde_json has it. The errors have no position.
+///
+/// Raft's log is read by this, so it must go on taking what it ever took. That is more than
+/// serde_json does: what is left of an array longer than its type is passed over, and so is a
+/// value under the name of a plain variant.
 pub fn from_json<T: DeserializeOwned>(json: &Json) -> Result<T, Error> {
-    T::deserialize(De::Json(json))
+    T::deserialize(De::Json(json, Rest::PassedOver))
+}
+
+/// `serde_json::from_value`, which takes and refuses the same, by the code of the readers above:
+/// that one takes the value itself, and is a second reader of the type in the binary. (A map with
+/// keys that are not strings is that one's alone.)
+pub fn from_value<T: DeserializeOwned>(json: &Json) -> Result<T, Error> {
+    T::deserialize(De::Json(json, Rest::Refused))
+}
+
+/// What becomes of the part of a JSON value that its type has no place for.
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    PassedOver,
+    Refused,
 }
 
 /// One field of a struct, handed over unread: see [`Doc::apart`].
@@ -46,7 +62,7 @@ impl Field<'_> {
     }
 }
 
-/// A document of either format.
+/// A document of either format, JSON as [`from_json`] reads it.
 #[derive(Clone, Copy)]
 pub enum Doc<'a> {
     Yaml(&'a Node),
@@ -57,7 +73,7 @@ impl<'a> Doc<'a> {
     fn de(self) -> De<'a> {
         match self {
             Doc::Yaml(node) => De::Yaml(node),
-            Doc::Json(json) => De::Json(json),
+            Doc::Json(json) => De::Json(json, Rest::PassedOver),
         }
     }
 
@@ -101,7 +117,7 @@ fn at<T>(pos: Option<Pos>, result: Result<T, Error>) -> Result<T, Error> {
 #[derive(Clone, Copy)]
 enum De<'a> {
     Yaml(&'a Node),
-    Json(&'a Json),
+    Json(&'a Json, Rest),
 }
 
 /// What it is, when nothing says what is wanted.
@@ -115,7 +131,7 @@ impl<'a> De<'a> {
     fn pos(self) -> Option<Pos> {
         match self {
             De::Yaml(node) => Some(node.pos),
-            De::Json(_) => None,
+            De::Json(..) => None,
         }
     }
 
@@ -130,7 +146,7 @@ impl<'a> De<'a> {
                     value: None,
                 }),
             },
-            De::Json(json) => match json {
+            De::Json(json, rest) => match json {
                 Json::Null => Is::Scalar(Plain::Null),
                 Json::Bool(b) => Is::Scalar(Plain::Bool(*b)),
                 Json::Number(n) => Is::Scalar(match (n.as_i64(), n.as_u64()) {
@@ -139,9 +155,9 @@ impl<'a> De<'a> {
                     (None, None) => Plain::Float(n.as_f64().unwrap_or(f64::NAN)),
                 }),
                 Json::String(s) => Is::Scalar(Plain::Str(s)),
-                Json::Array(items) => Is::Seq(Seq::Json(items.iter())),
+                Json::Array(items) => Is::Seq(Seq::Json(items.iter(), rest)),
                 Json::Object(fields) => Is::Map(Map {
-                    entries: Entries::Json(fields.iter()),
+                    entries: Entries::Json(fields.iter(), rest),
                     value: None,
                 }),
             },
@@ -149,7 +165,11 @@ impl<'a> De<'a> {
     }
 
     fn is_json(self) -> bool {
-        matches!(self, De::Json(_))
+        matches!(self, De::Json(..))
+    }
+
+    fn refuses_rest(self) -> bool {
+        matches!(self, De::Json(_, Rest::Refused))
     }
 
     fn is_null(self) -> bool {
@@ -157,7 +177,7 @@ impl<'a> De<'a> {
             De::Yaml(node) => {
                 matches!(&node.value, Value::Scalar { text, plain: true } if resolve(text) == Plain::Null)
             }
-            De::Json(json) => json.is_null(),
+            De::Json(json, _) => json.is_null(),
         }
     }
 
@@ -179,7 +199,7 @@ impl<'a> De<'a> {
     /// A null where something else is wanted, as YAML's reader says it or as serde_json does.
     fn null(self, wanted: &dyn de::Expected) -> Error {
         let null = match self {
-            De::Json(_) => Unexpected::Other("null"),
+            De::Json(..) => Unexpected::Other("null"),
             De::Yaml(_) => Unexpected::Unit,
         };
         de::Error::invalid_type(null, wanted)
@@ -212,7 +232,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
             Is::Scalar(Plain::Str(s)) => v.visit_str(s),
             Is::Seq(mut items) => match v.visit_seq(&mut items) {
                 // (serde_json refuses what its reader left: an array of three read as a pair.)
-                Ok(_) if self.is_json() && items.len() > 0 => Err(items.left_over(self)),
+                Ok(_) if self.refuses_rest() && items.len() > 0 => Err(items.left_over(self)),
                 read => read,
             },
             Is::Map(entries) => v.visit_map(entries),
@@ -268,7 +288,7 @@ impl<'de> de::Deserializer<'de> for De<'_> {
                 value: Value::Scalar { text, .. },
                 ..
             }) => Some(text),
-            De::Json(Json::String(text)) => Some(text),
+            De::Json(Json::String(text), _) => Some(text),
             _ => None,
         };
         let result = match (name, self.is()) {
@@ -302,20 +322,20 @@ impl<'de> de::Deserializer<'de> for De<'_> {
 
 enum Seq<'a> {
     Yaml(std::slice::Iter<'a, Node>),
-    Json(std::slice::Iter<'a, Json>),
+    Json(std::slice::Iter<'a, Json>, Rest),
 }
 
 impl Seq<'_> {
     fn len(&self) -> usize {
         match self {
             Seq::Yaml(items) => items.len(),
-            Seq::Json(items) => items.len(),
+            Seq::Json(items, _) => items.len(),
         }
     }
 
     fn left_over(&self, whole: De) -> Error {
         let all = match whole {
-            De::Json(Json::Array(items)) => items.len(),
+            De::Json(Json::Array(items), _) => items.len(),
             _ => self.len(),
         };
         de::Error::invalid_length(all, &"fewer elements in array")
@@ -328,7 +348,7 @@ impl<'de> de::SeqAccess<'de> for &mut Seq<'_> {
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Error> {
         let item = match self {
             Seq::Yaml(items) => items.next().map(De::Yaml),
-            Seq::Json(items) => items.next().map(De::Json),
+            Seq::Json(items, rest) => items.next().map(|item| De::Json(item, *rest)),
         };
         item.map(|item| at(item.pos(), seed.deserialize(item))).transpose()
     }
@@ -339,14 +359,14 @@ struct Name<'a>(&'a str, Option<Pos>);
 
 enum Entries<'a> {
     Yaml(std::slice::Iter<'a, (Key, Node)>),
-    Json(serde_json::map::Iter<'a>),
+    Json(serde_json::map::Iter<'a>, Rest),
 }
 
 impl<'a> Entries<'a> {
     fn len(&self) -> usize {
         match self {
             Entries::Yaml(entries) => entries.len(),
-            Entries::Json(entries) => entries.len(),
+            Entries::Json(entries, _) => entries.len(),
         }
     }
 
@@ -356,9 +376,9 @@ impl<'a> Entries<'a> {
                 let (key, value) = entries.next()?;
                 (Name(&key.name, Some(key.pos)), De::Yaml(value))
             }
-            Entries::Json(entries) => {
+            Entries::Json(entries, rest) => {
                 let (key, value) = entries.next()?;
-                (Name(key, None), De::Json(value))
+                (Name(key, None), De::Json(value, *rest))
             }
         })
     }
@@ -473,7 +493,7 @@ impl<'de> de::VariantAccess<'de> for De<'_> {
 
     fn unit_variant(self) -> Result<(), Error> {
         // (serde_json reads the value as a `()`: `{"plain": 5}` is no way to say `plain`.)
-        match self.is_json() && !self.is_null() {
+        match self.refuses_rest() && !self.is_null() {
             true => Err(self.json_refuses(&"unit")),
             false => Ok(()),
         }

@@ -639,7 +639,7 @@ pub async fn versions(url: &str, name: &str, login: Option<&Login>) -> Fallible<
             let (listed, next) = capped(&client, &web, &reference, &page, "application/json", MANIFEST_LIMIT).await?;
             let listed: Value = serde_json::from_slice(&listed).map_err(|e| format!("{reference}: {e}"))?;
             let more: Option<Vec<String>> =
-                kith_yaml::from_json(&listed["tags"]).map_err(|e| format!("{reference}: tags: {e}"))?;
+                kith_yaml::from_value(&listed["tags"]).map_err(|e| format!("{reference}: tags: {e}"))?;
             tags.extend(more.unwrap_or_default());
             if tags.len() > MAX_TAGS {
                 return Err(format!("{reference}: more than {MAX_TAGS} tags"));
@@ -695,7 +695,7 @@ struct Wanted {
 fn wanted(store: &Store) -> BTreeSet<Wanted> {
     let mut all = BTreeSet::new();
     for release in store.list(Some("Release")) {
-        let Ok(spec) = kith_yaml::from_json::<ReleaseSpec>(&release.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<ReleaseSpec>(&release.spec) else {
             continue;
         };
         let Some(repository) = spec.package.repo else {
@@ -721,7 +721,7 @@ fn wanted(store: &Store) -> BTreeSet<Wanted> {
         let Some(from) = store.get(&format!("Repository/{repository}")) else {
             continue;
         };
-        let Ok(from) = kith_yaml::from_json::<RepositorySpec>(&from.spec) else {
+        let Ok(from) = kith_yaml::from_value::<RepositorySpec>(&from.spec) else {
             continue;
         };
         all.insert(Wanted {
@@ -741,7 +741,7 @@ fn credentials(store: &Store, name: &str) -> Fallible<Option<Login>> {
     let Some(repository) = store.get(&format!("Repository/{name}")) else {
         return Ok(None);
     };
-    let Ok(spec) = kith_yaml::from_json::<RepositorySpec>(&repository.spec) else {
+    let Ok(spec) = kith_yaml::from_value::<RepositorySpec>(&repository.spec) else {
         return Ok(None);
     };
     spec.credentials
@@ -776,7 +776,7 @@ pub(crate) fn login(store: &Store, owner: &Resource, named: kith_api::kinds::Reg
     let Some(found) = store.get(&format!("Secret/{namespace}/{secret}")) else {
         return Err(format!("Secret {secret} in namespace {namespace} is not there"));
     };
-    let data = kith_yaml::from_json::<SecretSpec>(&found.spec)
+    let data = kith_yaml::from_value::<SecretSpec>(&found.spec)
         .map_err(|e| format!("Secret {secret} in namespace {namespace}: {e}"))?
         .data;
     let field = |key: &str| {

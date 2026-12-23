@@ -144,7 +144,7 @@ fn read_volume(volume: &Resource) -> (String, Vol) {
     };
     let made = volume.metadata.annotations.contains_key(MADE_FOR_CLAIM);
     let retain = volume.metadata.annotations.get(RECLAIM).is_some_and(|v| v == RETAIN);
-    let vol = match kith_yaml::from_json::<VolumeSpec>(&volume.spec) {
+    let vol = match kith_yaml::from_value::<VolumeSpec>(&volume.spec) {
         Ok(spec) => {
             dir.path = spec.path;
             dir.encrypted = spec.encrypted == Some(true);
@@ -254,7 +254,7 @@ fn bind_with(store: &Store, vols: &BTreeMap<String, Vol>, labels: &dyn Fn(&str) 
             continue;
         }
         let (namespace, name) = parts(&key);
-        let spec: VolumeClaimSpec = match kith_yaml::from_json(&claim.spec) {
+        let spec: VolumeClaimSpec = match kith_yaml::from_value(&claim.spec) {
             Ok(spec) => spec,
             Err(e) => {
                 bound.insert(key, Err(e.to_string()));
@@ -757,7 +757,7 @@ pub fn size_of(store: &Store, namespace: &str, name: &str) -> Result<Option<u64>
     let vol = store
         .get(&format!("Volume/{namespace}/{name}"))
         .ok_or(format!("Volume {namespace}/{name} is gone"))?;
-    let spec: VolumeSpec = kith_yaml::from_json(&vol.spec).map_err(|e| format!("Volume {namespace}/{name}: {e}"))?;
+    let spec: VolumeSpec = kith_yaml::from_value(&vol.spec).map_err(|e| format!("Volume {namespace}/{name}: {e}"))?;
     Ok(spec.size.map(|size| size.value() as u64))
 }
 

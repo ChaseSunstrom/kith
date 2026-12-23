@@ -779,7 +779,7 @@ fn plan(store: &Store, fetches: &Fetches) -> Vec<Step> {
         let Some(fetched) = fetches.get(&key) else {
             continue;
         };
-        let Ok(spec) = kith_yaml::from_json::<SourceSpec>(&source.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<SourceSpec>(&source.spec) else {
             continue;
         };
         let live = source.status.as_ref();
@@ -1040,7 +1040,7 @@ async fn fetch_one(state: PathBuf, local: bool, due: Due) -> (String, Value, Fal
 
 /// What `source` is to be asked with: what the Secret its `credentials` name says.
 fn login_of(store: &Store, source: &Resource) -> Fallible<Option<Login>> {
-    let named = serde_json::from_value::<Option<RegistryCredentials>>(source.spec["credentials"].clone());
+    let named = kith_yaml::from_value::<Option<RegistryCredentials>>(&source.spec["credentials"]);
     let named = named.map_err(|e| format!("spec.credentials: {e}"))?;
     named
         .map(|named| crate::registry::login(store, source, named))
@@ -1084,7 +1084,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
             fetches.retain(|key, _| there.contains(key));
             let mut due = Vec::new();
             for (key, spec, login) in &sources {
-                let Ok(source) = kith_yaml::from_json::<SourceSpec>(spec) else {
+                let Ok(source) = kith_yaml::from_value::<SourceSpec>(spec) else {
                     continue;
                 };
                 // (`approve` is no reason to fetch again: it is about what was fetched.)
@@ -1129,7 +1129,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, local: bool, mut stopping:
                 fetches.clear();
             }
             for (key, spec, _) in &sources {
-                let Ok(source) = kith_yaml::from_json::<SourceSpec>(spec) else {
+                let Ok(source) = kith_yaml::from_value::<SourceSpec>(spec) else {
                     continue;
                 };
                 let every = interval(&source);

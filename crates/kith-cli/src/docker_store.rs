@@ -60,7 +60,7 @@ impl Store for DockerStore {
     }
 
     fn apply(&self, doc: Value) -> Result<(), String> {
-        let resource: Resource = kith_yaml::from_json(&doc).map_err(|e| e.to_string())?;
+        let resource: Resource = kith_yaml::from_value(&doc).map_err(|e| e.to_string())?;
         self.0.apply(vec![resource], false).map(|_| ())
     }
 

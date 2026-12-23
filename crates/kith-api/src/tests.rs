@@ -945,6 +945,28 @@ fn replica_name_limit() {
         .unwrap();
 }
 
+/// Replay takes what an older binary logged: a value under a plain variant's name, and a struct
+/// written as a list with more in it than the struct has. What is stored is what main at bc423f4a
+/// stored (its output, copied here): a member that refused it would drop the whole entry, and its
+/// store would differ from the others'.
+#[test]
+fn replay_takes_what_a_type_has_no_place_for() {
+    let logged = json!({ "apiVersion": "kith.dev/v1", "kind": "Workload", "metadata": { "name": "web" }, "spec": {
+        "strategy": { "rolling": 5 },
+        "template": { "containers": [{ "name": "web", "image": "busybox:1.36",
+            "ports": [["http", 8080, { "tcp": [1] }, null, "more", 9]] }] } } });
+    let logged: Resource = serde_json::from_value(logged).unwrap();
+    let stored = r#"{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"web","namespace":"default"},"spec":{"strategy":"rolling","template":{"containers":[{"name":"web","image":"busybox:1.36","ports":[{"name":"http","port":8080,"protocol":"tcp"}]}]}}}"#;
+    let read = logged.clone().validated().unwrap();
+    assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+    let mut store = Store::default();
+    let config =
+        one("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: beside }\nspec: { data: { a: b } }\n");
+    store.apply_all(vec![config, logged]).unwrap();
+    assert_eq!(store.get("Workload/default/web").unwrap().spec, read.spec);
+    assert!(store.get("ConfigMap/default/beside").is_some());
+}
+
 /// Replay takes what an older binary logged: a dotted Service and namespace are applied, as
 /// they were, because the one-label rule is only at submission (`submitted`), not in `validated`.
 #[test]

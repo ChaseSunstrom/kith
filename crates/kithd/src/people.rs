@@ -251,7 +251,7 @@ pub fn statuses(store: &Store, mesh: Ipv6Addr, people: Ipv6Addr, caught_up: bool
     }
     let mut asked = Vec::new();
     for resource in store.list(Some("RemotePeer")) {
-        let Ok(spec) = kith_yaml::from_json::<RemotePeerSpec>(&resource.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<RemotePeerSpec>(&resource.spec) else {
             continue;
         };
         asked.push(Asked {
@@ -280,7 +280,7 @@ pub fn statuses(store: &Store, mesh: Ipv6Addr, people: Ipv6Addr, caught_up: bool
         out.extend(changed(resource, want));
     }
     for resource in store.list(Some("AccessLevel")) {
-        let Ok(spec) = kith_yaml::from_json::<AccessLevelSpec>(&resource.spec) else {
+        let Ok(spec) = kith_yaml::from_value::<AccessLevelSpec>(&resource.spec) else {
             continue;
         };
         let why = spec.networks.iter().find_map(|net| over(net, mesh, people));
@@ -692,7 +692,7 @@ async fn added(
                 format!("AccessLevel {}: {why}", body.level),
             ));
         }
-        let spec = kith_yaml::from_json::<AccessLevelSpec>(&level.spec);
+        let spec = kith_yaml::from_value::<AccessLevelSpec>(&level.spec);
         let spec = spec.map_err(|e| {
             refuse(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -704,7 +704,7 @@ async fn added(
             .list(Some("RemotePeer"))
             .filter(|peer| peer.metadata.name != body.name)
         {
-            if let Ok(spec) = kith_yaml::from_json::<RemotePeerSpec>(&peer.spec) {
+            if let Ok(spec) = kith_yaml::from_value::<RemotePeerSpec>(&peer.spec) {
                 asked.push(Asked {
                     name: peer.metadata.name.clone(),
                     key: spec.public_key,

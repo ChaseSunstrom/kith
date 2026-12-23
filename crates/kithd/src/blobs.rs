@@ -369,7 +369,7 @@ pub(crate) async fn spill(shared: &Shared, command: Command) -> Result<(Command,
                     "metadata": { "name": name, "namespace": SYSTEM, "annotations": { SPILLED: "true" } },
                     "spec": { "size": size, "copies": copies.max(COPIES) },
                 });
-                resources.push(serde_json::from_value(blob).map_err(|e| e.to_string())?);
+                resources.push(kith_yaml::from_value(&blob).map_err(|e| e.to_string())?);
             }
             _ => {}
         }
@@ -600,7 +600,7 @@ pub(crate) fn wanted(
         "metadata": { "name": name, "namespace": namespace, "annotations": { MADE_BY: who } },
         "spec": spec,
     });
-    let resource = kith_yaml::from_json(&wanted).map_err(|e| e.to_string())?;
+    let resource = kith_yaml::from_value(&wanted).map_err(|e| e.to_string())?;
     Ok(Wanted {
         resource: Some(resource),
         refused: None,
@@ -1500,7 +1500,7 @@ pub async fn put(
         "apiVersion": "kith.dev/v1", "kind": "Blob",
         "metadata": { "name": name, "namespace": namespace }, "spec": spec,
     });
-    let resources = vec![kith_yaml::from_json(&blob).map_err(|e| io(e.to_string()))?];
+    let resources = vec![kith_yaml::from_value(&blob).map_err(|e| io(e.to_string()))?];
     let at = kith_api::store::now();
     let applied = shared.write(Command::Apply { resources, at }).await;
     let what = vec![format!("Blob/{namespace}/{name}")];

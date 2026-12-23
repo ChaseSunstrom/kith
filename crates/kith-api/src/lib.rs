@@ -648,7 +648,7 @@ impl Resource {
             ));
         }
         if self.kind == "DNSZone"
-            && let Ok(zone) = kith_yaml::from_json::<kinds::DnsZoneSpec>(&self.spec)
+            && let Ok(zone) = kith_yaml::from_value::<kinds::DnsZoneSpec>(&self.spec)
         {
             zone.submitted()?;
         }
@@ -674,17 +674,17 @@ impl Resource {
         // a stored one an older binary logged is applied as it was, and the readers are safe for it.
         match self.kind.as_str() {
             "Device" => {
-                if let Ok(spec) = kith_yaml::from_json::<kinds::DeviceSpec>(&self.spec) {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::DeviceSpec>(&self.spec) {
                     spec.submitted()?;
                 }
             }
             "Cluster" => {
-                if let Ok(spec) = kith_yaml::from_json::<kinds::ClusterSpec>(&self.spec) {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::ClusterSpec>(&self.spec) {
                     spec.submitted()?;
                 }
             }
             "KindDefinition" => {
-                if let Ok(spec) = kith_yaml::from_json::<kinds::KindDefinitionSpec>(&self.spec) {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::KindDefinitionSpec>(&self.spec) {
                     spec.submitted()?;
                 }
                 if let Some(shape) = self.spec.get("schema") {
@@ -714,12 +714,12 @@ impl Resource {
         // (A spec that cannot be read is `validated`'s to say, not this.)
         match self.kind.as_str() {
             "NetworkPolicy" => {
-                if let Ok(spec) = kith_yaml::from_json::<kinds::NetworkPolicySpec>(&self.spec) {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::NetworkPolicySpec>(&self.spec) {
                     spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
                 }
             }
             "Backup" => {
-                if let Ok(spec) = kith_yaml::from_json::<kinds::BackupSpec>(&self.spec) {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::BackupSpec>(&self.spec) {
                     spec.submitted().map_err(|msg| format!("spec.{msg}"))?;
                 }
             }
