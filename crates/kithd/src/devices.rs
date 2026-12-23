@@ -533,7 +533,8 @@ fn scan_kept_in(sys: &Path, minor: Minor, dev: &Path, node: &str) -> (Vec<Resour
             .collect();
         let full = format!("{node}-{class}-{dns}");
         let full = full.get(..63).unwrap_or(&full).trim_end_matches(['-', '.']).to_string();
-        let mut labels: BTreeMap<String, String> = labels.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let mut labels: BTreeMap<String, String> =
+            crate::resource_index(labels.into_iter().map(|(k, v)| (k.into(), v)));
         labels.insert("kith.dev/node".into(), node.into());
         labels.insert("class".into(), class.into());
         labels.insert(DISCOVERED.into(), "true".into());

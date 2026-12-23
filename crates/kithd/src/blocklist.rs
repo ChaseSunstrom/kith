@@ -211,7 +211,7 @@ impl Lists {
     /// the store, in the order they win (by key).
     pub async fn round(&mut self, wants: Vec<(Want, Option<Value>)>, now: Instant, cache: &Cache, node: &str) -> Round {
         let live: BTreeMap<String, Option<Value>> =
-            wants.iter().map(|(w, live)| (w.key.clone(), live.clone())).collect();
+            crate::resource_index(wants.iter().map(|(w, live)| (w.key.clone(), live.clone())));
         self.held.retain(|key, _| live.contains_key(key));
         self.written.retain(|key, _| live.contains_key(key));
         let mut used = 0;

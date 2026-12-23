@@ -166,7 +166,7 @@ pub fn custom_kinds(store: &Store) -> BTreeMap<String, bool> {
         let kind = definition.spec["kind"].as_str().unwrap_or_default();
         (kind.to_string(), definition.spec["namespaced"] != false)
     };
-    store.list(Some("KindDefinition")).map(made).collect()
+    crate::resource_index(store.list(Some("KindDefinition")).map(made))
 }
 
 /// The ConfigMap (in `kith-system`, in a namespace) whose `values` releases are given.
@@ -871,12 +871,8 @@ fn upgrade_of<'a>(
         Err(error) => json!({ "version": version, "error": error }),
         Ok(upgraded) => {
             let keyed = |output: &'a Output| -> BTreeMap<String, &'a Resource> {
-                output
-                    .resources
-                    .iter()
-                    .filter(|r| !is_hook(r))
-                    .map(|r| (r.key(), r))
-                    .collect()
+                let resources = output.resources.iter().filter(|r| !is_hook(r));
+                crate::resource_index(resources.map(|r| (r.key(), r)))
             };
             let (had, next) = (keyed(installed), keyed(upgraded));
             let apply: Vec<&String> = next

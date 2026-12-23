@@ -110,7 +110,7 @@ impl Members {
                 },
             ))
         };
-        let mut view: View = heard.iter().filter_map(told).collect();
+        let mut view: View = crate::resource_index(heard.iter().filter_map(told));
         let (cpu, memory) = self.mine;
         view.insert(self.me.clone(), Seen { ago: 0, cpu, memory });
         view

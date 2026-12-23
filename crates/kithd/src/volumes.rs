@@ -730,7 +730,7 @@ pub fn mounts(store: &Store, me: &str) -> BTreeMap<String, BTreeMap<String, Dir>
         }
         Some((key, all))
     });
-    mine.collect()
+    crate::resource_index(mine)
 }
 
 /// The Volumes kept on more than one node: key, where each is now, and how many copies in all.
@@ -757,8 +757,7 @@ pub fn size_of(store: &Store, namespace: &str, name: &str) -> Result<Option<u64>
     let vol = store
         .get(&format!("Volume/{namespace}/{name}"))
         .ok_or(format!("Volume {namespace}/{name} is gone"))?;
-    let spec: VolumeSpec =
-        kith_yaml::from_json(&vol.spec).map_err(|e| format!("Volume {namespace}/{name}: {e}"))?;
+    let spec: VolumeSpec = kith_yaml::from_json(&vol.spec).map_err(|e| format!("Volume {namespace}/{name}: {e}"))?;
     Ok(spec.size.map(|size| size.value() as u64))
 }
 

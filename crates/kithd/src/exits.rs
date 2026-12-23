@@ -50,7 +50,7 @@ impl Exits {
             .iter()
             .map(|(name, up)| (name.clone(), Ok((up.number, up.levels.clone()))));
         // (One that failed is not up: a tunnel kept while its Exit now fails is the failure's.)
-        up.chain(failed).collect()
+        crate::resource_index(up.chain(failed))
     }
 }
 
@@ -206,8 +206,8 @@ fn wanted(shared: &Shared) -> BTreeMap<String, Result<Up, String>> {
                 return Err(format!("its number on this node is Exit {other}'s: name it otherwise"));
             }
             let secret = state.store.get(&format!("Secret/kith-system/{}", spec.secret));
-            let secret = secret
-                .and_then(|secret| kith_yaml::from_json::<kith_api::kinds::SecretSpec>(&secret.spec).ok());
+            let secret =
+                secret.and_then(|secret| kith_yaml::from_json::<kith_api::kinds::SecretSpec>(&secret.spec).ok());
             let text = secret.and_then(|secret| secret.data.get("wg0.conf").cloned());
             let text = text.ok_or_else(|| format!("Secret kith-system/{} has no wg0.conf", spec.secret))?;
             let (tunnel, said) = parse(&text).map_err(|why| format!("wg0.conf: {why}"))?;

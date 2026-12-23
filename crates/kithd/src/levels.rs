@@ -507,7 +507,8 @@ impl Tend {
         let step = |steps: &mut Vec<String>, text: String| steps.push(text);
 
         // 1. Off the device: a peer no longer wanted as it is.
-        let wanted: BTreeMap<u16, &Peer> = w.people.iter().map(|(person, peer)| (person.offset, peer)).collect();
+        let wanted: BTreeMap<u16, &Peer> =
+            crate::resource_index(w.people.iter().map(|(person, peer)| (person.offset, peer)));
         let gone: Vec<u16> = self
             .device
             .iter()

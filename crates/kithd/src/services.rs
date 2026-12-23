@@ -129,7 +129,7 @@ pub fn headless(service: &Resource) -> bool {
 pub fn addresses(store: &Store, prefix: Ipv6Addr) -> BTreeMap<String, Ipv6Addr> {
     let address = |service: &Resource| kith_mesh::service_address(prefix, &namespace(service), &service.metadata.name);
     let services = store.list(Some("Service")).filter(|service| !headless(service));
-    services.map(|service| (service.key(), address(service))).collect()
+    crate::resource_index(services.map(|service| (service.key(), address(service))))
 }
 
 /// Refuse an Apply with a Service whose mesh address another Service has, stored or in the

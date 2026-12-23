@@ -1382,7 +1382,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
             Some((id.to_string(), node.metadata.name.clone()))
         };
         let names: std::collections::BTreeMap<String, String> =
-            store.store.list(Some("Node")).filter_map(named).collect();
+            crate::resource_index(store.store.list(Some("Node")).filter_map(named));
         (
             names,
             kith_store::format_of(&store.store),

@@ -402,7 +402,7 @@ pub fn failed(store: &Store) -> BTreeMap<String, String> {
         let status = store.get(&key)?.status.as_ref()?;
         Some((key, status["handover-error"]["why"].as_str()?.to_string()))
     };
-    crate::volumes::replicated(store).into_iter().filter_map(said).collect()
+    crate::resource_index(crate::volumes::replicated(store).into_iter().filter_map(said))
 }
 
 /// What this node is asked to bring up to date now, to take the Volume over: the Volume, where it
