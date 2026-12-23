@@ -2172,14 +2172,20 @@ fn attached(tree: BorrowedFd, to: &Path, users: Option<BorrowedFd>, flags: u64) 
 /// is made (as Kubernetes makes a subPath), on the step opened before it.
 /// A directory it makes is its parent's user's and group's, with its parent's mode.
 pub fn beneath(dir: &Path, part: &str) -> Result<OwnedFd> {
-    walk(dir, part, true)
+    walk(dir, part, true, false)
+}
+
+/// As [`beneath`], but what it makes is this process's own, for others to read and enter (0755), whoever has
+/// the directory it is in: for a directory of the node's, beneath one that anybody may write to.
+pub fn own_beneath(dir: &Path, part: &str) -> Result<OwnedFd> {
+    walk(dir, part, true, true)
 }
 
 /// As [`beneath`], but a step may enter a mount, which `beneath` refuses: for the directory a
 /// Volume is, whose root may be one (an encrypted Volume's is). What is below that root is then
 /// taken with `beneath`, from the root's own descriptor.
 pub fn beneath_across(dir: &Path, part: &str) -> Result<OwnedFd> {
-    walk(dir, part, false)
+    walk(dir, part, false, false)
 }
 
 /// What is at `part` beneath the directory `dir`, a file or a directory, open (`O_PATH`): with no link
@@ -2216,7 +2222,7 @@ pub fn opened_beneath(dir: BorrowedFd, name: &std::ffi::CStr, flags: i32, mode: 
     }
 }
 
-fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
+fn walk(dir: &Path, part: &str, xdev: bool, own: bool) -> Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let steps: Vec<&str> = part
         .split('/')
@@ -2239,6 +2245,11 @@ fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
                 let mut parent: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe { libc::fstat(at.as_raw_fd(), &mut parent) } < 0 {
                     return Err(Error::last_os_error());
+                }
+                if own {
+                    // SAFETY: these only read who this process is.
+                    (parent.st_uid, parent.st_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+                    parent.st_mode = 0o755;
                 }
                 make_step(&at, &name, &parent, xdev)?
             }
@@ -2389,6 +2400,19 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    #[test]
+    fn what_is_made_for_the_node_is_its_own_under_a_directory_of_everybodys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kith-own-beneath-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let mode = |at: &str| std::fs::metadata(dir.join(at)).unwrap().permissions().mode() & 0o7777;
+        own_beneath(&dir, "a/b").unwrap();
+        beneath(&dir, "c").unwrap();
+        assert_eq!((mode("a"), mode("a/b"), mode("c")), (0o755, 0o755, 0o1777));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_child_has_the_descriptors_it_is_left_and_no_others() {

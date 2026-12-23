@@ -639,8 +639,9 @@ before it reads an argument or opens a listener (`confine.rs`): a mount namespac
 directory (no exec) and, read only, `/etc`, `/usr`, `/nix`, `/dev`, `/sys` and seven files of the node's
 `/proc`; a PID namespace and a `/proc` that shows its own process alone; user and group 4100, no
 capability in any set, `no_new_privs`, and a seccomp allow-list last, under which it makes threads and no
-process. Where a step of it fails nothing is served by it. It ends with the part that has root, and that
-part ends whatever is left of it before it looks at its files again. What stays open:
+process. Where a step of it fails nothing is served by it. It ends with the part that has root. Where it ends by
+itself that part starts another, once whatever was left of it is gone and its files are looked at again; what it
+had asked to run runs on, so this is no cure for a break-in. What stays open:
 
 - **At the default node policy a hole in it is one request from root**: the store may ask for a container
   that is. `--node-policy hardened` is what makes the split a boundary.

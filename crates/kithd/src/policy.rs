@@ -482,7 +482,7 @@ impl std::str::FromStr for Policy {
             } else {
                 let words: Vec<&str> = KEYS.iter().map(|(word, _, _)| *word).collect();
                 return Err(format!(
-                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, low-ports=PORT+PORT, or one of these, or no- before it: {}",
+                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, low-ports=PORT+PORT, own-state=NAME+NAME, or one of these, or no- before it: {}, own-state",
                     words.join(", ")
                 ));
             }

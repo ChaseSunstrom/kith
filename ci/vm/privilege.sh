@@ -143,7 +143,7 @@ EOF
                 sleep 1
             done
             [ "$(said Workload ticker tick | grep -o 'tick: process [0-9]* started at [0-9]*')" = "$before" ] || fail "the pod's process was not the same after kithd was killed"
-            # The serving part killed alone: the root part ends with it, and the keeper starts both again.
+            # The serving part killed alone: the root part goes on and starts another (T-0568).
             [ "$(said_count "$work/n1.log" 'kithd: two processes (--split): the serving part is confined' G)" -ge 2 ] || fail "kithd was not two processes again after it was killed"
             ends=$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)
             cat >"$work/apply.json" <<EOF
@@ -152,17 +152,18 @@ EOF
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills the serving part was not applied"
             waited=0
-            until [ "$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)" -gt "$ends" ]; do
+            until said_in "$work/n1.log" 'kithd: the serving part runs again, confined'; do
                 waited=$((waited + 1))
-                [ "$waited" -lt 1200 ] || fail "kithd did not end with its serving part: $(grep -a 'serving part' "$work/n1.log" | tail -n 3)"
+                [ "$waited" -lt 1200 ] || fail "no other serving part was started: $(grep -a 'serving part' "$work/n1.log" | tail -n 3)"
                 sleep 0.1
             done
-            said_in "$work/n1.log" 'kithd: the serving part ended (signal: 9' || fail "kithd ended, but not as the serving part's end: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
+            said_in "$work/n1.log" 'kithd: the serving part ended (signal: 9' || fail "a serving part was started, but not after one that was killed: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
             ended=$(date +%s%N)
             until patience=1 api 1 GET /v1/resources >/dev/null 2>&1; do
                 [ $(($(date +%s%N) - ended)) -lt 30000000000 ] || fail "kithd did not serve again within 30 s of its serving part's end"
                 sleep 0.05
             done
+            [ "$(said_count "$work/n1.log" 'kithd: init: kithd ended' G)" = "$ends" ] || fail "the root part ended with its serving part: $(grep -a 'kithd' "$work/n1.log" | tail -n 5)"
             [ "$(grep -ac 'Kernel command line' "$work/n1.log")" = "$booted" ] || fail "the machine restarted when the serving part ended"
             ticks=$(said Workload ticker tick | grep -o 'tick [0-9]*' | tail -n 1 | cut -d ' ' -f 2)
             waited=0
@@ -176,16 +177,17 @@ EOF
             # its files cannot be given to the next, and ends itself. The next start does its work all the same,
             # and the node is never one process with root by itself.
             two='kithd: two processes (--split): the serving part is confined'
-            starts=$(said_count "$work/n1.log" "$two" G)
+            another='kithd: the serving part runs again, confined'
+            starts=$(said_count "$work/n1.log" "$another" G)
             cat >"$work/apply.json" <<EOF
 [{"apiVersion":"kith.dev/v1","kind":"Job","metadata":{"name":"plant"},"spec":{"retries":0,"template":{"exec":[
   {"name":"plant","command":["/var/lib/kith/tools/pod","plant","/var/lib/kith/blobs","/nonexistent/x"]}]}}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that plants a link was not applied"
             waited=0
-            until [ "$(said_count "$work/n1.log" "$two" G)" -gt "$starts" ]; do
+            until [ "$(said_count "$work/n1.log" "$another" G)" -gt "$starts" ]; do
                 waited=$((waited + 1))
-                [ "$waited" -lt 600 ] || fail "both parts did not start again over a link where a directory was: $(grep -a 'kithd' "$work/n1.log" | tail -n 8)"
+                [ "$waited" -lt 600 ] || fail "no serving part started again over a link where a directory was: $(grep -a 'kithd' "$work/n1.log" | tail -n 8)"
                 ! said_in "$work/n1.log" 'going on as ONE process' || fail "a link the serving part left made the node one process with root"
                 sleep 0.1
             done
@@ -399,7 +401,7 @@ print((node.get("people") or {}).get("publicKey") or "-", (phone.get("addresses"
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "the Job that kills the serving part was not applied"
             waited=0
-            until said_in "$work/n1.log" 'kithd: people: nobody is let in until both parts run again'; do
+            until said_in "$work/n1.log" 'kithd: people: nobody is let in: the serving part ended'; do
                 waited=$((waited + 1))
                 [ "$waited" -lt 120 ] || fail "the people were left on the device when their serving part ended: $(grep -a 'people\|serving part' "$work/n1.log" | tail -n 5)"
                 sleep 1
@@ -441,5 +443,5 @@ print(json.dumps([{k: node[k] for k in ("apiVersion", "kind", "metadata", "spec"
             done
             [ "$(node_says n1 key)" != "$before" ] || fail "n1 says it replaced its mesh key, and has the one from before"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; kithd's own state, its keys, what holds it and another Volume by its path given to no pod of kith-system, and another directory of the node given; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; started with --people its root part made the device and put a phone on it, let nobody in when the serving part was killed, and the phone again after; with a second node it replaced its mesh key" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod: both started again, the pod the same process; the serving part killed: another started under the same root part, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; kithd's own state, its keys, what holds it and another Volume by its path given to no pod of kith-system, and another directory of the node given; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; started with --people its root part made the device and put a phone on it, let nobody in when the serving part was killed, and the phone again after; with a second node it replaced its mesh key" >&2
             exit 0

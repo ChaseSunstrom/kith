@@ -263,15 +263,24 @@ before it changes anything.) Then:
 
 The root part then does requests on five threads, one a socket (what is done at once; what waits for
 a process; a program run in a container; a volume given to its user; what takes as long as it is big), and
-tells of each unit's end by the events' socket. When the serving
-part ends, the root part does; when the root part ends, the serving part does (`PR_SET_PDEATHSIG`, and the
-end of its input), and with it whatever is in its PID namespace. A stop is told to the root part, which
-passes it on and kills a serving part that has not stopped in 120 s, or that has not said for 5 minutes that
-it runs. What started kithd starts both again. Under kith OS's keeper containers go on, taken back as after
-any end of kithd; on any other system they are started again, as after any end of kithd there. A serving
-part that keeps failing makes its root part wait, up to 10 minutes, before
-it ends (its own count, in `/run/kith/serving-ends`; none on a system that is on trial, which would be
-found good for the wait).
+tells of each unit's end by the events' socket. When the root part ends, the serving part does
+(`PR_SET_PDEATHSIG`, and the end of its input), and with it whatever is in its PID namespace.
+
+**A serving part that ends by itself is followed by another (T-0568)**, and the units, their pods and the mesh go
+on under the root part. In this order: the old process is reaped; the people are taken off their device; the
+five threads finish what they do (60 s, else both parts end); then the wait, which grows with each failure
+up to 10 minutes; then `begins`, `settle`, a new admin socket, new sockets and a new `Told`. The new one takes back what
+runs from what the root part holds, by the mark each unit was started as. What was made and not started, or
+ended meanwhile, is removed, and run again where it is wanted. A program somebody ran in a container ends.
+What was told once stays told: a later serving part that tells it otherwise ends both, for either may be the
+one that lied. Both parts end, and what started kithd starts both, where the system is on trial, a thread of the
+root part panicked, or the next serving part cannot be started. **It heals a crash and not a break-in**: what
+a taken serving part had made runs on, so a unit's output is a file or a pipe and never a socket, which the
+unit would hold on to.
+
+A stop is told to the root part, which passes it on and kills a serving part that has not stopped in 120 s. One
+that has not said for 5 minutes that it runs is killed too, and followed. The count of failures is the root
+part's own, in `/run/kith/serving-ends`; none on a system that is on trial, which would be found good for the wait.
 
 Started without the flag, kithd takes the files back for root and is one process again.
 
@@ -279,7 +288,7 @@ Started without the flag, kithd takes the files back for root and is one process
 being started confined.
 Its view has the whole state directory, held back by whose the files are, and read only `/etc`, `/usr`,
 `/nix`, `/dev`, `/sys` and seven files of the node's `/proc` (`split::SHOWN`). `/dev` is the node's, by its
-own modes. A serving part's end ends kithd and does not restart the machine. The root part has a small
+own modes. A serving part's end does not end the root part, nor restart the machine. The root part has a small
 async runtime, which waits for signals. No line is written for each request. No descriptor of a
 directory crosses to the serving part, which it would lead out of its mount namespace by: the root part
 opens a Volume itself where a unit mounts it, by the parts of its name, and derives an image's root from
@@ -361,7 +370,7 @@ what it is, never for who asked.
 |---|---|---|
 | Listeners | `Bind(address, port, tcp or udp)` → a socket | not a port the root part uses itself; counted |
 | Mesh | `MeshUp(interface, address)` → the public key; `Mesh(interface, peers, addresses)`; `MeshSeen(interface)` → when each peer shook hands (a read, counted as `Seen` and not `Mesh`: the loop asks it every 10 s, for the peers' paths); `MeshDown(interface)`; `MeshResolver(interface, on)` (`--resolver`, T-1260: runs `resolvectl` to send `~kith`, never another domain, to 127.0.0.87 on that link with no default route, or `revert`; the interface must be a label and, to turn it on, the one kith made and up; with no `/run/systemd/resolve` it runs nothing). The port, this node's name and the cluster's range are told the root part once by the serving part (a second telling that differs is refused); the interface and the key's file are the root part's own | the interface is the one kith made; the node's address is the first of the /80 its name gives in the cluster's /48 (`node_address`), and no other, whatever an earlier up or down said; every allowed address is another node's whole /80 in it (not a service's, not this node's own, no IPv4 or IPv4-mapped address and no other length), every address added is a service's; a peer's key is not zero and is no other peer's; an endpoint is not loopback, unspecified, inside the mesh's /48 or at port 0. One bad peer refuses the whole `Mesh` request (fail-closed: nothing of it is set). Requests of the family are one at a time, from the check to the act, and a node is up from before its up is made until a failed up (when it was not up before) or a down that worked says it is not; the private key never leaves the root part. **Not checked**: a peer's keepalive, and an endpoint that is any other address (the serving part's to say: a peer at a wrong public address is a peer that does not answer); that two peers are not allowed the same /80. **Not checked, and it cannot be**: that a peer's key is the node whose address it is given. A node's mesh address comes from its name (`kith-mesh`, `node_address`) and who has which key is the store's word, so a hole in the store can stand at another node's mesh address (and be that node to an NFS share, which knows clients by address). Said in SECURITY.md |
-| People: device | `PeopleUp(mesh range, people's range, this node's name)` → the device `kwg0` up behind its table and rules, with nobody on it: its public key. `PeopleGone` → the device, the table and the rules taken away | the node was started with `--people`: the port, the interface and the networks are its own arguments; the key is made here once in `pki/people.key` (mode 0600) and never leaves; the ranges are told once and another telling is refused; the people's is a ULA /64 outside the mesh's /48. A root part started without `--people` takes away what an earlier start left |
+| People: device | `PeopleUp(mesh range, people's range, this node's name)` → the device `kwg0` up behind its table and rules, with nobody on it: its public key. `PeopleGone` → the device, the table and the rules taken away | the node was started with `--people`: the port, the interface and the networks are its own arguments; the key is made here once in `pki/people.key` (mode 0600) and never leaves; the ranges are told once and another telling is refused; the people's is a ULA /64 outside the mesh's /48, in which no other card of this node has an address. A root part started without `--people` takes away what an earlier start left |
 | People: who and what | `People`, with a file beside it: whether the store is current, the levels (name, networks, Services with their ports, whether kithd's API, the resolver, whether the home's internet) and the people (level, place in 100.89.0.0/16, IPv6 address, public key) → what could not be done | the root part makes the marks, chains, addresses and rules itself, in the order that lets nobody through early. A level's name is a name; its networks lie in `--people-networks` and over none of the cluster's ranges; its Services are the cluster's, each with ports; the API is at the node's own port. A person has a free place that is not the node's, both addresses in the people's ranges, a key that is nobody else's nor the node's, and a level that is there; nobody has an endpoint or an Exit. One wrong thing refuses all of it, **and then nobody is on the device**: the serving part leaves out by itself, with a note, each person or level that is wrong in the store, so only an asker that lies is refused. Where the serving part ends, or asks no good pass for 40 s, nobody is on it either: who was put out meanwhile is not known. Not checked, and it cannot be: that the key is that person's (the store says who is who) |
 | Pods | `PodNode` (once), `Pod(number)`, `PodGone(number)`, `PodSockets(number, count)` → up to 16 sockets made inside the pod's namespace | the number in range and made by this root part; count at most 16; at most 32 unused sockets a pod and a time after which unused ones are closed |
 | Services | `ServiceTable(IPv4 or IPv6, entries)` → the program on the containers' cgroup; `ServiceAddresses(IPv6 set, IPv4 set)` → the loopback's Service addresses (mesh down) | the root part builds the BPF program itself from the entries, and reads the node's network namespace: each Service is inside the cluster's range (IPv6) or this node's (IPv4), each port is sane, and each backend is a unicast address of its family, and not an IPv4 address written in IPv6 (a replica without `pod: true` answers on this node's loopback, which is a backend too: the root part does not tell it from another address here; the range and prefix it is checked against are the ones the serving part told it: `set_services`); the root part refuses a whole table for a bad entry, so kithd leaves an entry it would refuse, and one past 1024 entries or the request's size, to its own proxy, and at most 256 backends an entry (`ServiceTable`); a put of no entries that fails says whether the kernel has such a program there at all; the loopback's addresses are inside the same ranges, at most 4096, and an unchanged set asks nothing (`ServiceAddresses`) |
@@ -528,12 +537,15 @@ initrd, firmware or disk. The same for its directory in memory (pods' keys) and 
   to the VM by it. Its place is its mount and its path inside that file system (`fdinfo`, `mountinfo`), so a link, a
   `..`, a bind mount of a part of the state and a second mount of its disk are all the state. A directory is made
   only beneath what was judged.
-- **Both ways.** Refused is what it is, what is in it, and what contains it, through the mounts beneath as well.
+- **Both ways.** Refused is what it is, what is in it, and what contains it, through the mounts beneath as well. What
+  is mounted in the state directory (the Volumes on another disk, bound there) is kithd's by its own name too.
 - **Disks.** A block device is refused if it is the one the state is on, under it or made of it (`/sys`: partitions,
   mapper, RAID, loop and the loop's file, all of a btrfs), if it shares a volume of LVM's with it (a snapshot, a
-  thin pool), or if the node itself uses it (`O_EXCL`: a mounted file system, swap). On kith OS every partition of
+  thin pool). A loop device is refused with the disk its file is on, though the file itself may be given. On kith OS every partition of
   the state's disk is refused, for one holds the policy. A USB or PCI device that carries the disk is handed out to
   nobody. Another partition or another plain logical volume may be given.
+- **A disk the node itself uses** (mounted, swap, a part of a RAID: `O_EXCL` says busy) is given to no machine either.
+  That has its own words and is lifted by nothing in the policy: two that write one disk ruin it.
 - **What cannot be told is refused**: a mount that is not listed, a disk under a file system that does not name it.
 - **Not asked**: what kithd itself makes in the state for a workload (its Volumes, scratch, map files, a VM's image
   link). `check_mount` lists those places.
@@ -614,6 +626,7 @@ the node's owner allowed the store to ask of this node, and nothing else.
 
 ## When a part dies
 
+(As first designed. What is built is better: a serving part is started again alone, see "The two processes".)
 Either part ending ends kithd, as kithd ending does today. The serving part exits when
 its socket closes (and is sent a signal when its parent dies). The root part, on the
 serving part's exit or a closed socket, closes the encrypted state, unmounts and restarts
@@ -626,10 +639,7 @@ and never anything the boot loader's choice of slot reads (step 3 checks that no
 but the wait reads `kith.failed`). On another OS the root part exits and whatever starts
 kithd starts it again.
 
-Restarting the serving part alone, with containers going on under the root part, would
-be a real gain (a parser's crash would no longer restart the node). It needs the serving
-part to adopt running units from the root part's list, which kithd has no code for
-today. Not in this task; captured.
+Restarting the serving part alone, with containers going on under the root part, is T-0568, built since.
 
 Nothing the root part made outlives it unheld: namespaces are held by its handles,
 mounts are in its mount namespace, and it is process 1. The VM test ends each part in

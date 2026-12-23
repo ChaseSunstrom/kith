@@ -300,8 +300,10 @@ What bounds a peer is on the node that ends its tunnel, in the kernel's own tabl
   included: no rule lets a reply through on the strength of the connection alone.
 - **While kithd starts again, no phone gets in.** On a node started with `--split`, when the process that
   serves the network ends or hangs (40 seconds without a word), every phone comes off the device, so one you
-  deleted meanwhile is not left in. The WireGuard app still says it is connected, and nothing answers. It
-  works again by itself, usually within seconds of kithd's start; nothing has to be done on the phone.
+  deleted meanwhile is not left in. The WireGuard app still says it is connected, and nothing answers. A
+  phone that sends everything through home has no internet at all until then, unless its tunnel is switched
+  off. It works again by itself: within seconds of a crash, after about five minutes when kithd hangs, and
+  later where it keeps failing.
 - **One phone or level that is wrong costs only itself.** It is left out and the Node's status says why
   (`peopleNotes`); everybody else stays.
 - **A node cut off from the cluster serves no phone.** When it has not had a quorum acknowledge
@@ -400,15 +402,24 @@ are read left to right. On kith OS they go at the end of what the config partiti
 
 **kithd's own state is given to no workload.** Its state directory holds the cluster's keys and every
 Secret, so a `kith-system` Volume or a VM's kernel, firmware or disk that is that directory, is in it or
-contains it (`/`, `/var/lib`) is refused, by any name, and so is the disk it is on. Whoever signed makes
-no difference; the unit's status says why. A Volume kithd makes there for a workload is as it was.
+contains it (`/`, `/var/lib`, and `/run`, where its keys in memory are) is refused, by any name, and so is the disk
+it is on. Whoever signed makes no difference; the unit's status says why. A Volume kithd makes there for a
+workload is as it was.
+
+**Before you update**, look at the paths of your `kith-system` Volumes and of your machines' files. An agent
+that mounts `/`, `/var/lib` or `/run` (a monitor, a backup) does not start again after it: give it the
+directories it needs, `/run/udev` and not `/run`. What runs goes on until it is started again, which may be weeks later.
 
 - To keep a machine's kernel or firmware on a kith OS node, whose only disk this is, make a directory of your own in the state
   directory and name it where kithd is started: `--node-policy own-state=machines` gives
   `/var/lib/kith/machines` and nothing of kithd's. `own-state` alone gives everything there, the keys too.
+- **An older kithd does not know this word.** Set it after the update and take it away before you go back: with it
+  an older one does not start, and on kith OS it runs as `hardened`, also when the machine goes back by
+  itself after an update that failed. kith has no command yet that changes this line on an installed node.
+- Where the state is on ZFS or another file system that does not say which disk it is on, no machine is given a
+  disk by its device: use a file, or a Volume.
 - This is not a wall around a workload that is root on the node: an exec unit, `kith run` and a writable
   `/etc` reach the state another way. `hardened` is what refuses those.
-- After an update, look for units that say `own-state` when they start again.
 
 `kithd --split` runs the part that reads the network without root: see [kithd as two processes](#kithd-as-two-processes).
 
@@ -437,7 +448,9 @@ without, and only with a version whose own test of it has passed: `sh ci/vm.sh -
 source of the version you install, runs a node with the flag in a virtual machine.
 
 **A node that has the flag already becomes two processes with this update.** Before, the flag gave kithd
-one process that asked itself. Take it away before you update, unless you want what is described here.
+one process that asked itself. Take it away before you update, unless you want what is described here. That
+goes for a node with `--people` too, which was one process until now: there a level that names an `exit` has
+no internet, and shares, backups and updates of kith OS stop.
 
 `kithd --split` (or `KITH_SPLIT=true`) is off by default. With it kithd is two processes. The one
 you start keeps root and does only what is on a typed list. It starts the other, which does all that
@@ -480,6 +493,7 @@ A node started with `--split` does not do these yet:
 | What | What you see |
 |---|---|
 | `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
+| the internet of a person's level by an `exit` | the Node's `peopleNotes` say so |
 | exits, seats, VMs, a Workload's Identity, a Volume another node shares | the Workload says so |
 | a Volume's files read or written by `kith`, `kith run`, netboot, encrypting a node that runs, adding a FIDO2 key | the command says so |
 | giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |
@@ -494,11 +508,12 @@ with a warning in its log. One that was waits, says why at its console and tries
 takes: what is in the way may be what somebody who took the second process left there to have root on the
 network again. Taking the flag out of the node's config is what makes it one process.
 
-If either process ends, the other does, and what started kithd (systemd, or kith OS) starts both again.
-**On kith OS containers go on running through that. On any other system they are started again**, as when
-kithd is started again there without the flag. When the second process keeps failing, the first waits
-longer each time before it ends, up to 10 minutes, and says so. One that does not say for 5 minutes that
-it runs is ended the same way.
+If the second process ends, the first starts another, and containers go on running through that. If the first
+ends, so does the second, and what started kithd (systemd, or kith OS) starts both again: **on kith OS
+containers go on through that too; on any other system they are started again**, as when kithd is started
+again there without the flag. When the second process keeps failing, the first waits longer each time
+before it starts another, up to 10 minutes, and says so. One that does not say for 5 minutes that it runs is
+ended and started again the same way. A command that runs in a container (`kith exec`) ends with it.
 
 An ext4 file system keeps a twentieth of itself back for root, and one process goes on writing the store
 from it when a Volume has filled the disk. On kith OS that is the second process's too. Elsewhere give it

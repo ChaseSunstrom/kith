@@ -8,10 +8,11 @@
 //! by it the root part says what the node is ([`Told`]), with the other descriptors beside it, and
 //! afterwards what happens ([`Event`]). The other five carry requests (`root_part::serving`).
 //!
-//! Their lives are tied. The root part's end kills the serving part (`PR_SET_PDEATHSIG`, set before the
-//! filter that refuses to take it off); the serving part is the first process of a PID namespace and may
-//! make threads only, so nothing it made is left when it ends; and its end, however it ends, ends the
-//! root part. What starts kithd (the keeper, systemd) starts both again.
+//! The root part's end kills the serving part (`PR_SET_PDEATHSIG`, set before the filter that refuses to
+//! take it off); the serving part is the first process of a PID namespace and may make threads only, so
+//! nothing it made is left when it ends. One that ends by itself is followed by another, and what runs goes
+//! on under the root part ([`attend`]); where that cannot be, the root part ends too, and what starts kithd
+//! (the keeper, systemd) starts both again.
 //!
 //! Nothing of the state directory moves: the serving part's files are given to its user where they
 //! are ([`settle`]), at each start, once the serving part of before has ended for certain, and given
@@ -1095,33 +1096,195 @@ pub enum Over {
     Failed(String),
 }
 
-/// What ended a wait of [`attend`].
+/// What ended a wait of [`life`].
 enum Woke {
     Stop { off: bool },
     Child,
     Closed,
 }
 
-/// The root part's life from here: does the requests, tells what happens, passes on that kithd is to
-/// stop, and returns once the serving part has ended. Call it on the thread that started it.
+/// How long the lanes of a serving part that ended have to finish what they do. Past it both parts end: the
+/// files it had are not looked through while a request of its is still being done.
+const JOINED: Duration = Duration::from_secs(60);
+/// Where the ends of serving parts are counted ([`rest`]).
+pub const ENDS: &str = "/run/kith/serving-ends";
+
+/// The serving part that hears what happens now, if there is one, and what is woken where it does not.
+type Hearing = Arc<Mutex<Option<(UnixDatagram, Arc<tokio::sync::Notify>)>>>;
+
+/// What stops kithd, and that a child of it ended: heard from before the first serving part to after the last.
+struct Signals {
+    term: tokio::signal::unix::Signal,
+    int: tokio::signal::unix::Signal,
+    children: tokio::signal::unix::Signal,
+}
+
+/// The root part's life from here: does the requests, tells what happens, and passes on that kithd is to
+/// stop. A serving part that ends by itself is followed by another, made by `again` (T-0568): the units, the
+/// pods and the mesh are held here and go on. Returns once one has ended that no other follows: it was told to
+/// stop, or ended well, or the next cannot be made. Call it on the thread that started the first: the kernel
+/// ends a serving part with the thread that made it.
+///
+/// This heals a crash and not a break-in: what a serving part that was taken made here runs on.
 pub fn attend(
-    running: Running,
+    first: Running,
+    again: &mut dyn FnMut() -> Result<Running, String>,
     holding: Holding,
     told: std::sync::mpsc::Receiver<Event>,
     tell: std::sync::mpsc::Sender<Event>,
     rt: &tokio::runtime::Runtime,
     early: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
 ) -> Result<Over, String> {
+    let holding = Arc::new(holding);
+    let over = lives(first, again, &holding, told, tell, rt, early);
+    // (However it ended, an error too, and before any wait: nobody says now who was put out meanwhile. The next
+    // start lets in who still may.)
+    holding.rest.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(people) = &holding.rest.people {
+        let people = people.lock().unwrap_or_else(|e| e.into_inner());
+        crate::people::take_away();
+        drop(people);
+        if !matches!(over, Ok(Over::Well)) {
+            eprintln!("kithd: people: nobody is let in until both parts run again");
+        }
+    }
+    over
+}
+
+/// The serving parts of [`attend`], one after the other.
+fn lives(
+    first: Running,
+    again: &mut dyn FnMut() -> Result<Running, String>,
+    holding: &Arc<Holding>,
+    told: std::sync::mpsc::Receiver<Event>,
+    tell: std::sync::mpsc::Sender<Event>,
+    rt: &tokio::runtime::Runtime,
+    early: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+) -> Result<Over, String> {
+    let no_thread = |e: std::io::Error| format!("no thread for the root part: {e}");
+    let thread = |name: &str| std::thread::Builder::new().name(name.into());
+    let hearing: Hearing = Arc::default();
+    {
+        let hearing = hearing.clone();
+        thread("root-events")
+            .spawn(move || {
+                for event in told {
+                    let text = serde_json::to_vec(&event).expect("an event is JSON");
+                    // (With no serving part it is told to nobody: the next asks how things are.)
+                    let to = hearing.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((events, closed)) = &*to
+                        && kith_dm_sys::send_fds(events.as_fd(), &text, &[]).is_err()
+                    {
+                        closed.notify_one();
+                    }
+                }
+            })
+            .map_err(no_thread)?;
+    }
+    let ended = Arc::new((Mutex::new(false), Condvar::new()));
+    {
+        let (holding, ended, tell) = (holding.clone(), ended.clone(), tell.clone());
+        thread("root-units-end")
+            .spawn(move || watch(&holding, &ended, &tell))
+            .map_err(no_thread)?;
+    }
+    let mut signals = rt
+        .block_on(async {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (term, int) = early.map_or_else(crate::stops, Ok)?;
+            let children = signal(SignalKind::child())?;
+            Ok::<_, std::io::Error>(Signals { term, int, children })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut running = first;
+    loop {
+        let (over, lanes) = life(running, holding, &hearing, &ended, &tell, rt, &mut signals)?;
+        let Over::Failed(why) = over else { return Ok(over) };
+        // (Nobody says now who was put out: nobody is let in until the next one does.)
+        if let Some(people) = &holding.rest.people {
+            people.lock().unwrap_or_else(|e| e.into_inner()).let_nobody("ended");
+        }
+        // (A system on trial is not to be found good for its root part's long life: it ends, as it did.)
+        if crate::os::on_trial() {
+            return Ok(Over::Failed(why));
+        }
+        if PANICKED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Over::Failed(why));
+        }
+        if holding.rest.at_odds.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Over::Failed(format!(
+                "{why}: it told other facts of this node than the first did"
+            )));
+        }
+        if !joined(lanes, JOINED) {
+            return Ok(Over::Failed(format!(
+                "{why}, and what it asked is not done after {} s",
+                JOINED.as_secs()
+            )));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let wait = rest(Path::new(ENDS), now.unwrap_or_default());
+        eprintln!(
+            "kithd: {why}: what runs goes on, and it is started again in {} s",
+            wait.as_secs()
+        );
+        if rt.block_on(stopped_meanwhile(&mut signals, wait)) {
+            return Ok(Over::Well);
+        }
+        holding.rest.again();
+        running = match again() {
+            Ok(running) => {
+                eprintln!("kithd: the serving part runs again, confined");
+                running
+            }
+            Err(e) => return Ok(Over::Failed(format!("{why}, and no other could be started: {e}"))),
+        };
+    }
+}
+
+/// Whether all `lanes` end within `limit`.
+fn joined(lanes: Vec<std::thread::JoinHandle<()>>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while lanes.iter().any(|lane| !lane.is_finished()) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Whether kithd is told to stop within `wait`.
+async fn stopped_meanwhile(signals: &mut Signals, wait: Duration) -> bool {
+    tokio::select! {
+        biased;
+        _ = signals.term.recv() => crate::init::POWER_OFF.store(true, std::sync::atomic::Ordering::Relaxed),
+        _ = signals.int.recv() => {}
+        () = crate::init::BUTTON.notified() => {}
+        () = tokio::time::sleep(wait) => return false,
+    }
+    true
+}
+
+/// The life of one serving part, from its start to its end: how it ended, and the threads that did what it
+/// asked, which end by themselves.
+fn life(
+    running: Running,
+    holding: &Arc<Holding>,
+    hearing: &Hearing,
+    ended: &(Mutex<bool>, Condvar),
+    tell: &std::sync::mpsc::Sender<Event>,
+    rt: &tokio::runtime::Runtime,
+    signals: &mut Signals,
+) -> Result<(Over, Vec<std::thread::JoinHandle<()>>), String> {
     let Running {
         mut child,
         _awaited,
         events,
         lanes,
     } = running;
-    let holding = Arc::new(holding);
     let closed = Arc::new(tokio::sync::Notify::new());
-    let thread = |name: &str| std::thread::Builder::new().name(name.into());
-    let no_thread = |e: std::io::Error| format!("no thread for the root part: {e}");
+    let mut served = Vec::new();
     for (lane, name) in lanes
         .into_iter()
         .zip(["root-quick", "root-units", "root-enter", "root-give", "root-bulk"])
@@ -1133,49 +1296,28 @@ pub fn attend(
             let panicked = std::panic::catch_unwind(served).is_err();
             if panicked {
                 eprintln!("kithd: the root part ended in a panic: ending, to start both parts again");
+                PANICKED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             closed.notify_one();
         };
-        thread(name).spawn(serve).map_err(no_thread)?;
+        let thread = std::thread::Builder::new().name(name.into()).spawn(serve);
+        served.push(thread.map_err(|e| format!("no thread for the root part: {e}"))?);
     }
-    let ended = Arc::new((Mutex::new(false), Condvar::new()));
-    {
-        let (holding, ended, tell) = (holding.clone(), ended.clone(), tell.clone());
-        thread("root-units-end")
-            .spawn(move || watch(&holding, &ended, &tell))
-            .map_err(no_thread)?;
-    }
-    {
-        let closed = closed.clone();
-        thread("root-events")
-            .spawn(move || {
-                for event in told {
-                    let text = serde_json::to_vec(&event).expect("an event is JSON");
-                    if kith_dm_sys::send_fds(events.as_fd(), &text, &[]).is_err() {
-                        break;
-                    }
-                }
-                closed.notify_one();
-            })
-            .map_err(no_thread)?;
-    }
+    *hearing.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, closed.clone()));
     crate::clock::pass_on(tell.clone());
-    rt.spawn(pass_leases(crate::init::leases(), tell.clone()));
+    let leases = rt.spawn(pass_leases(crate::init::leases(), tell.clone()));
     let mut asked: Option<Instant> = None;
     let begun = Instant::now();
     let mut hung = false;
     let status = rt.block_on(async {
-        let (mut term, mut int) = early.map_or_else(crate::stops, Ok).map_err(|e| e.to_string())?;
-        let mut children =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).map_err(|e| e.to_string())?;
         loop {
             let woke = tokio::select! {
-                _ = term.recv() => Woke::Stop { off: true },
-                _ = int.recv() => Woke::Stop { off: false },
+                _ = signals.term.recv() => Woke::Stop { off: true },
+                _ = signals.int.recv() => Woke::Stop { off: false },
                 () = crate::init::BUTTON.notified() => {
                     Woke::Stop { off: crate::init::POWER_OFF.load(std::sync::atomic::Ordering::Relaxed) }
                 }
-                _ = children.recv() => Woke::Child,
+                _ = signals.children.recv() => Woke::Child,
                 () = tokio::time::sleep(LOOK) => Woke::Child,
                 () = closed.notified() => Woke::Closed,
             };
@@ -1211,9 +1353,12 @@ pub fn attend(
             if asked.is_none() && !lives && !hung {
                 hung = true;
                 eprintln!(
-                    "kithd: the serving part has not said for {} s that it runs: killed, to start both parts again",
+                    "kithd: the serving part has not said for {} s that it runs: killed",
                     beat.unwrap_or(begun).elapsed().as_secs()
                 );
+                let _ = child.kill();
+            }
+            if holding.rest.at_odds.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = child.kill();
             }
             // (Looked at each `LOOK` at the latest.)
@@ -1225,7 +1370,10 @@ pub fn attend(
                 let _ = child.kill();
             }
         }
-    })?;
+    });
+    leases.abort();
+    // (Its end of the events' socket with it: what happens now is told to nobody.)
+    *hearing.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // (What goes through a tree on the state disk ends where it is, and is waited for a moment, as one
     // process does: the disk may be unmounted next.)
     holding.rest.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1237,8 +1385,12 @@ pub fn attend(
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    Ok(over(asked.is_some(), &status))
+    Ok((over(asked.is_some(), &status?), served))
 }
+
+/// A lane of the root part ended in a panic: what it held may be half done, and no other serving part is
+/// given it.
+static PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What an end of the serving part is. Told to stop, it is over however it went.
 fn over(asked: bool, status: &std::process::ExitStatus) -> Over {
@@ -1297,8 +1449,9 @@ fn watch(holding: &Holding, ended: &(Mutex<bool>, Condvar), tell: &std::sync::mp
             kith_runtime::reap_orphans(&mains);
         }
         drop(still);
-        if let Some(people) = &holding.rest.people {
-            people.lock().unwrap_or_else(|e| e.into_inner()).lapse();
+        // (Not waited for: a part whose pass is being made has not lapsed.)
+        if let Some(Ok(mut people)) = holding.rest.people.as_ref().map(Mutex::try_lock) {
+            people.lapse();
         }
         if guarded.elapsed() >= GUARD {
             guarded = Instant::now();
@@ -2268,6 +2421,16 @@ mod tests {
         );
         std::fs::write(dir.join("volume-keys/n2/default/data"), "x").unwrap();
         assert!(unsplittable(&[], &dir).unwrap().contains("keys of other nodes"));
+    }
+
+    #[test]
+    fn the_lanes_of_a_serving_part_that_ended_are_waited_for_and_not_for_ever() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let slow = || std::thread::spawn(|| std::thread::sleep(Duration::from_millis(30)));
+        assert!(joined(vec![slow(), slow()], Duration::from_secs(30)));
+        let stuck = std::thread::spawn(move || drop(wait.recv()));
+        assert!(!joined(vec![slow(), stuck], Duration::from_millis(60)));
+        drop(go);
     }
 
     #[test]

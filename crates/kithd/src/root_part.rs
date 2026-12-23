@@ -1221,6 +1221,10 @@ pub trait Hands {
     fn facts(&self, _: &Self::Made) -> Facts {
         Facts::default()
     }
+    /// Whether its process ended, and how is known: it is no unit that runs.
+    fn ended(&self, _: &Self::Made) -> bool {
+        false
+    }
     /// The units an earlier run left, but `kept`, removed; those that would not go, with their
     /// device nodes.
     fn sweep(&self, _: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Self::Made)> {
@@ -1612,6 +1616,10 @@ impl Hands for Today<'_> {
 
     fn facts(&self, made: &Made) -> Facts {
         made.facts()
+    }
+
+    fn ended(&self, made: &Made) -> bool {
+        made.is_reaped()
     }
 
     fn sweep(&self, kept: &BTreeSet<String>) -> Vec<(String, Vec<PathBuf>, Made)> {
@@ -2861,6 +2869,10 @@ mod tests {
         fn exec(&self, id: &str, _: &Unit, _: File, _: File) -> Result<String, String> {
             self.said("exec");
             Ok(id.into())
+        }
+
+        fn ended(&self, made: &String) -> bool {
+            self.failing.lock().unwrap().iter().any(|id| id == made)
         }
 
         fn adopt(&self) -> BTreeMap<String, (String, String)> {
@@ -5827,7 +5839,7 @@ mod tests {
             let held =
                 json!({"Create": {"id": "w_a_b_0_c", "image": Image::default(), "unit": plain(), "volumes": [0]}});
             let exec = json!({"Exec": {"id": "w_a_b_0_x", "unit": plain()}});
-            let cases: [(Value, Vec<BorrowedFd>, &str); 11] = [
+            let cases: [(Value, Vec<BorrowedFd>, &str); 12] = [
                 // More files than the call takes is refused as it is read, before it is queued...
                 (
                     as_call(ask("127.0.0.1", 0, Proto::Tcp)),
@@ -5843,8 +5855,9 @@ mod tests {
                 // A held volume needs its directory beside the two, and a mount the unit has.
                 (held.clone(), vec![file.as_fd(); 2], "two files"),
                 (held.clone(), vec![file.as_fd(); 3], "has 0 mounts"),
-                (create.clone(), vec![dir.as_fd(), file.as_fd()], "not a file, a pipe"),
-                (exec.clone(), vec![file.as_fd(), device.as_fd()], "not a file, a pipe"),
+                (create.clone(), vec![dir.as_fd(), file.as_fd()], "not a file or a pipe"),
+                (exec.clone(), vec![file.as_fd(), device.as_fd()], "not a file or a pipe"),
+                (exec.clone(), vec![file.as_fd(), pipe.as_fd()], "not a file or a pipe"),
                 // A layer that is no regular file would be read for ever.
                 (
                     as_call(unpack_ask(&sha(b"x"), "{}")),

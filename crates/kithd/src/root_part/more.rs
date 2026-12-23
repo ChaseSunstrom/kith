@@ -342,6 +342,11 @@ pub struct Rest {
     pub lock: Option<Mutex<crate::crypt::Keeper>>,
     /// The people's device, on a node started with `--people`.
     pub people: Option<Mutex<crate::levels::Part>>,
+    /// How many serving parts there were before this one.
+    pub before: std::sync::atomic::AtomicUsize,
+    /// This serving part tells the node's own facts otherwise than the first did, which are told once: one of
+    /// them lied, and which is not known. Both parts end ([`crate::split::attend`]).
+    pub at_odds: std::sync::atomic::AtomicBool,
     /// When the serving part last said that it runs.
     pub beat: Mutex<Option<std::time::Instant>>,
     /// kithd stops: what takes as long as a tree is big ends where it is.
@@ -360,6 +365,35 @@ impl Rest {
             events: Some(events),
             ..Rest::default()
         }
+    }
+
+    /// What was the serving part's that ended is let go, for the next to begin as the first did. What runs, the
+    /// pods, the mesh and what was told once stay.
+    pub fn again(&self) {
+        self.before.fetch_add(1, Ordering::Relaxed);
+        self.stopping.store(false, Ordering::Relaxed);
+        *self.beat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // (Programs run for somebody who was on the other end: nobody is.)
+        let entered = std::mem::take(&mut *self.entered.lock().unwrap_or_else(|e| e.into_inner()));
+        entered.into_values().for_each(|held| held.kill());
+    }
+
+    /// An error once the serving part ended, or is told to: what it asked before that and is done only now is not
+    /// to undo what was taken away with it. (Asked with the lock held of what it is about.)
+    fn serves(&self) -> Result<(), String> {
+        match self.stopping.load(Ordering::Relaxed) {
+            true => Err("kithd stops, or the part that asked has ended".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// `told`, which is refused where it differs from what was told before: by a later serving part that is
+    /// for both parts to end over.
+    fn once(&self, told: Result<(), String>) -> Result<(), String> {
+        if told.is_err() && self.before.load(Ordering::Relaxed) > 0 {
+            self.at_odds.store(true, Ordering::Relaxed);
+        }
+        told
     }
 
     /// Why a pod is not made as asked, or `Ok`: its network on the mesh is this node's own, worked out
@@ -402,7 +436,8 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         Ok(today.pods()?.lock().expect("nothing panics holding the pods"))
     };
     match more {
-        More::Tell(tell) => done(tell.tell(book, rest, &state)),
+        More::Tell(claim @ Tell::Claim(_)) => done(claim.tell(book, rest, &state)),
+        More::Tell(tell) => done(rest.once(tell.tell(book, rest, &state))),
         More::Open { address, port, proto } => {
             let at = SocketAddr::new(address, port);
             let made = match proto {
@@ -602,11 +637,11 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         }
         More::PeopleUp { mesh, people, name } => {
             let part = rest.people.as_ref().ok_or("this node was started without --people")?;
-            rest.told(mesh, name)?;
-            let key = part
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .up(&state, (mesh, people));
+            rest.once(rest.told(mesh, name))?;
+            let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
+            rest.serves()?;
+            let key = part.up(&state, (mesh, people));
+            drop(part);
             // (Up or not: the tables of the pods are of a node with the people's table, or without.)
             pods()?.served_again();
             Ok((Said::Key(key?), Vec::new()))
@@ -614,12 +649,16 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         More::People => {
             let part = rest.people.as_ref().ok_or("this node was started without --people")?;
             let asked: crate::levels::Asked = read_whole(files.remove(0), MOST_PEOPLE)?;
-            let notes = part.lock().unwrap_or_else(|e| e.into_inner()).pass(asked)?;
+            let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
+            rest.serves()?;
+            let notes = part.pass(asked)?;
             Ok((Said::Notes(notes), Vec::new()))
         }
         More::PeopleGone => {
-            rest.people.as_ref().ok_or("this node was started without --people")?;
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            let part = part.lock().unwrap_or_else(|e| e.into_inner());
             crate::people::take_away();
+            drop(part);
             pods()?.served_again();
             done(Ok(()))
         }

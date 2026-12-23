@@ -450,7 +450,8 @@ fn hold_under(
         if !kind.is_file() && !kind.is_block_device() {
             return Err(said(&"a machine is given a file or a disk, and it is neither"));
         }
-        if let Some(why) = own.refusal(policy, &path, file.as_fd()) {
+        let refused = own.refusal(policy, &path, file.as_fd());
+        if let Some(why) = refused.or_else(|| crate::own_state::in_use(&path, file.as_fd())) {
             return Err(why);
         }
         let open = format!("/proc/self/fd/{}", file.as_raw_fd());

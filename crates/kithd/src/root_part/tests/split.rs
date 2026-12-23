@@ -342,6 +342,87 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
     assert_eq!(root.hands.reached(), ["create", "start", "kill", "delete"]);
 }
 
+/// A serving part that ended is followed by another (T-0568): what runs is told to it by what it was started
+/// as and is a unit still; what was not started, or ended meanwhile, is gone.
+#[test]
+fn the_next_serving_part_takes_back_what_runs_and_nothing_else() {
+    let (book, state) = book("taken-again");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
+    root.hands.adopting(["w_old_b_0_c"]);
+    let units = socket::Units::default();
+    let life = |then: &dyn Fn(&Socket)| {
+        let (socket, end) = Socket::pair(Duration::from_secs(30)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| socket::serve_units(&root, end, &confined(), &units));
+            then(&socket);
+            drop(socket);
+        });
+    };
+    let image = lying(DIGEST);
+    let made = |socket: &Socket, id: &str| {
+        let (unit, out, err) = (&plain(), written(), written());
+        let (id, image) = (id, &image);
+        socket
+            .create(Create {
+                id,
+                image,
+                unit,
+                out,
+                err,
+            })
+            .unwrap()
+    };
+    life(&|socket| {
+        assert_eq!(socket.adopt().into_keys().collect::<Vec<_>>(), ["w_old_b_0_c"]);
+        for id in ["w_runs_b_0_c", "w_ends_b_0_c"] {
+            socket.start(made(socket, id), id, "ab12").unwrap();
+        }
+        made(socket, "w_half_b_0_c");
+    });
+    root.hands.adopting([]);
+    root.hands.fail("w_ends_b_0_c", true);
+    for _ in 0..2 {
+        life(&|socket| {
+            let mut taken = socket.adopt();
+            let marks: Vec<(&str, &str)> = taken.iter().map(|(id, (_, mark))| (&**id, &**mark)).collect();
+            assert_eq!(marks, [("w_old_b_0_c", "mark"), ("w_runs_b_0_c", "ab12")]);
+            assert!(socket.remains().is_empty());
+            // It is a unit made here: one that is asked for again is refused, and it is killed as before.
+            let (mut held, _) = taken.remove("w_runs_b_0_c").unwrap();
+            assert_eq!(socket.kill(&mut held, "w_runs_b_0_c"), Ok(()));
+        });
+    }
+    assert!(!units.has("w_half_b_0_c") && !units.has("w_ends_b_0_c") && units.has("w_runs_b_0_c"));
+    assert_eq!(root.hands.reached().iter().filter(|call| **call == "delete").count(), 2);
+}
+
+/// What a node is is told once. A later serving part that tells it otherwise may be the honest one, after
+/// one that lied: neither is believed, and both parts end.
+#[test]
+fn a_later_serving_part_that_tells_another_node_ends_both() {
+    let (book, _state) = book("at-odds");
+    let held = Held3::default();
+    let root = held.root(&book);
+    let node = |name: &str| {
+        more(More::Tell(Tell::Node {
+            prefix: "fd12:3456:789a::".parse().unwrap(),
+            name: name.into(),
+        }))
+    };
+    let odds = || held.rest.at_odds.load(Ordering::Relaxed);
+    assert!(root.request(node("desk")).is_ok());
+    assert!(
+        root.request(node("other")).is_err() && !odds(),
+        "the first one is only refused"
+    );
+    held.rest.stopping.store(true, Ordering::Relaxed);
+    held.rest.again();
+    assert!(!held.rest.stopping.load(Ordering::Relaxed), "it does not begin stopped");
+    assert!(root.request(node("desk")).is_ok() && !odds());
+    assert!(root.request(node("other")).is_err() && odds());
+}
+
 /// The five sockets of a serving part, each served by `root` in a thread of its own while `then` runs.
 fn over_lanes(root: &Direct<Fake>, then: impl FnOnce(&Socket)) {
     let units = socket::Units::default();

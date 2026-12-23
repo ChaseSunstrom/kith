@@ -6,8 +6,8 @@
 //! it is on (`fdinfo`) and its path inside that file system (`mountinfo`), never the text it was asked
 //! by. A link, a `..` and a bind mount of the state under another name all come out as the state.
 //! Refused is the state, what is in it and what contains it, and a block device that is the one it is
-//! on, under it or made of it, a snapshot of it, or any that the node itself uses. What cannot be told is
-//! refused.
+//! on, under it or made of it, or a snapshot of it. What is mounted in the state directory is kithd's as the
+//! rest of it is. What cannot be told is refused.
 //!
 //! Only the node's own policy lifts it (`--node-policy own-state`, or `own-state=NAME` for a directory in it
 //! that is the owner's and not kithd's: on kith OS there is no other disk to put a machine's kernel on). What kithd makes in its state for
@@ -155,34 +155,75 @@ fn chain(mounts: &Mounts, place: Place) -> Result<Vec<Place>, String> {
     }
 }
 
-/// How the thing at `at` on the mount `on` overlaps kithd's own at `own` on `own_on`, if it does. The
-/// directories right in that called as `given` says are the node's owner's, and so is what is in them.
-fn overlaps(
-    mounts: &Mounts,
+/// The places that are kithd's with the one at `own` on the mount `own_on`: that, and the root of all that is
+/// mounted in it, which is of another file system or of another place of this one (a disk of its own for the
+/// Volumes, a bind mount). Each with what it is called. The directories right in it called as `given` says are
+/// the node's owner's, and so is what is mounted there.
+fn kithds<'a>(
+    mounts: &'a Mounts,
     given: &BTreeSet<String>,
-    (own_on, own): (u64, &Path),
+    (own_on, own): (u64, &'a Path),
+) -> Result<Vec<(Place, &'a Path)>, String> {
+    let mut places = vec![(placed(mounts, own_on, own)?, own)];
+    for (number, mount) in mounts {
+        let Ok(inside) = mount.at.strip_prefix(own) else {
+            continue;
+        };
+        let Some(first) = inside.components().next() else {
+            continue;
+        };
+        if !first.as_os_str().to_str().is_some_and(|first| given.contains(first)) {
+            places.push((placed(mounts, *number, &mount.at)?, mount.at.as_path()));
+        }
+    }
+    Ok(places)
+}
+
+/// How the thing at `at` on the mount `on` overlaps kithd's own at `own` on `own_on` ([`kithds`]), if it does:
+/// the word for it, and with which part.
+fn overlaps<'a>(
+    mounts: &'a Mounts,
+    given: &BTreeSet<String>,
+    own: (u64, &'a Path),
     (on, at): (u64, &Path),
-) -> Result<Option<&'static str>, String> {
-    let state = placed(mounts, own_on, own)?;
+) -> Result<Option<(&'static str, &'a Path)>, String> {
+    let kept = kithds(mounts, given, own)?;
+    let state = &kept[0].0;
     let thing = placed(mounts, on, at)?;
     let within = |inner: &Place, outer: &Place| inner.dev == outer.dev && inner.path.starts_with(&outer.path);
-    if state == thing || (within(&thing, &state) && within(&state, &thing)) {
-        return Ok(Some("is"));
-    }
-    let kithds = |place: &Place| {
-        let inside = place.path.strip_prefix(&state.path).ok();
-        let first = inside.and_then(|inside| inside.components().next()?.as_os_str().to_str());
-        within(place, &state) && !first.is_some_and(|first| given.contains(first))
-    };
-    if chain(mounts, thing.clone())?.iter().any(kithds) {
-        return Ok(Some("is in"));
+    let way = chain(mounts, thing.clone())?;
+    for (place, called) in &kept {
+        if within(&thing, place) && within(place, &thing) {
+            return Ok(Some(("is", *called)));
+        }
+        // (Of the directories right in the state directory some may be the owner's.)
+        let owners = |at: &Place| {
+            let first = at
+                .path
+                .strip_prefix(&place.path)
+                .ok()
+                .and_then(|rest| rest.components().next());
+            let first = first.and_then(|first| first.as_os_str().to_str());
+            place == state && first.is_some_and(|first| given.contains(first))
+        };
+        if way.iter().any(|at| within(at, place) && !owners(at)) {
+            return Ok(Some(("is in", *called)));
+        }
     }
     // (What is mounted beneath a directory goes with it into a container.)
-    let holds = chain(mounts, state.clone())?.iter().any(|place| within(place, &thing));
-    let beneath = mounts.values().filter(|mount| mount.at.starts_with(at)).any(|mount| {
-        mount.dev == state.dev && (mount.root.starts_with(&state.path) || state.path.starts_with(&mount.root))
-    });
-    Ok((holds || beneath).then_some("contains"))
+    for (place, called) in &kept {
+        let holds = match place == state {
+            true => chain(mounts, state.clone())?.iter().any(|at| within(at, &thing)),
+            false => within(place, &thing),
+        };
+        let beneath = mounts.values().filter(|mount| mount.at.starts_with(at)).any(|mount| {
+            mount.dev == place.dev && (mount.root.starts_with(&place.path) || place.path.starts_with(&mount.root))
+        });
+        if holds || beneath {
+            return Ok(Some(("contains", *called)));
+        }
+    }
+    Ok(None)
 }
 
 /// A thing of the node, opened without being read: which mount it is on and what it is called there.
@@ -243,6 +284,31 @@ pub fn nearest(path: &Path) -> std::io::Result<(OwnedFd, PathBuf)> {
         }
     }
     Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// Why the disk `thing`, asked for as `named`, is given to no machine: the node itself uses it (a file system
+/// that is mounted, swap, a part of a RAID). Two that write one disk ruin it, and the node's system may be on
+/// it. No word of the policy lifts this. None for what is no disk.
+pub fn in_use(named: &Path, thing: BorrowedFd) -> Option<String> {
+    let disk = thing
+        .try_clone_to_owned()
+        .map(File::from)
+        .and_then(|file| file.metadata());
+    if !disk.is_ok_and(|kind| kind.file_type().is_block_device()) {
+        return None;
+    }
+    let alone = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_EXCL.bits())
+        .open(format!("/proc/self/fd/{}", thing.as_raw_fd()));
+    let why = match alone {
+        Ok(_) => return None,
+        Err(e) if e.raw_os_error() == Some(nix::errno::Errno::EBUSY as i32) => {
+            "this node itself uses it (it is mounted, swap, or a part of a RAID or a volume): unmount it here first, or give the machine another disk".into()
+        }
+        Err(e) => e.to_string(),
+    };
+    Some(format!("{}: {why}", named.display()))
 }
 
 /// The admin socket, where it is in neither of kithd's directories (`--socket`).
@@ -404,6 +470,10 @@ impl Own {
         for dir in own {
             let on = mounts.get(&dir.mount).ok_or("its mount is not listed")?;
             disks.add_mount(&self.sys, on)?;
+            // (And what is mounted in it, as far as that is told: another node's Volume is on no disk here.)
+            for mount in mounts.values().filter(|mount| mount.at.starts_with(&dir.at)) {
+                let _ = disks.add_mount(&self.sys, mount);
+            }
         }
         Ok(disks)
     }
@@ -421,8 +491,8 @@ impl Own {
         let files = disks.as_ref().map_or(&[][..], |disks| disks.files.as_slice());
         let judged = |thing: &Opened| {
             for kept in own.iter().chain(files) {
-                if let Some(how) = overlaps(&mounts, kept.given(policy), kept.spot(), thing.spot())? {
-                    return Ok(Some(format!("{} {how} {}", thing.at.display(), kept.at.display())));
+                if let Some((how, called)) = overlaps(&mounts, kept.given(policy), kept.spot(), thing.spot())? {
+                    return Ok(Some(format!("{} {how} {}", thing.at.display(), called.display())));
                 }
             }
             Ok::<_, String>(None)
@@ -444,19 +514,7 @@ impl Own {
                 return Ok(Some(format!("{}: its file {why}", thing.at.display())));
             }
         }
-        // (And none the node itself uses: a file system that is mounted, swap, a part of a RAID. The node's
-        // system is on one, and what is swapped out may be kithd's.)
-        let used = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::fcntl::OFlag::O_EXCL.bits())
-            .open(format!("/proc/self/fd/{}", thing.file.as_raw_fd()));
-        match used {
-            Ok(_) => Ok(None),
-            Err(e) if e.raw_os_error() == Some(nix::errno::Errno::EBUSY as i32) => {
-                Ok(Some(format!("the node itself uses {}", thing.at.display())))
-            }
-            Err(e) => Err(format!("{}: {e}", thing.at.display())),
-        }
+        Ok(None)
     }
 
     /// Why `thing`, asked for as `named`, is given to no workload of this node; none where it may be.
@@ -482,8 +540,8 @@ impl Own {
             let mounts = mounts(&std::fs::read("/proc/self/mountinfo").map_err(|e| format!("the mounts: {e}"))?)?;
             for kept in &own {
                 let how = overlaps(&mounts, kept.given(policy), kept.spot(), thing.spot())?;
-                if let Some(how @ ("is" | "is in")) = how {
-                    return Ok(Some(format!("{} {how} {}", thing.at.display(), kept.at.display())));
+                if let Some((how @ ("is" | "is in"), called)) = how {
+                    return Ok(Some(format!("{} {how} {}", thing.at.display(), called.display())));
                 }
             }
             Ok(None)
@@ -545,7 +603,7 @@ impl Own {
 
 fn refused(named: &Path, why: &str) -> String {
     format!(
-        "{}: no workload is given kithd's own state on this node: {why} (`--node-policy own-state` where the node's kithd is started allows it, and `own-state=NAME` one directory of yours in the state directory)",
+        "{}: no workload is given kithd's own state on this node: {why}. Put what it needs elsewhere, or in a directory of your own in the state directory that `--node-policy own-state=NAME` names where this node's kithd is started. (`own-state` alone allows all of it, the cluster's keys and every Secret.)",
         named.display()
     )
 }
@@ -577,10 +635,16 @@ mod tests {
         let mounts = table();
         let state = (21, Path::new("/var/lib/kith"));
         let none = BTreeSet::new();
-        let how = |mount: u64, at: &str| overlaps(&mounts, &none, state, (mount, Path::new(at))).unwrap();
+        let how = |mount: u64, at: &str| {
+            let said = overlaps(&mounts, &none, state, (mount, Path::new(at))).unwrap();
+            said.map(|(how, _)| how)
+        };
         // A directory of the owner's in it, by any mount; and never one beside it, or the state itself.
         let tools = BTreeSet::from(["tools".to_string()]);
-        let given = |mount: u64, at: &str| overlaps(&mounts, &tools, state, (mount, Path::new(at))).unwrap();
+        let given = |mount: u64, at: &str| {
+            let said = overlaps(&mounts, &tools, state, (mount, Path::new(at))).unwrap();
+            said.map(|(how, _)| how)
+        };
         assert_eq!(
             (given(21, "/var/lib/kith/tools/a"), given(26, "/mnt/all/tools")),
             (None, None)
@@ -621,6 +685,29 @@ mod tests {
         assert!(overlaps(&mounts, &none, state, (24, Path::new("/etc"))).is_err());
     }
 
+    /// As the guide has it: the Volumes on another disk, bound into the state directory. That disk's directory
+    /// is kithd's by its own name too.
+    #[test]
+    fn what_is_mounted_in_the_state_is_kithds_by_every_name() {
+        let mounts = mounts(
+            b"20 1 8:2 / / rw - ext4 /dev/sda2 rw\n21 20 8:17 / /mnt/big rw - ext4 /dev/sdb1 rw\n\
+              22 20 8:17 /volumes /var/lib/kith/volumes rw - ext4 /dev/sdb1 rw\n\
+              23 20 8:17 /films /var/lib/kith/films rw - ext4 /dev/sdb1 rw\n",
+        )
+        .unwrap();
+        let state = (20, Path::new("/var/lib/kith"));
+        let films = BTreeSet::from(["films".to_string()]);
+        let how = |at: &str| overlaps(&mounts, &films, state, (21, Path::new(at))).unwrap();
+        let volumes = Path::new("/var/lib/kith/volumes");
+        assert_eq!(how("/mnt/big/volumes"), Some(("is", volumes)));
+        assert_eq!(how("/mnt/big/volumes/shop/db"), Some(("is in", volumes)));
+        assert_eq!(how("/mnt/big"), Some(("contains", volumes)));
+        // Beside them on that disk, and what is mounted where the owner's own directory is.
+        assert_eq!((how("/mnt/big/backups"), how("/mnt/big/films")), (None, None));
+        let none = overlaps(&mounts, &BTreeSet::new(), state, (21, Path::new("/mnt/big/films"))).unwrap();
+        assert!(none.is_some(), "with no word for it, it is kithd's");
+    }
+
     #[test]
     fn a_state_that_is_no_mount_of_its_own_is_found_by_its_file_system() {
         // (A btrfs: the root is one part of it and the homes another, and one mount has it whole.)
@@ -631,7 +718,10 @@ mod tests {
         .unwrap();
         let state = (20, Path::new("/var/lib/kith"));
         let none = BTreeSet::new();
-        let how = |mount: u64, at: &str| overlaps(&mounts, &none, state, (mount, Path::new(at))).unwrap();
+        let how = |mount: u64, at: &str| {
+            let said = overlaps(&mounts, &none, state, (mount, Path::new(at))).unwrap();
+            said.map(|(how, _)| how)
+        };
         assert_eq!(how(22, "/mnt/top/@/var/lib/kith/pki"), Some("is in"));
         assert_eq!(how(22, "/mnt/top/@"), Some("contains"));
         assert_eq!(how(20, "/mnt"), Some("contains"), "by the mount beneath it");

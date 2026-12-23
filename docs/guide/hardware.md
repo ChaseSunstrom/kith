@@ -413,7 +413,7 @@ spec:
   `cloud-hypervisor` on its PATH, and `/dev/kvm`. A cloud-hypervisor whose `--help` names no `image_type` is
   given no disk: it would guess what a disk is from what the machine wrote on it.
 - A kernel, firmware or disk by path is never [kithd's own state](access.md#what-a-node-refuses-whatever-the-cluster-says), nor a disk
-  the node itself uses (one with a mounted file system or swap).
+  the node itself uses (one with a mounted file system or swap): unmount it there first.
 - **Passing a device through (VFIO).** When a template with `vms` requests devices and its
   claims supply no PCI address on the assigned node, `status.notes` explains that the VM
   gets no PCI device. This note does not stop the VM. A VM with no claims needs no passthrough.

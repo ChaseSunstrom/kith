@@ -121,15 +121,30 @@ impl Lane {
 /// The units the root part made and holds for its serving part, by id.
 pub struct Units<M> {
     held: Mutex<BTreeMap<String, M>>,
+    /// What is told of each to a serving part that is started beside them ([`take_again`]).
+    known: Mutex<BTreeMap<String, Known>>,
+    /// A serving part was told of them before: the next takes back what is held, not what an earlier
+    /// kithd left.
+    taken: std::sync::atomic::AtomicBool,
     /// Held (to read) by whoever has a unit in hand, or makes one: its process is in no list then, and
     /// is not to be collected as one that nobody waits for.
     in_hand: std::sync::RwLock<()>,
+}
+
+/// What a unit was made and started as.
+#[derive(Default)]
+struct Known {
+    /// None: it was not started.
+    mark: Option<String>,
+    devices: Vec<PathBuf>,
 }
 
 impl<M> Default for Units<M> {
     fn default() -> Units<M> {
         Units {
             held: Mutex::default(),
+            known: Mutex::default(),
+            taken: Default::default(),
             in_hand: std::sync::RwLock::default(),
         }
     }
@@ -191,6 +206,21 @@ impl<M> Units<M> {
 
     fn put(&self, id: String, made: M) {
         self.held().insert(id, made);
+    }
+
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Known>> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One that is new here, with its device nodes and, if it was started, what it was started as.
+    fn put_new(&self, id: String, made: M, devices: Vec<PathBuf>, mark: Option<String>) {
+        self.known().insert(id.clone(), Known { mark, devices });
+        self.put(id, made);
+    }
+
+    /// It was started as `mark`.
+    fn started(&self, id: &str, mark: String) {
+        self.known().entry(id.into()).or_default().mark = Some(mark);
     }
 }
 
@@ -889,7 +919,7 @@ impl Out {
 }
 
 /// The two files of a `Create` or an `Exec`: the unit's output and its error, and no others.
-/// Each is a regular file, a pipe or a socket: not a directory, nor a device node, which a unit's
+/// Each is a regular file or a pipe: not a socket, a directory or a device node, which a unit's
 /// output is never and which the runtime would write to.
 fn two(fds: Vec<OwnedFd>) -> Result<(File, File), String> {
     use std::os::unix::fs::FileTypeExt;
@@ -901,8 +931,10 @@ fn two(fds: Vec<OwnedFd>) -> Result<(File, File), String> {
             .metadata()
             .map_err(|e| format!("a unit's output: {e}"))?
             .file_type();
-        if !(kind.is_file() || kind.is_fifo() || kind.is_socket()) {
-            return Err("a unit's output is not a file, a pipe or a socket".into());
+        // (Not a socket: a unit outlives the serving part that made it, and would hold on to one of its own,
+        // the admin's or the root part's among them.)
+        if !(kind.is_file() || kind.is_fifo()) {
+            return Err("a unit's output is not a file or a pipe".into());
         }
     }
     Ok((out, err))
@@ -1129,9 +1161,10 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
                 out,
                 err,
             };
+            let devices = unit.devices.clone();
             Out::of(root.create(create), |made| {
                 let facts = root.hands.facts(&made);
-                held.put(id, made);
+                held.put_new(id, made, devices, None);
                 Answer::Made(facts)
             })
         }
@@ -1165,7 +1198,7 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
             }
             Out::of(root.exec(&id, &unit, out, err), |made| {
                 let facts = root.hands.facts(&made);
-                held.put(id, made);
+                held.put_new(id, made, Vec::new(), None);
                 Answer::Made(facts)
             })
         }
@@ -1173,21 +1206,11 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
             Out::err("only an unpack, a create and an exec come with files")
         }
         Call::Adopt => {
-            let mut marks = BTreeMap::new();
-            for (id, (made, mark)) in root.adopt() {
-                marks.insert(id.clone(), (mark, root.hands.facts(&made)));
-                held.put(id, made);
-            }
-            let mut remains = BTreeMap::new();
-            for (id, devices, made) in root.hands.sweep(&marks.keys().cloned().collect()) {
-                if let Err(why) = root.keep(&id) {
-                    eprintln!("kithd: {why}");
-                    continue;
-                }
-                remains.insert(id.clone(), (devices, root.hands.facts(&made)));
-                held.put(id, made);
-            }
-            let taken: Taken = (marks, remains);
+            let again = held.taken.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let taken: Taken = match again {
+                true => take_again(root, held),
+                false => take_first(root, held),
+            };
             match super::more::carried(&taken) {
                 Ok(file) => Out {
                     fds: vec![file.into()],
@@ -1204,6 +1227,7 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
             };
             match root.start(made, &id, &mark) {
                 Ok(made) => {
+                    held.started(&id, mark);
                     held.put(id, made);
                     Out::ok(Answer::Done)
                 }
@@ -1219,6 +1243,52 @@ fn handle<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, confined: bool, cal
         }
         Call::Request(request) => unit_or_request(root, held, request, fds),
     }
+}
+
+/// The units an earlier kithd left, taken back or removed.
+fn take_first<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) -> Taken {
+    let mut marks = BTreeMap::new();
+    for (id, (made, mark)) in root.adopt() {
+        marks.insert(id.clone(), (mark.clone(), root.hands.facts(&made)));
+        held.put_new(id, made, Vec::new(), Some(mark));
+    }
+    let mut remains = BTreeMap::new();
+    for (id, devices, made) in root.hands.sweep(&marks.keys().cloned().collect()) {
+        if let Err(why) = root.keep(&id) {
+            eprintln!("kithd: {why}");
+            continue;
+        }
+        remains.insert(id.clone(), (devices.clone(), root.hands.facts(&made)));
+        held.put_new(id, made, devices, None);
+    }
+    (marks, remains)
+}
+
+/// The units held here, for a serving part started after one that ended (T-0568): those that run are taken
+/// back by what they were started as, as a kithd takes back what one before it started. What was not
+/// started, or ended while nobody served, is removed, and run again where it is wanted.
+fn take_again<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) -> Taken {
+    let (mut marks, mut remains) = (BTreeMap::new(), BTreeMap::new());
+    let ids: Vec<String> = held.held().keys().cloned().collect();
+    for id in ids {
+        let Some(made) = held.take(&id) else { continue };
+        let Known { mark, devices } = held.known().remove(&id).unwrap_or_default();
+        if let Some(mark) = mark.filter(|_| !root.hands.ended(&made)) {
+            marks.insert(id.clone(), (mark.clone(), root.hands.facts(&made)));
+            held.put_new(id, made, devices, Some(mark));
+            continue;
+        }
+        match root.delete(made, &id) {
+            Ok(()) => {}
+            Err((Some(made), why)) => {
+                eprintln!("kithd: {id}: left by the serving part before: {why}");
+                remains.insert(id.clone(), (devices.clone(), root.hands.facts(&made)));
+                held.put_new(id, made, devices, None);
+            }
+            Err((None, why)) => eprintln!("kithd: {id}: left by the serving part before: {why}"),
+        }
+    }
+    (marks, remains)
 }
 
 /// A request: of the Units family, done with the handle held for the id (a unit that is not held
@@ -1264,7 +1334,10 @@ fn unit_or_request<H: Hands>(root: &Direct<H>, held: &Units<H::Made>, request: R
             _ => {
                 // A delete: the handle comes back only if the unit is still here.
                 return match root.delete(made, &id) {
-                    Ok(()) => Out::ok(Answer::Done),
+                    Ok(()) => {
+                        held.known().remove(&id);
+                        Out::ok(Answer::Done)
+                    }
                     Err((Some(made), why)) => {
                         held.put(id, made);
                         Out {

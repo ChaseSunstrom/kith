@@ -893,11 +893,11 @@ pub(crate) fn host_dir_under(state: &Path, dir: &Dir, policy: &crate::policy::Po
                 .open(&path);
             OwnedFd::from(there.map_err(|e| made(&path, e))?)
         } else {
-            // (What is missing is made beneath what was judged, and no link is followed there. Each part is
-            // its parent's owner's, with its parent's mode.)
+            // (What is missing is made beneath what was judged, and no link is followed there. It is root's,
+            // as an operator's `mkdir` makes it, also under a directory that anybody may write to.)
             let anchor = PathBuf::from(format!("/proc/self/fd/{}", found.as_raw_fd()));
             let rest = rest.to_str().ok_or("a path that is no text")?;
-            kith_dm_sys::beneath(&anchor, rest).map_err(|e| made(&path, e))?
+            kith_dm_sys::own_beneath(&anchor, rest).map_err(|e| made(&path, e))?
         };
         if let Some(why) = own.refusal(policy, &path, fd.as_fd()) {
             return Err(why);

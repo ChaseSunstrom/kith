@@ -374,6 +374,10 @@ pub fn wanted(
             notes.push(format!("peer {}: level {} is not there: left out", one.name, one.level));
             continue;
         };
+        if out.levels.len() >= MOST_LEVELS && !out.levels.iter().any(|(name, _)| *name == one.level) {
+            notes.push(format!("peer {}: more than {MOST_LEVELS} levels: left out", one.name));
+            continue;
+        }
         if !out.levels.iter().any(|(name, _)| *name == one.level) {
             let (level, said) = level_of(store, spec, &one.level, (mesh, people64), config, exits);
             notes.extend(said);
@@ -505,10 +509,15 @@ impl Asked {
             links,
             ..Wanted::default()
         };
+        if self.levels.len() > MOST_LEVELS {
+            return Err(format!("{} levels: at most {MOST_LEVELS}", self.levels.len()));
+        }
+        // (By name, whether each has the home's internet.)
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
         for level in self.levels {
             let name = level.name;
             kith_api::check_name(&name).map_err(|e| format!("a level's name: {e}"))?;
-            if out.levels.iter().any(|(had, _)| *had == name) {
+            if names.insert(name.clone(), level.internet).is_some() {
                 return Err(format!("level {name}: twice"));
             }
             for (address, length) in &level.networks {
@@ -547,12 +556,12 @@ impl Asked {
             if !anothers(&key, config.own) || !offsets.insert(offset) || !sixes.insert(v6) || !keys.insert(key) {
                 return Err(format!("{v6}: its address or key is another's, or the node's own"));
             }
-            let Some((_, of)) = out.levels.iter().find(|(name, _)| *name == level) else {
+            let Some(internet) = names.get(&level) else {
                 return Err(format!("{v6}: level {level} is not there"));
             };
             let [high, low] = offset.to_be_bytes();
             let v4 = Ipv4Addr::new(100, 89, high, low);
-            if of.internet == Internet::Home {
+            if *internet {
                 out.internet.insert(v4, 254);
             }
             let peer = Peer {
@@ -585,6 +594,9 @@ pub struct Part {
     asked: Option<Instant>,
 }
 
+/// The most levels one node holds.
+const MOST_LEVELS: usize = 8192;
+
 /// How long the people stay on the device with no pass asked: a serving part that serves asks one each
 /// [`EVERY`]. One that hangs would else keep in who was put out meanwhile.
 const LAPSED: Duration = Duration::from_secs(4 * EVERY.as_secs());
@@ -613,17 +625,21 @@ impl Part {
                 prefixes.1
             ));
         }
+        // (A range of the home's own would send what this node has for it to whom the asker chose.)
+        if let Some(card) = card_in(prefixes.1) {
+            return Err(format!("{}/64: {card} of this node has an address in it", prefixes.1));
+        }
         let table =
             || (self.table)(prefixes.1, &[], &[], &self.config.interface, &[]).map_err(crate::people::no_masquerade);
         let key = crate::people::up_with(state, self.port, prefixes.1, table).map_err(|e| e.to_string())?;
-        if self.up.is_none() {
-            let kernel = Kernel {
-                table: self.table,
-                ..Kernel::real()
-            };
-            let tend = Tend::new(kernel, prefixes.1, self.config.interface.clone());
-            self.up = Some((prefixes, tend));
-        }
+        // (The device is made anew with nobody on it, whoever was: what is set of it begins anew too.)
+        self.asked = None;
+        let kernel = Kernel {
+            table: self.table,
+            ..Kernel::real()
+        };
+        let tend = Tend::new(kernel, prefixes.1, self.config.interface.clone());
+        self.up = Some((prefixes, tend));
         self.config.own = Some(key);
         Ok(key)
     }
@@ -645,22 +661,26 @@ impl Part {
     /// Takes everybody off the device where no good pass was asked for [`LAPSED`]. (Tried again at the next
     /// look where it fails; the next pass puts back who is still let in.)
     pub fn lapse(&mut self) {
-        let (Some((_, tend)), Some(at)) = (&mut self.up, self.asked) else {
-            return;
-        };
+        let Some(at) = self.asked else { return };
         if at.elapsed() < LAPSED {
             return;
         }
+        let long = format!("has said nothing of them for {} s", at.elapsed().as_secs());
+        self.let_nobody(&long);
+    }
+
+    /// Everybody off the device, because the serving part `does` what it does; back with its next pass.
+    pub fn let_nobody(&mut self, does: &str) {
+        let (Some((_, tend)), Some(_)) = (&mut self.up, self.asked) else {
+            return;
+        };
         let notes = tend_once(tend, &nobody());
         for note in notes.iter().flatten() {
             eprintln!("kithd: people: {note}");
         }
         if notes.is_none() || tend.device.is_empty() {
             self.asked = None;
-            eprintln!(
-                "kithd: people: nobody is let in: the serving part has said nothing of them for {} s",
-                at.elapsed().as_secs()
-            );
+            eprintln!("kithd: people: nobody is let in: the serving part {does}");
         }
     }
 }
@@ -681,6 +701,21 @@ fn ask_once(w: &Wanted) -> Option<Vec<String>> {
         let said = said.unwrap_or_else(|why| vec![why]);
         w.notes.iter().cloned().chain(said).collect()
     })
+}
+
+/// The card of this node, but for the people's device, that has an address in the /64 of `range`.
+fn card_in(range: Ipv6Addr) -> Option<String> {
+    let all = nix::ifaddrs::getifaddrs().ok()?;
+    let of = |at: Ipv6Addr| u128::from(at) >> 64;
+    all.filter(|card| card.interface_name != kith_mesh::people::DEVICE)
+        .find(|card| {
+            let six = card
+                .address
+                .as_ref()
+                .and_then(|at| at.as_sockaddr_in6().map(|at| at.ip()));
+            six.is_some_and(|at| of(at) == of(range))
+        })
+        .map(|card| card.interface_name)
 }
 
 /// The node's own IPv4 networks, but not the people's device's: what a level's `-out` never reaches.
@@ -1539,6 +1574,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn people_are_given_no_range_this_node_is_in_already() {
+        let six = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        if six
+            .lines()
+            .any(|line| line.starts_with("00000000000000000000000000000001 "))
+        {
+            assert_eq!(card_in("::".parse().unwrap()).as_deref(), Some("lo"));
+        }
+        assert_eq!(card_in(ids().1), None);
+    }
+
+    #[test]
     fn people_the_root_part_makes_nobody_of() {
         let (mesh, people64) = ids();
         let six = |id: u64| Ipv6Addr::from(u128::from(people64) | u128::from(id));
@@ -1720,6 +1767,14 @@ pub(crate) mod tests {
         part.asked = Instant::now().checked_sub(LAPSED);
         part.lapse();
         assert_eq!((peers_on_device(), internet_rules().len(), part.asked), (0, 0, None));
+        assert_eq!(part.pass(asked(&[3])), Ok(Vec::new()));
+        part.let_nobody("ended");
+        assert_eq!((peers_on_device(), part.asked), (0, None));
+        assert_eq!(
+            part.up(&state, ids()),
+            Ok(key),
+            "the next serving part asks for it again"
+        );
         assert_eq!(part.pass(asked(&[3])), Ok(Vec::new()));
         assert_eq!(peers_on_device(), 1);
         crate::people::take_away();

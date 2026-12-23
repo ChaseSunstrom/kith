@@ -1432,35 +1432,45 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
     if first_process {
         init::reserve_for(confine::SERVING_ID);
     }
-    let made = (|| {
-        split::begins(&opened.state)
-            .and_then(|()| split::settle(&opened.state, Some(confine::SERVING_ID)))
+    let (state, socket, follows_lease, dmem) = (
+        opened.state.clone(),
+        opened.socket.clone(),
+        opened.follows_lease,
+        opened.dmem,
+    );
+    let no_runtime = opened.runtime.as_ref().err().cloned();
+    let lock = opened.sealed.as_ref().map(|((record, _), _)| record.id());
+    // (Asked again for each serving part: all it is given is made or read anew.)
+    let mut start = move || {
+        split::begins(&state)
+            .and_then(|()| split::settle(&state, Some(confine::SERVING_ID)))
             .map_err(|e| failed("giving it its files", &e))?;
-        let admin =
-            std::os::unix::net::UnixListener::bind(&opened.socket).map_err(|e| failed("binding the socket", &e))?;
-        std::fs::set_permissions(&opened.socket, std::fs::Permissions::from_mode(0o600))
+        // (One that a serving part before had is not handed on: it goes, and with it who waits there.)
+        let _ = std::fs::remove_file(&socket);
+        let admin = std::os::unix::net::UnixListener::bind(&socket).map_err(|e| failed("binding the socket", &e))?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .and_then(|()| admin.set_nonblocking(true))
             .map_err(|e| failed("securing the socket", &e))?;
         let told = split::Told {
             words: GIVEN.get().cloned().unwrap_or_default(),
-            state: opened.state.clone(),
+            state: state.clone(),
             first: first_process,
-            follows_lease: opened.follows_lease,
+            follows_lease,
             services: pods::service_range().map(|range| range.to_string()),
             cut: policy::was_cut(),
-            dmem: opened.dmem,
-            held: controller::storage::held_at_write(&opened.state),
-            no_runtime: opened.runtime.as_ref().err().cloned(),
+            dmem,
+            held: controller::storage::held_at_write(&state),
+            no_runtime: no_runtime.clone(),
             modules: modules::status(),
             trial: os::on_trial(),
-            lock: opened.sealed.as_ref().map(|((record, _), _)| record.id()),
+            lock: lock.clone(),
         };
         split::start(split::Start {
             told,
             admin: admin.into(),
         })
-    })();
-    let running = match made {
+    };
+    let running = match start() {
         Ok(running) => running,
         Err(why) => {
             let _ = std::fs::remove_file(&opened.socket);
@@ -1510,13 +1520,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         units: Default::default(),
         rest,
     };
-    let over = split::attend(running, holding, told, tell, &rt, opened.early);
-    // (However it ended, an error too, and before any wait: nobody says now who was put out meanwhile. The
-    // next start lets in who still may.)
-    if args.people.is_some() {
-        people::take_away();
-        eprintln!("kithd: people: nobody is let in until both parts run again");
-    }
+    let over = split::attend(running, &mut start, holding, told, tell, &rt, opened.early);
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
         split::Over::Well => Ok(()),
@@ -1530,7 +1534,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
 /// from here only where kithd is told to stop meanwhile.
 fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let count = std::path::Path::new("/run/kith/serving-ends");
+    let count = std::path::Path::new(split::ENDS);
     // (On trial, none: a system whose serving part cannot run is not to be found good for the
     // time its root part waits.)
     let wait = match os::on_trial() {
