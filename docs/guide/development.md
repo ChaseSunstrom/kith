@@ -48,9 +48,9 @@ python3 ci/bench.py --compare    # kith beside Docker: a cached start, a service
 A plain `cargo test` leaves the opt-in tests out, and GitHub's CI does not run them, so
 `python3 ci/e2e.py` is part of every full check before a merge. It names each test that could not run on
 your machine (`SKIPPED target: test: why`) and fails when one fails or when the README's first run was
-skipped. Before a release, run `python3 ci/e2e.py --release`: the upgrade test must then run too, beside
-the last release's kithd, which is built once from its tag and kept in `~/.cache/kith/older`
-(`--older REV` names another commit; while no release has a tag, `UNRELEASED` in the script does).
+skipped. Before a release, run `python3 ci/e2e.py --release`: the upgrade tests must then run too. Each
+stands an older kithd beside today's, built once from its commit and kept in `~/.cache/kith/older`: the last
+release's by its tag (`--older REV` names another; while no release has a tag, `UNRELEASED` in the script does).
 
 The workspace's tests can run on a kith cluster instead, spread over all its nodes, from a commit
 that is not pushed:
