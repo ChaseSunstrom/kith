@@ -5083,8 +5083,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_machine_that_moves_is_not_started_until_the_move_is_over() {
         let key = "Workload/default/vm";
-        let (shared, _dir, mut controller) = leading("moving", &vm("vm", "always", "")).await;
-        let (_stop, stopping) = watch::channel(false);
         let record = |to: &str, from: Option<&str>, phase: &str| {
             let mut record = json!({ "to": to, "phase": phase, "at": 1, "spec": 1 });
             if let Some(from) = from {
@@ -5092,14 +5090,19 @@ mod tests {
             }
             json!({ "0": record })
         };
-        for (here, record) in [
+        for (n, (here, record)) in [
             ("a", record("b", None, "streaming")),
             ("a", record("b", None, "completed")),
             ("b", record("b", Some("a"), "starting")),
             ("a", record("a", Some("b"), "starting")),
             ("b", record("a", None, "streaming")),
-        ] {
-            controller.slots.clear();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // (A cluster each: what a node says of one move may come late, and is not to be said of the next.)
+            let (shared, _dir, mut controller) = leading(&format!("moving-{here}{n}"), &vm("vm", "always", "")).await;
+            let (_stop, stopping) = watch::channel(false);
             says_of(&shared, key, json!({ "nodes": { "0": here }, "migrations": record }));
             for _ in 0..2 {
                 controller.reconcile(&shared, &stopping).await;
@@ -5117,6 +5120,8 @@ mod tests {
             assert_eq!(slot(&controller).state, "failed", "it was started: {here}, {record}");
         }
         // Another's, or a move that failed before it came: nothing of it is here.
+        let (shared, _dir, mut controller) = leading("moving-not", &vm("vm", "always", "")).await;
+        let (_stop, stopping) = watch::channel(false);
         says_of(
             &shared,
             key,
@@ -5144,7 +5149,11 @@ mod tests {
                 _ => newer_field(&mut shared.store.lock().unwrap().store, key, "graceful"),
             }
             let record = json!({ "to": "a", "from": "b", "phase": "starting", "at": 1, "spec": 1 });
-            says_of(&shared, key, json!({ "nodes": { "0": "a" }, "migrations": { "0": record } }));
+            says_of(
+                &shared,
+                key,
+                json!({ "nodes": { "0": "a" }, "migrations": { "0": record } }),
+            );
             let (_stop, stopping) = watch::channel(false);
             let mut said = Value::Null;
             for _ in 0..50 {
@@ -5155,8 +5164,15 @@ mod tests {
                     break;
                 }
             }
-            assert_eq!((&said["phase"], &said["from"]), (&json!("failed"), &json!("b")), "{case}: {said}");
-            assert!(said["reason"].as_str().unwrap().contains("node a does not run it"), "{case}: {said}");
+            assert_eq!(
+                (&said["phase"], &said["from"]),
+                (&json!("failed"), &json!("b")),
+                "{case}: {said}"
+            );
+            assert!(
+                said["reason"].as_str().unwrap().contains("node a does not run it"),
+                "{case}: {said}"
+            );
         }
     }
 
