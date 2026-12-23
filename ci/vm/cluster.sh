@@ -336,11 +336,11 @@
                 fi
                 sfdisk -l -o Start,Sectors,Name "$1" | awk '$3 == "state" { print $1, $2 }' >"$work/state.at"
                 read -r state_start state_sectors <"$work/state.at"
-                # (kube: the seed's directories are this user's, and a node's runtime directory is root's
-                # as kithd makes it: a tenant of `kubectl exec` joins a pod's user namespace, where this
+                # (kube, devpod: the seed's directories are this user's, and a node's runtime directory is root's
+                # as kithd makes it: a tenant of `kubectl exec` or `kith exec` joins a pod's user namespace, where this
                 # user's directory is not its own. `unshare -r` makes this user root, to mkfs.)
                 as_root=''
-                [ "$test" != kube ] || as_root='unshare -r'
+                { vm_test_not_in "$test" kube devpod; } || as_root='unshare -r'
                 if [ "$test" = share ] && [ -n "${KITH_VM_SAMBA_ROOT:-}" ]; then
                     digest=$(printf samba | sha256sum | cut -d ' ' -f 1)
                     image=$work/seed/runtime/images/$digest

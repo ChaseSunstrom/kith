@@ -265,8 +265,13 @@ metadata: { name: rolls-dev }
 spec: { role: rolls-dev, subjects: [dev-roller] }
 ```
 
-**Not there yet:** the container tests inside a kith VM Workload. Run them with
-`sh ci/remote.sh --vm` or `sh ci/vm.sh` (below), not from the pod's own kernel.
+**Containers of a test's own** need a kernel and a kithd of their own, not the pod's. The pod can start
+them: a Job with a [`vms` unit](hardware.md#virtual-machines), applied as its Identity, boots a machine
+whose first process starts a kithd and what runs under it, and `kith logs` in the pod reads what that
+wrote. `sh ci/vm.sh --test devpod` does it, on a node whose image has QEMU: `ci/vm/devpod.sh` has the Job
+and its Role, `ci/vm/devpod-guest.sh` is that first process. The kernel and the initramfs are files on
+the node. **Not there yet:** kith's own container tests (`KITH_E2E=1`) as such a Job. Run them with
+`sh ci/remote.sh --vm` or `sh ci/vm.sh` (below).
 
 Render, then apply, as two steps: a refused render (an empty node, a name too long) stops the
 line, where a pipe into `kith apply` would not.
@@ -299,7 +304,7 @@ reapply it within that day to keep it ([storage](storage.md#encrypted-volumes)).
   namespace (`default`, say) the label must name that one too
   ([who may claim what](hardware.md#claiming-hardware)). The pod runs on that node, so
   `sh ci/vm.sh` boots there. `deviceClaims=[]` names none.
-- **The container tests are not run by the package or from the pod.** They start containers, so
+- **kith's own container tests are not run by the package.** They start containers, so
   they need a kernel and a kithd of their own. Run `sh ci/remote.sh --vm` from your seat, or
   `sh ci/vm.sh` in the pod on the node that has `/dev/kvm`.
 - **What the Volume holds, and what it costs.** It has **one plain copy by default**
@@ -338,6 +343,7 @@ sh ci/vm.sh --test access                               # three nodes: a RoleBin
 sh ci/vm.sh --test fido2                                # a test-build kithd's FIDO2 client against its software key (uhid, hidraw): the hmac-secret each seed says, a withheld touch timed out
 sh ci/vm.sh --test pods                                 # two nodes: pods with a network, an address and a root each
 sh ci/vm.sh --test quota                                # pods' storage limits held at the write, across a restart
+sh ci/vm.sh --test devpod                               # kith-dev's pod: its session after a restart, its Identity's rights, a container in a VM it starts
 sh ci/kube.sh                                           # the real kubectl and helm (fetched once, by hash) against kithd
 sh ci/kube.sh --vm                                      # and against two nodes, where what they make runs (sh ci/vm.sh --test kube)
 KITH_E2E=1 cargo test -q -p kithd init_dhcp             # an address from a real DHCP server (dnsmasq)
