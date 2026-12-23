@@ -662,8 +662,8 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
 - A kithd reads every format up to its own: `crates/kith-store/fixtures/format-1` through
   `format-10` are a state as each format writes it. A build that changes what is written takes the next
   number, adds a fixture and keeps the old ones.
-- A kithd refuses a newer format and changes nothing the store holds (`log.redb` itself differs by some
-  bytes after that: the database notes in its file that it was opened). Going back to an older
+- A kithd refuses a newer format and changes nothing the store holds (the bytes of `log.redb`
+  itself do change: the database writes its own bookkeeping when it is opened and closed). Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
   test `every_command_has_a_format`): adding, renaming or removing one does not compile until it
