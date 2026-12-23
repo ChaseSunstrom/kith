@@ -52,11 +52,11 @@ const WHY: usize = 1024;
 /// Why `ask` is refused by what it says, or `Ok`.
 pub fn check(ask: &Ask) -> Result<(), String> {
     let version = |version: Option<&str>| {
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b".+-_~".contains(&b);
+        let plain = |b: u8| b.is_ascii_graphic() && b != b'/';
         match version {
             Some(said) if !said.is_empty() && said.len() <= VERSION && said.bytes().all(plain) => Ok(()),
             _ => Err(format!(
-                "the release names no version of at most {VERSION} letters, digits and . + - _ ~"
+                "the release names no version of at most {VERSION} letters, digits and signs, without a space or a /"
             )),
         }
     };
@@ -64,7 +64,9 @@ pub fn check(ask: &Ask) -> Result<(), String> {
         Ask::May { release } | Ask::Take { release, .. } => version(release["version"].as_str()),
         Ask::Failed { version: of, why } => match why.len() > WHY {
             true => Err(format!("a reason of {} bytes: at most {WHY}", why.len())),
-            false => version(Some(of)),
+            // (Of any form: that a release was refused for its version is said too, or its plan waits for ever.)
+            false if of.len() > WHY => Err(format!("a version of {} bytes: at most {WHY}", of.len())),
+            false => Ok(()),
         },
         Ask::Report | Ask::Forget | Ask::Withdraw | Ask::Stage | Ask::HandOver => Ok(()),
     }
@@ -575,8 +577,9 @@ mod tests {
                 "{version:?}"
             );
             assert!(check(&Ask::Take { release, back: true }).is_err(), "{version:?}");
-            let (version, why) = (version.to_string(), String::new());
-            assert!(check(&Ask::Failed { version, why }).is_err());
+            // (What was refused for that is still said, or its plan would wait for it for ever.)
+            let (version, why) = (version.to_string(), "no version".to_string());
+            assert_eq!(check(&Ask::Failed { version, why }), Ok(()));
         }
         assert!(check(&Ask::May { release: json!({}) }).is_err());
         for version in ["1", "0.0.0-test", "1.0.1+gpu-amd"] {
