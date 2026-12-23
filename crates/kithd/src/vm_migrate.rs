@@ -108,7 +108,7 @@ async fn ask<T: Send + 'static>(
     call: impl FnOnce(&mut Qmp) -> Result<T, qmp::Error> + Send + 'static,
 ) -> Result<T, String> {
     let path = path.to_path_buf();
-    let done = tokio::task::spawn_blocking(move || call(&mut Qmp::connect(&path, CALL, CALL * 3)?));
+    let done = tokio::task::spawn_blocking(move || call(&mut Qmp::again(&path, CALL, CALL * 3)?));
     done.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
 }
 
@@ -1085,8 +1085,10 @@ fn placement(
     };
     let others: Vec<_> = {
         let incoming = fit.incoming.borrow();
+        // (What the scheduler sends there in this pass is on its way as well, but for one that moves elsewhere.)
         let there = |r: &&kith_sched::Replica| {
-            r.id != id && (r.bound.as_deref() == Some(to) || incoming.get(&r.id).is_some_and(|node| node == to))
+            let goes = incoming.get(&r.id).or_else(|| fit.made.bind.get(&r.id));
+            r.id != id && (r.bound.as_deref() == Some(to) || goes.is_some_and(|node| node == to))
         };
         fit.replicas.iter().filter(there).collect()
     };
@@ -1981,6 +1983,27 @@ mod real {
         }
     }
 
+    /// Two ends of a hop with a network between: what one end sent is on its way, whatever became of the other,
+    /// and only its end is told back.
+    fn wire() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (near, here) = tokio::io::duplex(1 << 16);
+        let (there, far) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let ((mut from, mut back), (mut answer, mut to)) = (tokio::io::split(here), tokio::io::split(there));
+            let out = async {
+                let _ = tokio::io::copy(&mut from, &mut to).await;
+                let _ = to.shutdown().await;
+                let _ = tokio::io::copy(&mut from, &mut tokio::io::sink()).await;
+            };
+            let home = async {
+                let _ = tokio::io::copy(&mut answer, &mut back).await;
+                let _ = back.shutdown().await;
+            };
+            tokio::join!(out, home);
+        });
+        (near, far)
+    }
+
     /// A target that lacks a device of the source's reads all of the stream and ends on the last of it. The
     /// source's QEMU says `completed` all the same; the move does not, and the source runs on. The same move to
     /// one that has the device arrives, and runs once it is told to; one that waits for a stream does not.
@@ -2003,7 +2026,7 @@ mod real {
             assert_eq!((waits.running, waits.state.as_str()), (false, "inmigrate"));
             assert!(ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running);
             let (qemu, _busy) = incoming(&b_qmp, Busy::take(&b_qmp).unwrap()).await.unwrap();
-            let (near_end, far_end) = tokio::io::duplex(1 << 16);
+            let (near_end, far_end) = wire();
             let (_stop, stop_rx) = watch::channel(false);
             let target = tokio::spawn(finish(b_qmp.clone(), qemu, async move { Ok(far_end) }, pace, stop_rx));
             let (_cancel, cancel) = watch::channel(false);
@@ -2011,6 +2034,8 @@ mod real {
             let moved = near(&a_qmp, &a_dir.join(OUT), near_end, pace, cancel, busy).await;
             target.await.unwrap();
             assert_eq!(moved.is_ok(), arrives, "{name}: {moved:?}");
+            let heard = moved.err().is_none_or(|why| why.contains("did not say that it has"));
+            assert!(heard, "{name}: its end is noticed, not waited out");
             assert_eq!(
                 ask(&a_qmp, |qmp| qmp.status()).await.unwrap().running,
                 !arrives,

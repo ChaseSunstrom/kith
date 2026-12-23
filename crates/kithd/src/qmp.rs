@@ -169,6 +169,15 @@ impl Qmp {
     /// then up to `call` for the handshake. `call` is also each later call's time; `overall`
     /// is the connection's, from now: nothing is answered after it.
     pub fn connect(path: &Path, call: Duration, overall: Duration) -> Result<Qmp> {
+        Qmp::reach(path, call, overall, call)
+    }
+
+    /// [`Qmp::connect`] to a QEMU that answered before: one that refuses for half a second has ended.
+    pub fn again(path: &Path, call: Duration, overall: Duration) -> Result<Qmp> {
+        Qmp::reach(path, call, overall, Duration::from_millis(500))
+    }
+
+    fn reach(path: &Path, call: Duration, overall: Duration, refused: Duration) -> Result<Qmp> {
         use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt};
         let (start, deadline) = (Instant::now(), Instant::now() + call.min(overall));
         own(path)?;
@@ -198,6 +207,7 @@ impl Qmp {
                     break stream;
                 }
                 // Not made yet, not listening yet, or its queue is full: again, till the time.
+                Err(e @ nix::Error::ECONNREFUSED) if start.elapsed() > refused => return Err(io::Error::from(e).into()),
                 Err(nix::Error::ENOENT | nix::Error::ECONNREFUSED | nix::Error::EAGAIN) => {
                     left(deadline)?;
                     std::thread::sleep(Duration::from_millis(10));

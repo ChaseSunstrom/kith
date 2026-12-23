@@ -252,7 +252,7 @@ pub(crate) struct Decision {
     pub(crate) replicas: Vec<Replica>,
     /// Where the replicas that move go; `drained` adds what it asks, for the next one it looks at.
     pub(crate) incoming: std::cell::RefCell<BTreeMap<String, String>>,
-    made: Plan,
+    pub(crate) made: Plan,
     claims: crate::claims::Claims,
     seats: crate::seats::Holders,
 }
@@ -2660,25 +2660,44 @@ spec:
         assert_eq!(round(&mut store)["off"], json!({}));
     }
 
-    /// Two machines of one node that both can go only to another than the planned one: the second asked for in a
-    /// pass counts the first, so that neither fails for the other in the next.
+    /// Of two machines of a drained node, one alone finds room where a machine of its kind goes on: what the
+    /// scheduler sends there in this pass, and what was asked for in it, is counted, so that neither fails for
+    /// the other in the next. The other is stopped and started where it was planned to go.
     #[test]
     fn a_drain_counts_what_it_asked_for_in_the_same_pass() {
-        let mut store = vm_web(&format!(
-            "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
-            kith_sched::DRAIN
-        ));
-        store.mark_fields();
-        let on_a = json!({ "nodes": { "0": "a", "1": "a" } });
-        store.set_status("Workload/default/web", Some(on_a)).unwrap();
-        // b has the room of one machine alone.
-        let there = |node: &str| (Some((4.0, if node == "b" { 1.5e9 } else { 8e9 })), None);
-        for _ in 0..2 {
-            let (fields, _) = plan(&store, &there, Duration::from_secs(300));
-            kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
-            let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
-            assert_eq!(status["migrations"]["0"]["phase"], "asked", "{status}");
-            assert!(status["migrations"]["1"].is_null(), "{status}");
+        for (others, moves, starts) in [(&["c"][..], "1", "0"), (&["c", "d"], "0", "1")] {
+            let mut store = vm_web(&format!(
+                "{{ taints: [{{ key: {}, effect: noExecute }}] }}",
+                kith_sched::DRAIN
+            ));
+            store.mark_fields();
+            for name in others {
+                let node = format!("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{ name: {name} }}\nspec: {{}}\n");
+                store
+                    .apply(Resource::from_source(&node).unwrap().remove(0).unwrap())
+                    .unwrap();
+                let another = json!({ "vms": { "cpu": "2e", "qemu": "9.1.0" } });
+                store.set_status(&format!("Node/{name}"), Some(another)).unwrap();
+            }
+            let on_a = json!({ "nodes": { "0": "a", "1": "a" } });
+            store.set_status("Workload/default/web", Some(on_a)).unwrap();
+            // b has the room of one machine alone.
+            let there = |node: &str| (Some((4.0, if node == "b" { 1.5e9 } else { 8e9 })), None);
+            for _ in 0..2 {
+                let (fields, _) = plan(&store, &there, Duration::from_secs(300));
+                kith_store::run(&mut store, Command::Patch { statuses: fields }).unwrap();
+                let status = store.get("Workload/default/web").unwrap().status.clone().unwrap();
+                let record = &status["migrations"][moves];
+                assert_eq!(
+                    (&record["phase"], &record["to"]),
+                    (&json!("asked"), &json!("b")),
+                    "{status}"
+                );
+                assert_eq!(status["nodes"][moves], "a", "{status}");
+                assert!(status["migrations"][starts].is_null(), "{status}");
+                let at = status["nodes"][starts].as_str().unwrap();
+                assert!(others.contains(&at), "{status}");
+            }
         }
     }
 
