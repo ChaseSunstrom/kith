@@ -8,7 +8,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// The environment (for `Command::envs`) of the kithd whose folder is `dir`: the same each time it is
-/// started. None where this user has no such folder in memory.
+/// started. None where this user has no such folder in memory. (It stays after the test, with what a kithd
+/// that was killed left in it: one folder for each kithd the tests have, until the user logs out.)
 pub fn own(dir: &Path) -> Option<(&'static str, PathBuf)> {
     let base = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
     let mut hash = DefaultHasher::new();
