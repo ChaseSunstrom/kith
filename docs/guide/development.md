@@ -235,7 +235,7 @@ no credentials. If you need them, put them in a Secret and add it to the pod.
 
 - **After its node restarts** the pod starts again with the Volume's files, and nothing that ran in
   it. Name what goes on from there: `--set 'resume="claude --continue"'` runs that command from
-  `mountPath` in a tmux session (`resume`; the image has tmux) each time the pod starts, and
+  `mountPath` in a tmux session (`resume`; the image has tmux and a UTF-8 locale, as `C.UTF-8`) each time the pod starts, and
   `kith exec dev-kith-dev-0 -- tmux attach -t resume` is that session. What the command
   itself kept on the Volume is what comes back.
 - **To update the cluster from it** give the pod an Identity of its own (`--set identity=dev-roller`)
