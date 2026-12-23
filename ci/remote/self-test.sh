@@ -390,17 +390,15 @@ EOF
     : >"$t/n"
     out=$(
         export PATH="$t/cr:$PATH" FAKE_N="$t/n" FAKE_RESETS=2
-        creds=$t addr=127.0.0.1 port=7443
         sleep() { :; }
-        api resources
+        creds=$t addr=127.0.0.1 port=7443 api resources
     ) || die "api gave up on a reset that came twice"
     [ "$out" = '{"ok": true}' ] && [ "$(cat "$t/n")" = 3 ] || die "api did not send it again until it was answered: $out after $(cat "$t/n") tries"
     : >"$t/n"
     err=$(
         export PATH="$t/cr:$PATH" FAKE_N="$t/n" FAKE_RESETS=99
-        creds=$t addr=127.0.0.1 port=7443
         sleep() { :; }
-        api resources 2>&1 >/dev/null
+        creds=$t addr=127.0.0.1 port=7443 api resources 2>&1 >/dev/null
     ) && die "api answered a reset that kept coming"
     [ "$(cat "$t/n")" = 4 ] || die "api did not stop after three sends again: $(cat "$t/n") tries"
     echo "$err" | grep -q 'Connection reset' || die "api's failure does not say what curl said: $err"
@@ -424,9 +422,7 @@ EOF
             esac
         }
         sleep() { :; }
-        timeout=1
-        KITH_REMOTE=a:1 KITH_REMOTE_CREDS=$t
-        vm modules-state,modules-state-update HEAD
+        timeout=1 KITH_REMOTE=a:1 KITH_REMOTE_CREDS=$t vm modules-state,modules-state-update HEAD
     ) || die "--vm of two names that ci/vm.sh lists failed: $rep"
     [ -z "$(awk 'length($0) > 63' "$t/jobnames")" ] || die "a Job name is over 63 characters: $(cat "$t/jobnames")"
     grep -Eq '^ci-abcdefghijklmnopqrst-.{8}-modules-state-[0-9]{10}$' "$t/jobnames" || die "no Job for modules-state: $(cat "$t/jobnames")"
@@ -451,8 +447,7 @@ EOF
             esac
         }
         sleep() { :; }
-        timeout=300
-        one n1 0 1 "$c" "$bases" "" "$t/poll"
+        timeout=300 one n1 0 1 "$c" "$bases" "" "$t/poll"
     ) 2>"$t/poll.err" || die "one, with a Job that runs, failed: $(cat "$t/poll.err")"
     grep -q 'n1: running after 15 s$' "$t/poll.err" && grep -q 'n1: succeeded after 45 s$' "$t/poll.err" || die "a Job's states are not printed as they change: $(cat "$t/poll.err")"
     ok "a Job's state is printed as it changes, with the seconds it took"
@@ -479,8 +474,7 @@ EOF
             esac
         }
         sleep() { :; }
-        timeout=300 pending=30
-        one n1 0 1 "$c" "$bases" "" "$t/pf" alone
+        timeout=300 pending=30 one n1 0 1 "$c" "$bases" "" "$t/pf" alone
     ) 2>"$t/pf.err" || die "one, with a poll that fails, failed: $(cat "$t/pf.err")"
     [ "$(cat "$t/pf/0.state")" = succeeded ] || die "a failed poll ended the wait for a Job that runs: $(cat "$t/pf/0.log")"
     ! grep -q 'pending after' "$t/pf.err" || die "a failed poll is printed as a state: $(cat "$t/pf.err")"
@@ -497,8 +491,7 @@ EOF
             esac
         }
         sleep() { :; }
-        timeout=300
-        one n1 0 1 "$c" "$bases" "" "$t/lf"
+        timeout=300 one n1 0 1 "$c" "$bases" "" "$t/lf"
     ) 2>/dev/null || die "one, with its log out of reach, failed"
     grep -q 'the log of .* could not be fetched' "$t/lf/0.log" || die "a log out of reach is empty, not said so: $(cat "$t/lf/0.log")"
     ok "a Job's log that cannot be fetched is said so in the node's log"
