@@ -52,6 +52,8 @@ mod install;
 mod keeper;
 mod kube;
 mod kubeproto;
+#[cfg(test)]
+mod lagging;
 mod levels;
 mod mdns;
 mod members;
