@@ -436,7 +436,7 @@ k3s() { # the wait for a lost node, or nothing
     # (k3s-wg: the same, with flannel's WireGuard backend on the server; its rows say so.)
     label=k3s backend=''
     [ "$only" != k3s-wg ] || { label=k3s-wg; backend=--flannel-backend=wireguard-native; }
-    fetched k3s"https://github.com/k3s-io/k3s/releases/download/$(printf '%s' "$k3s_version" | sed 's/+/%2B/')/k3s" sha256sum "$k3s_sha256"
+    fetched k3s "https://github.com/k3s-io/k3s/releases/download/$(printf '%s' "$k3s_version" | sed 's/+/%2B/')/k3s" sha256sum "$k3s_sha256"
     fetched k3s-airgap-images-amd64.tar.zst "https://github.com/k3s-io/k3s/releases/download/$(printf '%s' "$k3s_version" | sed 's/+/%2B/')/k3s-airgap-images-amd64.tar.zst" sha256sum "$k3s_images_sha256"
     fetched "$alpine" "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/$alpine" sha512sum "$alpine_sha512"
     ssh-keygen -q -t ed25519 -N '' -f "$work/id"

@@ -141,3 +141,16 @@ def test_only_takes_the_three_systems():
     for system in ("k3s-wgx", "k3", "kith k3s"):
         run = subprocess.run(["sh", os.path.join(HERE, "compare.sh"), "--only", system, "--table"], capture_output=True, text=True)
         assert run.returncode == 2 and "k3s-wg" in run.stderr, (system, run.stderr)
+
+
+def test_each_file_is_fetched_with_its_address_and_hash():
+    text = open(os.path.join(HERE, "compare.sh")).read()
+    calls = re.findall(r"^    (fetched .*)$", text, re.M)
+    assert len(calls) == 3, calls
+    script = "k3s_version=v1+k3s1 k3s_sha256=a k3s_images_sha256=b alpine=x.qcow2 alpine_sha512=c\n"
+    script += 'fetched() { echo "$# $1 $2 $3"; }\n' + "\n".join(calls)
+    run = subprocess.run(["sh", "-uc", script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    for line in run.stdout.splitlines():
+        count, name, address, tool = line.split()
+        assert count == "4" and "/" not in name and address.startswith("https://") and tool.startswith("sha"), line
