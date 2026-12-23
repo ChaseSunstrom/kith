@@ -1299,18 +1299,20 @@ fn tag_of(answer: &reqwest::Response) -> Option<String> {
 /// Whether the file of `entry` is where it was put, with the bytes that were put there. A Blob's are
 /// read: its name is their hash. The bucket is asked how long its object is and for its tag, which
 /// is noted when it is sent; from a bucket that gives no tags the object is read, but where it was
-/// `just_sent`: there its length will do.
+/// `just_sent`: there its length will do. One with another tag is read too: some buckets answer with
+/// another than they gave at the PUT, and our own hash says which it is. The tag to note then, if
+/// it is what was sent: the next look needs no reading.
 async fn is_there(
     shared: &Shared,
     namespace: &str,
     bucket: Option<&Bucket>,
     entry: &Value,
     just_sent: bool,
-) -> Result<(), Unseen> {
+) -> Result<Option<String>, Unseen> {
     let (blobs, size) = (crate::blobs::dir(shared), entry["size"].as_u64().unwrap_or_default());
     if let Some(blob) = entry["blob"].as_str() {
         let file = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
-        return Ok(Held::Blob(file).that_was_made(entry).await.map(drop)?);
+        return Ok(Held::Blob(file).that_was_made(entry).await.map(|_| None)?);
     }
     let (Some(bucket), Some(object)) = (bucket, entry["object"].as_str()) else {
         return Err("it is in no place that is known".to_string().into());
@@ -1338,12 +1340,14 @@ async fn is_there(
         });
     }
     match (entry["tag"].as_str(), tag_of(&seen)) {
-        (Some(sent), Some(now)) if sent == now => Ok(()),
-        (Some(_), Some(_)) => Err(format!("{object} in the bucket is not what was sent: its tag is another").into()),
-        _ if just_sent => Ok(()),
-        _ => {
+        (Some(sent), Some(now)) if sent == now => Ok(None),
+        (None, _) | (_, None) if just_sent => Ok(None),
+        (_, now) => {
             let file = download(bucket, object, &blobs, size).await?;
-            Ok(file.that_was_made(entry).await.map(drop)?)
+            match file.that_was_made(entry).await {
+                Ok(_) => Ok(now),
+                Err(why) => Err(Unseen { why, not_there: true }),
+            }
         }
     }
 }
@@ -1352,8 +1356,8 @@ async fn is_there(
 #[derive(Debug, PartialEq)]
 struct Unseen {
     why: String,
-    /// The bucket says so itself: it has no such object, or one of another length. Else it could not be
-    /// told: it lets nobody look, or says too little.
+    /// It is known not to be there: the bucket has no such object, or one of another length or with other
+    /// bytes. Else it could not be told: the bucket lets nobody look, or says too little.
     not_there: bool,
 }
 
@@ -1572,9 +1576,14 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
     // (Before anything older goes: what changed is seen to be there, and so is a new whole copy, for with
     // the last one goes all that was made against it. A whole one that the bucket will not say anything of
     // stands on its own, on the word it gave when it took it, as a plain Backup's does.)
-    if job.spec.incremental == Some(true)
-        && let Err(unseen) = is_there(shared, &job.namespace, Some(&bucket), &entry, since.is_none()).await
-    {
+    let seen = match job.spec.incremental == Some(true) {
+        true => is_there(shared, &job.namespace, Some(&bucket), &entry, since.is_none()).await,
+        false => Ok(None),
+    };
+    if let Ok(Some(tag)) = &seen {
+        entry["tag"] = tag.as_str().into();
+    }
+    if let Err(unseen) = seen {
         if since.is_none() && !unseen.not_there {
             let why = format!("sent, but not seen in the bucket: {}", unseen.why);
             entry["message"] = match entry["message"].as_str() {
@@ -1583,8 +1592,9 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
             };
             return Ok(entry);
         }
-        // (What is there of it is listed nowhere from now on: it does not stay. And as each try sends as
-        // much again, the next is a long while off, as one too big is.)
+        // (What is there of it is listed nowhere from now on: it does not stay. And where the bucket did not
+        // keep what it took, the next try, which sends as much again, is a long while off, as one too big is.
+        // One that could only not be looked at is tried again as after any failure.)
         let mut why = format!(
             "{object} was sent, and is not in the bucket as it was sent: {}",
             unseen.why
@@ -1592,7 +1602,10 @@ async fn make(shared: &Shared, state: &Path, job: &Job, at: u64) -> Result<Value
         if let Err(e) = s3(&bucket, reqwest::Method::DELETE, &object, None).await {
             why = format!("{why}; nor was it removed: {e}");
         }
-        return Err(Refused { why, oversize: true });
+        return Err(Refused {
+            why,
+            oversize: unseen.not_there,
+        });
     }
     Ok(entry)
 }
@@ -2743,6 +2756,25 @@ mod tests {
                         objects.insert(uri.path().to_string(), body[..body.len() / 2].to_vec());
                         return (StatusCode::OK, told(&body), Vec::new());
                     }
+                    // (Or keeps other bytes, as many; or answers with another tag than it gave.)
+                    Method::PUT if objects.contains_key("swaps") => {
+                        let mut other = body.to_vec();
+                        *other.last_mut().unwrap() ^= 1;
+                        objects.insert(uri.path().to_string(), other);
+                        return (StatusCode::OK, told(&body), Vec::new());
+                    }
+                    Method::HEAD if objects.contains_key("busy") && uri.path().contains(".changes") => {
+                        return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new(), Vec::new());
+                    }
+                    Method::HEAD if objects.contains_key("retags") => {
+                        let Some(found) = objects.get(uri.path()) else {
+                            return (StatusCode::NOT_FOUND, HeaderMap::new(), Vec::new());
+                        };
+                        let mut told = HeaderMap::new();
+                        told.insert("etag", format!("\"another-{}\"", blake3::hash(found)).parse().unwrap());
+                        told.insert("content-length", found.len().into());
+                        return (StatusCode::OK, told, Vec::new());
+                    }
                     Method::HEAD if objects.contains_key("shut") => {
                         return (StatusCode::FORBIDDEN, HeaderMap::new(), Vec::new());
                     }
@@ -3849,7 +3881,13 @@ mod tests {
                 .unwrap()
                 .retain(|name, _| !name.contains(&stamp(8 * day)));
             let there: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
-            for (n, how) in ["loses", "halves"].into_iter().enumerate() {
+            // (Of other bytes, as many, a bucket with no tags says nothing: a restore does.)
+            let hows = ["loses", "halves", "swaps"];
+            for (n, how) in hows
+                .into_iter()
+                .take(if name == "untagged" { 2 } else { 3 })
+                .enumerate()
+            {
                 let at = (9 + 2 * n as u64) * day;
                 objects.lock().unwrap().insert(how.into(), Vec::new());
                 let job = due_at(at).expect("one is due");
@@ -3865,6 +3903,35 @@ mod tests {
                 shared.submit(Command::Patch { statuses }).await.unwrap();
                 assert!(due_at(at + 601).is_none() && due_at(at + day).is_some(), "{how}");
             }
+            // One that answers with another tag than it gave when it took them, for the same bytes: good
+            // copies, and the tag it answers with is noted, so what changed can lean on the whole one.
+            if name != "untagged" {
+                objects.lock().unwrap().insert("retags".into(), Vec::new());
+                let whole = round(20 * day).await;
+                assert!(
+                    made_since(&whole).is_none() && !whole["message"].to_string().contains("not seen"),
+                    "{whole}"
+                );
+                assert!(whole["tag"].as_str().unwrap().contains("another-"), "{whole}");
+                let changed = round(21 * day).await;
+                assert_eq!(
+                    (made_since(&changed), changed["message"].is_null()),
+                    (Some(20 * day), true)
+                );
+                assert_eq!(restore(21 * day).await, Ok((21 * day).to_string()));
+                // What changed is sent, and the bucket is too busy to say that it has it: it is removed, and
+                // tried again soon, not a day later.
+                let there: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+                objects.lock().unwrap().insert("busy".into(), Vec::new());
+                let job = due_at(22 * day).expect("one is due");
+                let busy = make(&shared, &state, &job, 22 * day).await.err().unwrap();
+                assert!(busy.why.contains("503") && !busy.oversize, "{}", busy.why);
+                objects.lock().unwrap().remove("busy");
+                assert!(
+                    there.iter().eq(objects.lock().unwrap().keys()),
+                    "something was left behind"
+                );
+            }
         }
     }
 
@@ -3877,7 +3944,7 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let entry = json!({ "at": 1, "size": 5, "blob": bytes });
         std::fs::write(&file, "whole").unwrap();
-        assert_eq!(is_there(&shared, "default", None, &entry, false).await, Ok(()));
+        assert_eq!(is_there(&shared, "default", None, &entry, false).await, Ok(None));
         std::fs::write(&file, "whol?").unwrap();
         let said = is_there(&shared, "default", None, &entry, false).await.unwrap_err().why;
         assert!(said.contains("is not the one that was made then"), "{said}");

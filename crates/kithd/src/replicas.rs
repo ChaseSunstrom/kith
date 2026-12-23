@@ -1231,6 +1231,9 @@ mod tests {
         blake3::Hasher::new().finalize_xof().fill(&mut noise);
         std::fs::write(primary.join("big"), &noise).unwrap();
         std::fs::write(primary.join("sub/z"), "z").unwrap();
+        // (First in the archive, and never changed: the piece it begins with has the volume's own directory
+        // too, and is taken from the copy.)
+        std::fs::write(primary.join("0-first"), &noise[..2 << 20]).unwrap();
         std::os::unix::fs::symlink("big", primary.join("link")).unwrap();
         let taken = |file: std::fs::File| {
             let mut incoming = Incoming::new(&temp).unwrap();
@@ -1245,7 +1248,7 @@ mod tests {
             })
             .unwrap()
         };
-        // (The volume's own directory is an old one, which the copy's is not.)
+        // (The volume's own directory has an old time, which the copy's has not.)
         let old = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
         std::fs::File::open(&primary).unwrap().set_times(old).unwrap();
         let first = taken(packed(&primary, &temp, None, None).unwrap().unwrap());
@@ -1352,6 +1355,9 @@ mod tests {
         blake3::Hasher::new().finalize_xof().fill(&mut noise);
         let files = crate::root_part::volume(&state(&primary), &from).unwrap();
         std::fs::write(files.held().join("big"), &noise).unwrap();
+        // (First in the archive, and never changed: the piece it begins with has the volume's own directory
+        // too, and is taken from the copy.)
+        std::fs::write(files.held().join("0-first"), &noise[..2 << 20]).unwrap();
         let mut change = |note: &str| {
             noise[6 << 20] ^= 1;
             std::fs::write(files.held().join("big"), &noise).unwrap();
