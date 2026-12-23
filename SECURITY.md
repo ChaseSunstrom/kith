@@ -820,7 +820,7 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   `envFrom` or as files, and its container is given what it holds. (Another
   namespace's cannot be named.) A Secret given as files is written to memory only (kithd
   asks the kernel that the directory is on no disk, that it is no link and that it is
-  open to its user alone, and refuses otherwise). But on kith OS, which has one kithd, it is in a
+  open to its user alone, and refuses otherwise). Except on kith OS, which has one kithd, it is in a
   folder of the state directory's own: until T-1842 all kithds of one user had one
   place, named by the Workload alone, and a container could be given the Secret of
   another cluster's Workload of that name. A folder whose state directory was deleted is

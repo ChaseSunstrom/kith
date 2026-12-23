@@ -986,7 +986,8 @@ pub(super) fn own_grounds(
 }
 
 /// What `host`, no Volume's, is, open: in one of kithd's directories, by the names it says and no link
-/// on the way; anywhere else only with `hostpaths`, and then where it leads must not be one of them.
+/// on the way; anywhere else only with `hostpaths`, and then no link may lead to one of them, or to what
+/// another kithd has in memory.
 fn source(state: &Path, hostpaths: bool, host: &Path) -> Result<OwnedFd, String> {
     let failed = |e: std::io::Error| format!("mount of {}: {e}", host.display());
     let memory = crate::memory::held(state);
@@ -1015,7 +1016,8 @@ fn source(state: &Path, hostpaths: bool, host: &Path) -> Result<OwnedFd, String>
         .map(OwnedFd::from)
         .map_err(failed)?;
     let real = std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(failed)?;
-    match bases.iter().any(|base| real.starts_with(base)) {
+    let all = crate::memory::all().and_then(|all| all.canonicalize().ok());
+    match real != host && bases.iter().chain(&all).any(|base| real.starts_with(base)) {
         true => refused("a link into kithd's own directories"),
         false => Ok(held),
     }

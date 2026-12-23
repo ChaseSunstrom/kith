@@ -698,9 +698,10 @@ spec:
   starting, and its status says which. A Secret's files are in memory, never on a disk: in `/run/kith`
   on kith OS, else in a folder for each state directory under `kith/of` in `/run` (root's kithd) or
   your runtime directory, so two kithds of one user do not share them. That folder goes when kithd is
-  stopped. Update all kithds of one user together: the first start of an updated one clears the place that
-  earlier versions shared, from under one that is not updated yet. After a crash it stays until the next start with that state directory, or until you log out
-  or restart the machine.
+  stopped. After a crash, or a stop that left a container running, it stays until the next start with
+  that state directory, or until you log out or restart the machine. Update all kithds of one user
+  together: the first start of an updated one clears the place that earlier versions shared, from under
+  one that is not updated yet.
 - **A scratch** is an empty directory the containers of one replica that name it share. It
   outlives a restarted container and goes with its replica. On the state disk it counts toward
   `resources.storage`; in memory, as the memory of the container that wrote it.

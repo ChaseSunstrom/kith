@@ -1504,10 +1504,15 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
     let over = split::attend(running, holding, told, tell, &rt, opened.early);
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
-        // (Its units are stopped: no Secret stays behind in memory. After any other end they may run on, and
-        // the next start clears up.)
+        // (It stopped its units: no Secret stays behind in memory.)
         split::Over::Well => {
             memory::end(&opened.state);
+            Ok(())
+        }
+        // (It was to stop its units, and may not have: they run on with the Secrets they have mounted, and
+        // the next start clears up.)
+        split::Over::Cut(why) => {
+            eprintln!("kithd: {why} before it had stopped: what it left running goes on");
             Ok(())
         }
         split::Over::Failed(why) => again_later(&why, &rt),
@@ -2039,7 +2044,7 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
     // (Not a plain drop: that waits for every thread `spawn_blocking` made, and a data disk that
     // never answers has one stuck in the kernel for good.)
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
-    // (Its units are stopped: no Secret stays behind in memory.)
+    // (Its units are stopped, or it stays: no Secret is left behind in memory, and none taken from one that runs.)
     memory::end(&state);
     served
 }

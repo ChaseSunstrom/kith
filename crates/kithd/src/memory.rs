@@ -84,6 +84,11 @@ fn id(state: &Path) -> String {
     hash.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// `RUNTIME/kith`: what every kithd that shares this one's `RUNTIME` has in memory is below it.
+pub fn all() -> Option<PathBuf> {
+    Some(Who::we().runtime()?.join("kith"))
+}
+
 /// Where the directory in memory of the kithd on `state` is, made or not.
 pub fn dir(state: &Path) -> Option<PathBuf> {
     let who = Who::we();
@@ -330,19 +335,40 @@ fn patiently<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, St
     }
 }
 
-/// Nothing runs on `state` any more: its folder goes, with all that is in it, if this process has it.
+/// This kithd ends: the folder of `state` goes, with all that is in it, if this process has it and no unit
+/// of the state is left. (One that is has its Secrets mounted from there: the folder is let go of as it is,
+/// for the next kithd, which clears it up.)
 pub fn end(state: &Path) {
     if let Some(folder) = dir(state) {
-        end_of(&folder);
+        end_of(&folder, state);
     }
 }
 
-fn end_of(folder: &Path) {
+fn end_of(folder: &Path, state: &Path) {
     // (The lock is let go of last.)
     let Some(_lock) = held_now().remove(folder) else { return };
+    if unit_left(state) {
+        eprintln!(
+            "kithd: {}: its files in memory stay, as a unit is left that may use them",
+            folder.display()
+        );
+        return;
+    }
     if let Err(e) = remove(folder) {
         eprintln!("kithd: {}: its files in memory were not removed: {e}", folder.display());
     }
+}
+
+/// Whether the runtime has anything of a unit still: each has its place in one of these from before it is
+/// made until it was deleted, whoever made it and whether or not it is known here. (What cannot be read is
+/// no word that there is none.)
+fn unit_left(state: &Path) -> bool {
+    ["state", "containers"]
+        .iter()
+        .any(|units| match std::fs::read_dir(state.join("runtime").join(units)) {
+            Ok(mut units) => units.next().is_some(),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        })
 }
 
 /// Is this machine's process 1 kithd itself, as it is on kith OS (keeper.rs)?
@@ -539,12 +565,35 @@ mod tests {
         assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
         assert!(secret.join("key").exists());
         assert_eq!(Note::read(&folder).unwrap(), Note::of(&state).unwrap());
-        end_of(&folder);
+        end_of(&folder, &state);
         assert!(!folder.exists());
     }
 
     /// Two kithds with one state path and one runtime directory, each in mounts of its own: whoever comes
     /// second gets no folder and writes nothing, until the first is gone. Then it has it, and clears it up.
+    /// What still runs has its Secrets mounted from the folder, whoever was to stop it and did not: a delete
+    /// that failed, a serving part that was killed, a unit that no kithd took back.
+    #[test]
+    fn a_folder_stays_at_the_end_while_a_unit_of_the_state_is_left() {
+        let Some((runtime, states)) = places("units-left") else {
+            return;
+        };
+        let state = state(&states, "a");
+        for kept in ["state", "containers"] {
+            let unit = state.join("runtime").join(kept).join("w_a_b_0-c");
+            std::fs::create_dir_all(&unit).unwrap();
+            let folder = taken(&runtime, &state).unwrap();
+            std::fs::write(folder.join("key"), "in use").unwrap();
+            end_of(&folder, &state);
+            assert_eq!(std::fs::read_to_string(folder.join("key")).unwrap(), "in use", "{kept}");
+            // (Let go of, for the next kithd: it takes the unit back or stops it.)
+            assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
+            std::fs::remove_dir(&unit).unwrap();
+            end_of(&folder, &state);
+            assert!(!folder.exists(), "{kept}");
+        }
+    }
+
     #[test]
     fn a_folder_another_kithd_has_is_given_to_nobody() {
         let Some((runtime, states)) = places("two") else { return };
@@ -584,7 +633,7 @@ mod tests {
         assert_eq!(tries(&|| super::taken(USER, &runtime, &state)), 1);
         std::fs::set_permissions(&folder, PermissionsExt::from_mode(0o700)).unwrap();
         // (It ends: that takes nothing of the first's.)
-        end_of(&folder);
+        end_of(&folder, &state);
         assert!(folder.join("theirs").exists());
         drop(theirs);
         assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
@@ -592,7 +641,7 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(taken(&runtime, &state), Ok(folder.clone()));
         assert!(lock(&folder).unwrap().is_none());
-        end_of(&folder);
+        end_of(&folder, &state);
         assert!(!folder.exists());
     }
 
@@ -695,6 +744,6 @@ mod tests {
         clear_shared(&kith);
         assert!(!kith.join("replicas").exists() && !kith.join("gone").exists());
         assert!(kith.join("kithd.sock").exists() && folder.join(NOTE).exists());
-        end_of(&folder);
+        end_of(&folder, &state);
     }
 }

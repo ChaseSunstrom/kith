@@ -108,6 +108,47 @@ fn a_confined_peers_unit_is_made_from_what_the_root_part_has_and_not_from_what_i
     assert!(socket::own_grounds(&state, false, &mut says("4100"), &mut as_user(Some(5)), &[]).is_ok());
 }
 
+/// With hostPaths on an admin's path may have links on the way, which a container may have put there: none
+/// leads to what any kithd on the machine has in memory, this one's or another's.
+#[test]
+fn a_link_to_another_kithds_folder_in_memory_is_no_mount_of_a_unit() {
+    let (_, state) = book("confined-links");
+    let state = state.canonicalize().unwrap();
+    stored(&state, DIGEST);
+    let (_, other) = book("confined-links-other");
+    let Ok(theirs) = crate::memory::made(&other) else {
+        eprintln!("skipped: no directory in memory here");
+        return;
+    };
+    std::fs::write(theirs.join("key"), "theirs").unwrap();
+    let kith = theirs.parent().unwrap().parent().unwrap();
+    let (_, shared) = book("confined-links-shared");
+    let ask = |host: &Path| {
+        let mut unit = Unit {
+            mounts: vec![mount(host, "/data")],
+            ..plain()
+        };
+        socket::own_grounds(&state, true, &mut lying(DIGEST), &mut unit, &[])
+    };
+    let mut said = Vec::new();
+    for (name, to) in [("folder", theirs.as_path()), ("all", kith)] {
+        let link = shared.join(name);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        said.push((name, ask(&link)));
+    }
+    said.push(("below", ask(&shared.join("folder/key"))));
+    // (A link elsewhere is an admin's, and so is a path that says itself where it is.)
+    let elsewhere = shared.join("elsewhere");
+    std::os::unix::fs::symlink("/etc", &elsewhere).unwrap();
+    let open = (ask(&elsewhere), ask(&theirs.canonicalize().unwrap()));
+    crate::memory::end(&other);
+    for (name, said) in said {
+        let why = said.expect_err(name);
+        assert!(why.contains("a link into"), "{name}: {why}");
+    }
+    assert_eq!(open, (Ok(()), Ok(())));
+}
+
 /// A file of the peer's own, open to write: what a unit's output goes to.
 fn written() -> File {
     more::carried(&"").unwrap()
