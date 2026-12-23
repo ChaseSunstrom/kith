@@ -343,16 +343,20 @@ sh ci/vm.sh --test update              # a node updates itself in QEMU, and goes
 
 **On a cluster, the last node you update is where the way back ends.**
 
-1. Take a [store backup](#back-up-a-running-voter) of every voter first.
+1. Back up first. On a host with a service manager, stop kithd on one voter at a time, copy its whole
+   `raft/` directory, start it and wait until it has caught up: only these copies lead back later
+   ([how](#what-an-update-keeps-the-format-of-the-store)). On Kith OS, take a
+   [copy of each running voter](#back-up-a-running-voter). You can check that copy, but no release
+   restores it to a node yet, and a node on an older build may not offer it at all.
 2. Update one node at a time. Check the first two before you start the third: each answers, its
    peers see its new version, and its workloads run.
-3. While one node that keeps the store still runs the old version, an updated one can go back to it.
-   Once the last is updated, the store moves to the new format within about half a minute. The
+3. While one node that keeps the store still runs the old version, the store stays in a format
+   that version reads, so an updated node can go back. On Kith OS, release the older system again
+   under a newer version ([the floor](#rolling-a-release-through-the-cluster) refuses it under its old one).
+4. Once the last node is updated, the store moves to the new format, within about half a minute. The
    old kithd then refuses to start on it, changes nothing, and says so (`… is in format 10 and this
-   kithd reads up to format 4: start the kithd that wrote it, or a newer one`).
-4. From then on only a store backup leads back, and not on Kith OS: it cannot restore a copy to a
-   node yet. A host with a service manager can put back the stopped copies described in
-   [the format of the store](#what-an-update-keeps-the-format-of-the-store).
+   kithd reads up to format 4: start the kithd that wrote it, or a newer one`). From then on only the
+   stopped `raft/` copies of a majority of the voters lead back. On Kith OS there is no way back.
 
 A node runs from one slot (`root-a` or `root-b`); an update is written into the other:
 
