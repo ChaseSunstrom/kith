@@ -28,6 +28,7 @@ mod launch;
 mod logins;
 mod machine;
 mod remote;
+mod share;
 mod signing;
 mod store_copy;
 mod ui;
@@ -204,6 +205,8 @@ enum Command {
     Launch(launch::Launch),
     /// List what runs: each unit of the Workloads, NodeWorkloads and Jobs, with its node, state, exit code and age
     Ps(launch::Ps),
+    /// Make a link that opens one Service to who has it, for a while, through an ingress node of the cluster
+    Share(share::Share),
     /// Run an app on a node and show its window here, through waypipe (installed on both ends)
     Run {
         /// The node's name, or labels (KEY=VALUE[,KEY=VALUE]) for the first ready node that has them
@@ -2975,6 +2978,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             stream_logs(&kithd, &path, tail, follow, &mut std::io::stdout())?;
         }
         Command::Launch(launch) => return launch::launch(launch, &backend()?.typed()),
+        // (Not typed: it is made of the Service the node answered with.)
+        Command::Share(share) => return share::share(&share, &backend()?),
         Command::Ps(ps) => launch::ps(&ps, &backend()?)?,
         Command::History { target } => {
             let history = backend()?.history(&target.key(&backend)?)?;

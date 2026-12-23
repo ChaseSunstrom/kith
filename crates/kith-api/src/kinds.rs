@@ -896,6 +896,17 @@ spec! {
         /// once). The cluster CA then vouches for any name that says so: keep its key safe.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub issuer: Option<ExposeIssuer>,
+        /// Only who has the link opens it, and only until then (what `kith share` makes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub link: Option<ExposeLink>,
+    }
+
+    /// What opens a shared host: `https://HOST/?kith-share=KEY`.
+    pub struct ExposeLink {
+        /// The SHA-256 of KEY, in hex: the store holds no key.
+        pub key: String,
+        /// When it ends, in seconds since 1970. A day later the host is served no more.
+        pub until: u64,
     }
 
     /// Where requests under one path go.
@@ -1139,6 +1150,10 @@ spec! {
         /// How many nodes keep the image's blobs [default: 2].
         #[serde(skip_serializing_if = "Option::is_none")]
         pub copies: Option<u32>,
+        /// An Image, in this namespace, to put the volume's files on: they are added to its own, or
+        /// take the place of the same path. Its entrypoint, variables and the like stay unless said here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub from: Option<String>,
     }
 
     /// A Volume's directory as an archive, made every so often by the volume's node and
@@ -1161,6 +1176,13 @@ spec! {
         /// Send them to an S3-compatible bucket instead of the cluster's blob store.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub s3: Option<S3>,
+        /// Keep only what changed since the last whole copy, where that is half of it or less
+        /// [default: false: each is whole].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub incremental: Option<bool>,
+        /// Encrypt them with the `passphrase` of this Secret, in this namespace, as `age` does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub encrypted_with: Option<String>,
     }
 
     pub struct S3 {
@@ -2167,6 +2189,9 @@ impl Spec for ImageSpec {
         if tag.is_empty() || tag.len() > 128 || !tag.bytes().all(plain) || tag.starts_with(['.', '-']) {
             return Err(format!("tag: `{tag}` is not a tag (letters, digits, `.`, `_`, `-`)"));
         }
+        if let Some(from) = &self.from {
+            crate::check_name(from).map_err(|e| format!("from: the name of an Image here, not a reference: {e}"))?;
+        }
         if let Some(bad) = self
             .env
             .iter()
@@ -2234,6 +2259,9 @@ impl Spec for BackupSpec {
                 crate::cron::Schedule::parse(schedule).map_err(|e| format!("schedule: {e}"))?;
             }
             _ => return Err("give exactly one of every or schedule".into()),
+        }
+        if let Some(secret) = &self.encrypted_with {
+            crate::check_name(secret).map_err(|e| format!("encryptedWith: {e}"))?;
         }
         let Some(s3) = &self.s3 else { return Ok(()) };
         // (What is in a URL's path as it is written, and signed as it is written.)
@@ -3077,6 +3105,17 @@ impl Spec for ServiceSpec {
                  X-Forwarded-For"
                     .into(),
             );
+        }
+        if let Some(link) = &expose.link {
+            let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            if link.key.len() != 64 || !link.key.bytes().all(hex) {
+                return Err(
+                    "expose.link.key: the SHA-256 of the link's key, as 64 hex digits (`kith share` makes both)".into(),
+                );
+            }
+            if expose.proxy_protocol == Some(true) {
+                return Err("expose.link: not with proxyProtocol: a shared host's requests are read".into());
+            }
         }
         if expose.paths.len() > 100 || expose.headers.len() > 32 {
             return Err("expose: at most 100 paths and 32 headers".into());

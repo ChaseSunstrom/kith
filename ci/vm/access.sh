@@ -155,7 +155,8 @@ sys.exit(1)
                 api 1 POST /v1/apply "$work/level-$1.json" >/dev/null || fail "the AccessLevel $1 was not applied"
             }
             level guest '{"services":["default/echo"]}'
-            level roamer '{"services":["default/echo"],"exit":"vpn","dns":"10.9.0.9"}'
+            # (198.51.100.2 is a public range the level names: past the Exit too, and there alone.)
+            level roamer '{"services":["default/echo"],"exit":"vpn","dns":"10.9.0.9","networks":["198.51.100.2/32"]}'
             # The machines' root: pod, ip and wg with what they are linked to; each machine
             # takes a copy with its own script (and the key a phone's link is made with).
             mkdir -p "$work/vmroot/bin"
@@ -193,6 +194,7 @@ sys.exit(1)
             cat >"$work/provider/script" <<EOF
 /bin/ip link set lo up
 /bin/ip address add 198.51.100.1/32 dev lo
+/bin/ip address add 198.51.100.2/32 dev lo
 /bin/ip link set eth0 up
 /bin/ip address add 10.9.0.9/24 dev eth0
 /bin/ip link add wg0 type wireguard
@@ -267,7 +269,7 @@ PY
                 lanbox "$pn" "$pname"
             }
             phone 8 phone-a-box phone-a "a-echo $echo_at 80" "a-hidden $hidden_at 80"
-            phone 7 phone-b-box phone-b "b-echo $echo_at 80" "b-out 198.51.100.1 80"
+            phone 7 phone-b-box phone-b "b-echo $echo_at 80" "b-out 198.51.100.1 80" "b-named 198.51.100.2 80"
             # What a phone's last complete line says of one of its counts (the line it is
             # writing now may be cut): KIND is held (bytes the kept connection had back), fresh
             # (new connections answered) or failed.
@@ -307,7 +309,15 @@ PY
             grew 7 b-out fresh 3 "phone-b (roamer) leaving by the Exit vpn"
             grew 8 a-hidden failed 5 "phone-a (guest) trying the Service hidden"
             [ "$(count 8 a-hidden fresh)" = 0 ] || fail "phone-a (guest) reached the Service hidden, which its level does not name"
-            echo "vm.sh: people: phone-a reaches the Service echo and not hidden; phone-b reaches echo and outside by the Exit" >&2
+            # A public range the level names is the home's to reach, not the Exit's: while the Exit is
+            # held the only way there is its link, and nothing for that range goes out by it.
+            named_nowhere() { # WHAT
+                sbefore=$(count 7 b-named failed)
+                grew 7 b-named failed $((sbefore + 5)) "phone-b (roamer) trying the public range its level names, $1"
+                [ "$(count 7 b-named fresh)" = 0 ] || fail "phone-b (roamer) reached 198.51.100.2 through the Exit's tunnel, $1: its level names that range, which never goes out an Exit's link"
+            }
+            named_nowhere "the Exit held"
+            echo "vm.sh: people: phone-a reaches the Service echo and not hidden; phone-b reaches echo and outside by the Exit, and not the public range its level names" >&2
             # (2) A level narrowed (to nothing): no byte either way within five seconds, the
             # kept connection and new ones. Widened again: it is let through again.
             level guest '{}'
@@ -318,6 +328,7 @@ PY
             # (3) The Exit deleted: nothing of phone-b's leaves.
             api 1 DELETE /v1/resources/Exit/vpn >/dev/null || fail "the Exit vpn was not deleted"
             stopped 7 b-out "the Exit vpn deleted" fresh
+            named_nowhere "the Exit gone"
             # (4) A peer removed: the connection it has open is ended and no byte comes either way.
             api 1 DELETE /v1/resources/RemotePeer/phone-a >/dev/null || fail "the RemotePeer phone-a was not deleted"
             stopped 8 a-echo "the peer phone-a removed" held fresh

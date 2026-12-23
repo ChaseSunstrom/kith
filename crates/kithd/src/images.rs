@@ -1,19 +1,20 @@
 //! Images made in the cluster, and the registry that serves them.
 //!
-//! An `Image` names a Volume. The volume's node packs its directory as the one layer of an
-//! OCI image (when the Job the Image names, if any, has succeeded) and keeps the layer, the
-//! image's config and its manifest as Blobs, which other nodes hold too. Nothing runs to
-//! build: the steps of a build are the containers of an ordinary Job that fill the volume.
+//! An `Image` names a Volume. When the Job it names, if any, has succeeded, the volume's node
+//! packs its directory as a layer of an OCI image: the only one, or the one on top of those of
+//! the Image it is `from`. The layer, the image's config and its manifest are kept as Blobs, which
+//! other nodes hold too. Nothing runs to build: the steps of a build are the containers of an
+//! ordinary Job that fill the volume.
 //!
 //! Every node serves the cluster's Images to itself, as a registry that can only be read:
 //! `localhost:PORT/NAMESPACE/NAME:TAG` is the Image `NAME` of `NAMESPACE`, on any node.
 //! "Itself" is kithd's own pull and nothing else on the node: an Image is a packed Volume,
 //! and every process and container of the node can reach its loopback (see [`Door`]).
 //
-// ponytail: one layer and no base image (the volume holds the whole root); made once for a
-// spec (a new tag is a new image: nodes keep a tag they have pulled); nothing is pushed
-// with the registry protocol; the Blobs of an Image that is deleted are let go of by the leader
-// ten minutes after nothing lists them (see [`released`]).
+// ponytail: one layer an Image, and one under it is an Image of the namespace, not a registry's;
+// made once for a spec and what is under it (a new tag is a new image: nodes keep a tag they have
+// pulled); nothing is pushed with the registry protocol; the Blobs of an Image that is deleted are
+// let go of by the leader ten minutes after nothing lists them (see [`released`]).
 
 use crate::Shared;
 use crate::blobs::Incoming;
@@ -43,7 +44,8 @@ struct Job {
     namespace: String,
     dir: Dir,
     spec: ImageSpec,
-    /// What it is made of (the spec and the Job's run), hashed.
+    base: Option<Base>,
+    /// What it is made of (the spec, the Job's run and the image under it), hashed.
     of: String,
     /// The Blobs of the image it was before.
     old: Vec<String>,
@@ -88,7 +90,16 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
         let reason = if store.get(&volume).is_none() {
             Some(format!("waiting for {volume}"))
         } else {
-            pending.map(|key| format!("waiting for {key} to succeed"))
+            // (An image that is made lists the layers under it: it needs the other no more.)
+            let from = image.spec["from"].as_str();
+            let gone = from.is_some_and(|from| store.get(&format!("Image/{namespace}/{from}")).is_none());
+            let ran = job.as_ref().and_then(|key| succeeded(store.get(key)?)).unwrap_or(0);
+            let made = status["of"].as_str().and_then(|of| of.split_once('-'));
+            let done = gone && made.is_some_and(|(own, _)| own == made_of(&image.spec, ran));
+            let from = (pending.is_none() && !done)
+                .then(|| base_of(store, image).err())
+                .flatten();
+            pending.map(|key| format!("waiting for {key} to succeed")).or(from)
         };
         if let Some(reason) = reason {
             if status["message"] != reason || status["waiting"] != true {
@@ -104,6 +115,61 @@ fn waiting(store: &Store) -> Vec<(String, serde_json::Map<String, Value>)> {
         }
     }
     statuses
+}
+
+/// What an Image is made of that is its own, hashed: the spec, and which run of the Job filled the volume.
+fn made_of(spec: &Value, ran: u64) -> String {
+    blake3::hash(format!("{spec}/{ran}").as_bytes()).to_hex()[..16].to_string()
+}
+
+/// How many Images may be under one another.
+const DEEPEST: usize = 16;
+
+/// The image under one being made (`from`), as its status has it.
+#[derive(Clone, Debug, PartialEq)]
+struct Base {
+    /// The sha256 of its manifest, in hex.
+    manifest: String,
+    /// The Blob each of its pieces is, by its sha256.
+    blobs: BTreeMap<String, String>,
+}
+
+/// What `image` is made on, if its spec says `from`; or what it waits for, or why it is not made.
+fn base_of(store: &Store, image: &kith_api::Resource) -> Result<Option<Base>, String> {
+    let Some(from) = image.spec["from"].as_str() else {
+        return Ok(None);
+    };
+    let namespace = image.metadata.namespace.as_deref().unwrap_or("default");
+    // (A worker may name only blobs it made in a status, and is sent no Image but those it runs.)
+    let volume = image.spec["volume"].as_str().unwrap_or_default();
+    let dir = crate::volumes::dir(store, namespace, volume);
+    if dir.is_some_and(|dir| crate::access::is_worker(store, &dir.node)) {
+        return Err("an Image `from` another is made on a control node: put its Volume on one".to_string());
+    }
+    let mut under = from.to_string();
+    for _ in 0..DEEPEST {
+        if under == image.metadata.name {
+            return Err(format!("it is `from` {from}, which is made of this Image itself"));
+        }
+        let next = store.get(&format!("Image/{namespace}/{under}"));
+        match next.and_then(|next| next.spec["from"].as_str()) {
+            Some(next) => under = next.to_string(),
+            None => {
+                let key = format!("Image/{namespace}/{from}");
+                let base = store.get(&key).ok_or_else(|| format!("waiting for {key}"))?;
+                let made = || {
+                    let status = base.status.as_ref()?;
+                    let manifest = status["digest"].as_str()?.strip_prefix("sha256:")?.to_string();
+                    let blobs = serde_json::from_value(status["blobs"].clone()).ok()?;
+                    Some(Base { manifest, blobs })
+                };
+                return made().map(Some).ok_or_else(|| format!("waiting for {key} to be made"));
+            }
+        }
+    }
+    Err(format!(
+        "more than {DEEPEST} Images are under it, or they go in a circle"
+    ))
 }
 
 fn failure(job: &Job, why: &str, now: u64) -> Value {
@@ -131,9 +197,13 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
             Some(job) => succeeded(store.get(&format!("Job/{namespace}/{job}"))?)?,
             None => 0,
         };
-        // What it is made of: the spec, and which run of the Job filled the volume.
-        let of = format!("{}/{ran}", image.spec);
-        let of = blake3::hash(of.as_bytes()).to_hex()[..16].to_string();
+        let base = base_of(store, image).ok()?;
+        let own = made_of(&image.spec, ran);
+        // (And the image under it, by its manifest.)
+        let of = match &base {
+            Some(base) => format!("{own}-{}", base.manifest),
+            None => own,
+        };
         // (Made once, unless a Blob of it is gone: one let go of as unlisted in the instant between
         // a make that reused it and the status that lists it. Made again, it is put back.)
         let whole = status["blobs"].as_object().is_none_or(|blobs| {
@@ -156,6 +226,7 @@ fn due(store: &Store, me: &str, now: u64) -> Vec<Job> {
             namespace,
             dir,
             spec,
+            base,
             of,
             old,
             failures,
@@ -179,9 +250,41 @@ fn keep(blobs: &Path, bytes: &[u8]) -> Result<Piece, String> {
     Ok((hex(&Sha256::digest(bytes)), blob, size))
 }
 
+/// The manifest and the config of the image a new layer goes on.
+struct Under {
+    manifest: Value,
+    config: Value,
+}
+
+/// `spec` as the config of a container: over the one of the image under it, as a Dockerfile's
+/// `FROM` has it. What it says takes the place of what was there; a variable, that of its name
+/// only; and an entrypoint of its own does away with the arguments of the old one.
+fn run_config(spec: &ImageSpec, under: Option<&Value>) -> Value {
+    let mut run = under
+        .filter(|run| run.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let env = |entry: &str| entry.split('=').next().unwrap_or_default().to_string();
+    let own: BTreeSet<String> = spec.env.iter().map(|entry| env(entry)).collect();
+    let there = run["Env"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let kept = there.filter(|entry| !own.contains(&env(entry))).map(String::from);
+    run["Env"] = kept.chain(spec.env.iter().cloned()).collect::<Vec<_>>().into();
+    if under.is_none() || !spec.entrypoint.is_empty() {
+        run["Entrypoint"] = json!(spec.entrypoint);
+        run["Cmd"] = json!(spec.cmd);
+    } else if !spec.cmd.is_empty() {
+        run["Cmd"] = json!(spec.cmd);
+    }
+    if let Some(dir) = &spec.working_dir {
+        run["WorkingDir"] = dir.as_str().into();
+    }
+    run
+}
+
 /// The directory `dir` as an OCI image in the blob store at `blobs`: its layer (a plain
-/// tar: its digest is its diff id), its config and its manifest.
-fn pack(dir: &Path, blobs: &Path, spec: &ImageSpec) -> Result<[Piece; 3], String> {
+/// tar: its digest is its diff id), its config and its manifest. The layer goes on those of
+/// the image `under` it, if there is one, which are not copied: they are Blobs already.
+fn pack(dir: &Path, blobs: &Path, spec: &ImageSpec, under: Option<&Under>) -> Result<[Piece; 3], String> {
     let (blob, size) = crate::backups::archive(dir, blobs)?;
     let failed = |e: std::io::Error| format!("reading the layer: {e}");
     let mut file = std::fs::File::open(blobs.join(&blob)).map_err(failed)?;
@@ -199,30 +302,93 @@ fn pack(dir: &Path, blobs: &Path, spec: &ImageSpec) -> Result<[Piece; 3], String
         "aarch64" => "arm64",
         other => other,
     };
-    let mut run = json!({ "Entrypoint": spec.entrypoint, "Cmd": spec.cmd, "Env": spec.env });
-    if let Some(dir) = &spec.working_dir {
-        run["WorkingDir"] = dir.as_str().into();
-    }
+    let list = |value: &Value| {
+        value
+            .as_array()
+            .cloned()
+            .ok_or("the image under it is not one kith made")
+    };
+    let (mut layers, mut diffs) = match under {
+        Some(under) => (
+            list(&under.manifest["layers"])?,
+            list(&under.config["rootfs"]["diff_ids"])?,
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    let digest = format!("sha256:{}", layer.0);
+    diffs.push(digest.as_str().into());
+    layers.push(json!({ "mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": digest, "size": layer.2 }));
     let config = json!({
-        "architecture": architecture, "os": "linux", "config": run,
-        "rootfs": { "type": "layers", "diff_ids": [format!("sha256:{}", layer.0)] },
+        "architecture": under.and_then(|under| under.config["architecture"].as_str()).unwrap_or(architecture),
+        "os": "linux", "config": run_config(spec, under.map(|under| &under.config["config"])),
+        "rootfs": { "type": "layers", "diff_ids": diffs },
     });
     let config = keep(blobs, config.to_string().as_bytes())?;
     let manifest = json!({
         "schemaVersion": 2, "mediaType": MANIFEST,
         "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": format!("sha256:{}", config.0), "size": config.2 },
-        "layers": [{ "mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": format!("sha256:{}", layer.0), "size": layer.2 }],
+        "layers": layers,
     });
     let manifest = keep(blobs, manifest.to_string().as_bytes())?;
     Ok([layer, config, manifest])
+}
+
+/// The Blobs of the layers of the image `under`, whose pieces are the Blobs `base` lists: with the
+/// sha256 and the size of each, as a [`Piece`].
+fn layers_of(under: &Under, base: &Base) -> Result<Vec<Piece>, String> {
+    let layers = under.manifest["layers"].as_array().into_iter().flatten();
+    let piece = |layer: &Value| {
+        let sha = layer["digest"].as_str()?.strip_prefix("sha256:")?;
+        Some((sha.to_string(), base.blobs.get(sha)?.clone(), layer["size"].as_u64()?))
+    };
+    let layers = layers.map(piece).collect::<Option<Vec<_>>>();
+    layers.ok_or("the image under it does not say which Blob each of its layers is".to_string())
+}
+
+/// The manifest and the config of the image `base` of `namespace`, fetched if they are not here.
+async fn under(shared: &Shared, namespace: &str, base: &Base) -> Result<Under, String> {
+    let read = async |sha: &str| {
+        let blob = base.blobs.get(sha).ok_or("the image under it lacks a piece")?;
+        let file = crate::blobs::here(shared, &format!("Blob/{namespace}/{blob}")).await?;
+        let text = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        serde_json::from_slice::<Value>(&text).map_err(|e| format!("the image under it: {e}"))
+    };
+    let manifest = read(&base.manifest).await?;
+    let config = manifest["config"]["digest"].as_str().unwrap_or_default();
+    let config = read(config.trim_start_matches("sha256:")).await?;
+    Ok(Under { manifest, config })
 }
 
 /// Makes the image: its pieces in the blob store, a Blob for each, and the status that says so.
 async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String> {
     let from = crate::root_part::volume(state, &job.dir)?;
     let (blobs, spec) = (crate::blobs::dir(shared), job.spec.clone());
-    let packed = tokio::task::spawn_blocking(move || pack(from.held(), &blobs, &spec)).await;
-    let pieces = packed.map_err(|e| e.to_string())??;
+    let (under, below) = match &job.base {
+        Some(base) => {
+            let under = under(shared, &job.namespace, base).await?;
+            let below = layers_of(&under, base)?;
+            // (One that is gone is the other Image's to make again: a Blob written for it here would
+            // be one with no bytes anywhere.)
+            let gone = {
+                let held = shared.store.lock().expect("a handler panicked holding the store");
+                let there = |piece: &&Piece| {
+                    let key = format!("Blob/{}/{}", job.namespace, piece.1);
+                    held.store.get(&key).is_none()
+                };
+                below.iter().find(there).map(|piece| piece.1.clone())
+            };
+            if let Some(blob) = gone {
+                return Err(format!("the Blob {blob} of the image under it is gone"));
+            }
+            (Some(under), below)
+        }
+        None => (None, Vec::new()),
+    };
+    let packed = tokio::task::spawn_blocking(move || pack(from.held(), &blobs, &spec, under.as_ref())).await;
+    let packed = packed.map_err(|e| e.to_string())??;
+    let digest = format!("sha256:{}", packed[2].0);
+    // (The layers under it are this image's too: it lists them, so they stay when the other goes.)
+    let pieces: Vec<Piece> = below.into_iter().chain(packed).collect();
     // (The same bytes as a Blob that is there: it is that Blob, whoever made it, with its copies
     // raised to what this Image asks where this node may raise it.)
     let refused = crate::blobs::write_wanted(shared, |store| {
@@ -241,13 +407,12 @@ async fn make(shared: &Shared, state: &Path, job: &Job) -> Result<Value, String>
         Ok(wanted)
     })
     .await?;
-    let [layer, config, manifest] = &pieces;
     let named: serde_json::Map<String, Value> = pieces
         .iter()
         .map(|(sha, blob, _)| (sha.clone(), blob.as_str().into()))
         .collect();
     Ok(json!({
-        "digest": format!("sha256:{}", manifest.0), "size": layer.2 + config.2 + manifest.2,
+        "digest": digest, "size": pieces.iter().map(|piece| piece.2).sum::<u64>(),
         "blobs": named, "of": job.of, "message": crate::blobs::copies_message(&refused),"tried": null, "failures": null,
     }))
 }
@@ -1086,7 +1251,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
         let spec: ImageSpec = serde_json::from_value(json!({ "volume": "out", "entrypoint": ["/bin/hello"] })).unwrap();
-        let [layer, config, manifest] = pack(&dir, &blobs, &spec).unwrap();
+        let [layer, config, manifest] = pack(&dir, &blobs, &spec, None).unwrap();
         let at = |what: &str, which: &str| format!("/v2/team/hello/{what}/{which}");
         let files: std::collections::HashMap<String, (String, PathBuf)> = [
             (at("manifests", "1"), &manifest),
@@ -1209,7 +1374,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::write(dir.join("bin/hello"), "#!/bin/sh\necho hello\n").unwrap();
         let spec: ImageSpec = serde_json::from_value(json!({ "volume": "out", "entrypoint": ["/bin/hello"] })).unwrap();
-        let [layer, config, manifest] = pack(&dir, &blobs, &spec).unwrap();
+        let [layer, config, manifest] = pack(&dir, &blobs, &spec, None).unwrap();
         let mut kept = store(json!([
             { "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "out" }, "spec": { "node": "n1", "path": "out" } },
             { "apiVersion": "kith.dev/v1", "kind": "Image", "metadata": { "name": "hello" },
@@ -1664,6 +1829,152 @@ mod tests {
         );
     }
 
+    /// An Image `from` another, the way a node makes it: the layers of the one under it, then its
+    /// own; the config of the one under it with what it says itself; every Blob listed, so that the
+    /// other can go. A new one under it makes it again.
+    #[tokio::test]
+    async fn an_image_from_another_is_its_layers_and_one_more() {
+        let (shared, _dir) = crate::blobs::shared_with_blobs("image-from", &[]).await;
+        shared.write_at(Command::MarkFields).await.unwrap();
+        let state = shared.logs.parent().unwrap().to_path_buf();
+        let me = shared.members.me().to_string();
+        let resource = |kind: &str, name: &str, spec: Value| {
+            json!({ "apiVersion": "kith.dev/v1", "kind": kind,
+                    "metadata": { "name": name, "namespace": "default" }, "spec": spec })
+        };
+        let apply = |resources: Value| {
+            let resources = serde_json::from_value(resources).unwrap();
+            shared.submit(Command::Apply { resources, at: 1 })
+        };
+        let base = |arg: &str| {
+            let spec = json!({ "volume": "base", "entrypoint": ["/bin/sh"], "cmd": [arg],
+                               "env": ["A=base", "B=base"], "workingDir": "/srv" });
+            resource("Image", "base", spec)
+        };
+        apply(json!([
+            resource("Volume", "base", json!({ "node": me, "path": "base" })),
+            resource("Volume", "top", json!({ "node": me, "path": "top" })),
+            base("-l"),
+            resource(
+                "Image",
+                "top",
+                json!({ "volume": "top", "from": "base", "env": ["B=top", "C=top"] })
+            ),
+        ]))
+        .await
+        .unwrap();
+        let blobs = crate::blobs::dir(&shared);
+        for (name, file) in [("base", "sh"), ("top", "app")] {
+            let volume = {
+                let held = shared.store.lock().unwrap();
+                crate::volumes::dir(&held.store, "default", name).unwrap()
+            };
+            let dir = crate::root_part::volume(&state, &volume).unwrap();
+            std::fs::write(dir.held().join(file), file).unwrap();
+        }
+        // One round of `run`: what it made, by name.
+        let round = async |now: u64| {
+            let statuses = waiting(&shared.store.lock().unwrap().store);
+            shared.submit(Command::Patch { statuses }).await.unwrap();
+            let jobs = due(&shared.store.lock().unwrap().store, &me, now);
+            let mut made = Vec::new();
+            for job in jobs {
+                let status = make(&shared, &state, &job).await.unwrap();
+                let statuses = vec![(job.key.clone(), status.as_object().unwrap().clone())];
+                shared.submit(Command::Patch { statuses }).await.unwrap();
+                made.push(job.key);
+            }
+            made
+        };
+        let status = |name: &str| {
+            let held = shared.store.lock().unwrap();
+            let image = held.store.get(&format!("Image/default/{name}")).unwrap();
+            image.status.clone().unwrap()
+        };
+        assert_eq!(round(100).await, ["Image/default/base"]);
+        assert_eq!(status("top")["message"], "waiting for Image/default/base to be made");
+        assert_eq!(round(101).await, ["Image/default/top"]);
+        assert_eq!(round(102).await, Vec::<String>::new());
+        let (under, top) = (status("base"), status("top"));
+        let read = |status: &Value, digest: &Value| -> Value {
+            let sha = digest.as_str().unwrap().trim_start_matches("sha256:");
+            let blob = status["blobs"][sha].as_str().unwrap();
+            serde_json::from_slice(&std::fs::read(blobs.join(blob)).unwrap()).unwrap()
+        };
+        let manifest = read(&top, &top["digest"]);
+        let layers = manifest["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0], read(&under, &under["digest"])["layers"][0]);
+        for layer in layers {
+            let sha = layer["digest"].as_str().unwrap().trim_start_matches("sha256:");
+            assert!(top["blobs"][sha].is_string(), "{sha} is listed");
+        }
+        let config = read(&top, &manifest["config"]["digest"]);
+        let diffs: Vec<&Value> = layers.iter().map(|layer| &layer["digest"]).collect();
+        assert_eq!(config["rootfs"]["diff_ids"], json!(diffs));
+        assert_eq!(
+            config["config"],
+            json!({ "Entrypoint": ["/bin/sh"], "Cmd": ["-l"], "WorkingDir": "/srv",
+                    "Env": ["A=base", "B=top", "C=top"] })
+        );
+        // The one under it changed: both again, that one first.
+        apply(json!([base("-c")])).await.unwrap();
+        assert_eq!(round(200).await[0], "Image/default/base");
+        round(201).await;
+        assert_ne!(status("top")["digest"], top["digest"]);
+        let manifest = read(&status("top"), &status("top")["digest"]);
+        let config = read(&status("top"), &manifest["config"]["digest"]);
+        assert_eq!(config["config"]["Cmd"], json!(["-c"]));
+        // The one under it goes: this one is whole without it, and waits for nothing. Asked for
+        // otherwise than it was made, it does.
+        shared
+            .submit_node(Command::Delete {
+                key: "Image/default/base".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(round(202).await, Vec::<String>::new());
+        assert!(
+            status("top")["message"].is_null() && status("top")["waiting"].is_null(),
+            "{}",
+            status("top")
+        );
+        let other = json!({ "volume": "top", "from": "base", "tag": "2" });
+        apply(json!([resource("Image", "top", other)])).await.unwrap();
+        round(203).await;
+        assert_eq!(status("top")["message"], "waiting for Image/default/base");
+        // An entrypoint of its own does away with the arguments of the other's.
+        let own: ImageSpec = serde_json::from_value(json!({ "volume": "v", "entrypoint": ["/app"] })).unwrap();
+        let run = run_config(&own, Some(&config["config"]));
+        assert_eq!((&run["Entrypoint"], &run["Cmd"]), (&json!(["/app"]), &json!([])));
+    }
+
+    #[test]
+    fn an_image_from_itself_or_on_a_worker_says_so_and_is_not_made() {
+        let image = |name: &str, from: &str| {
+            json!({ "apiVersion": "kith.dev/v1", "kind": "Image", "metadata": { "name": name, "namespace": "default" },
+                    "spec": { "volume": "out", "from": from }, "status": { "digest": "sha256:aa", "blobs": {} } })
+        };
+        let mut store = store(json!([
+            { "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "out" }, "spec": { "node": "n1", "path": "out" } },
+            image("a", "b"), image("b", "a"), image("me", "me"), image("on-circle", "a"), image("none", "gone"),
+        ]));
+        let said = |store: &Store, name: &str| {
+            let image = store.get(&format!("Image/default/{name}")).unwrap();
+            base_of(store, image).unwrap_err()
+        };
+        for name in ["a", "b", "me"] {
+            assert!(said(&store, name).contains("this Image itself"), "{name}");
+        }
+        assert!(said(&store, "on-circle").contains("in a circle"));
+        assert_eq!(said(&store, "none"), "waiting for Image/default/gone");
+        assert!(due(&store, "n1", 100).is_empty());
+        let node = json!({ "apiVersion": "kith.dev/v1", "kind": "Node", "metadata": { "name": "n1" },
+                           "spec": { "trust": "worker" } });
+        store.apply_all(vec![serde_json::from_value(node).unwrap()]).unwrap();
+        assert!(said(&store, "none").contains("on a control node"));
+    }
+
     #[test]
     fn an_image_packed_from_a_directory_is_a_whole_oci_image() {
         let root = crate::scratch::Scratch::new("kith-image");
@@ -1675,7 +1986,7 @@ mod tests {
             "volume": "out", "entrypoint": ["/bin/hello"], "env": ["A=b"], "workingDir": "/srv",
         }))
         .unwrap();
-        let [layer, config, manifest] = pack(&dir, &blobs, &spec).unwrap();
+        let [layer, config, manifest] = pack(&dir, &blobs, &spec, None).unwrap();
         for (sha, blob, size) in [&layer, &config, &manifest] {
             let file = blobs.join(blob);
             assert_eq!((&sha_of(&file), std::fs::metadata(&file).unwrap().len()), (sha, *size));
@@ -1884,6 +2195,7 @@ mod tests {
         let blobs = [(&*own, IMAGE), (&*theirs, BACKUP), (&*hand, "mine")];
         let (shared, _dir) = crate::blobs::shared_with_blobs("image-forget", &blobs).await;
         let job = Job {
+            base: None,
             failures: 0,
             key: "Image/default/hello".into(),
             namespace: "default".into(),

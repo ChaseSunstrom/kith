@@ -609,13 +609,14 @@ pub fn zones_serving(
     };
     let views = lists.iter().filter(|clients| !clients.is_empty()).map(view).collect();
     let records = assemble(&[]);
-    // (The block lists come from `blocklist`, put in by `run`.)
+    // (The block lists come from `blocklist`, put in by `run`, as the other nodes that answer are.)
     (
         Zones {
             records,
             views,
             blocks: Vec::new(),
             local: None,
+            peers: BTreeSet::new(),
         },
         status,
     )
@@ -680,12 +681,42 @@ fn is_self(upstream: SocketAddr, listen: SocketAddr) -> bool {
 }
 
 /// The resolvers of `all` that are not this server, listening on `listen`, nor the house address
-/// `house` (whichever node holds it, it is asked of this one: a resolver named so loops).
-fn others(all: &[SocketAddr], listen: SocketAddr, house: Option<Ipv4Addr>) -> Arc<[SocketAddr]> {
+/// `house` (whichever node holds it, it is asked of this one: a resolver named so loops), nor
+/// one of `nodes`, the cluster's others that answer DNS: each would ask the next of them. (Where
+/// those are all there is, they are asked: one of them may have been told whom to ask. That such a name
+/// does not go round between them is `Zones::peers`' work.)
+fn others(
+    all: &[SocketAddr],
+    listen: SocketAddr,
+    house: Option<Ipv4Addr>,
+    nodes: &BTreeSet<SocketAddr>,
+) -> Arc<[SocketAddr]> {
     let at_house = house.map(|address| SocketAddr::new(address.into(), listen.port()));
-    all.iter()
+    let plain = |at: &SocketAddr| SocketAddr::new(at.ip().to_canonical(), at.port());
+    let not_us =
+        |upstream: &SocketAddr| !is_self(*upstream, listen) && !at_house.is_some_and(|house| is_self(*upstream, house));
+    let (ours, theirs): (Vec<_>, Vec<_>) = all
+        .iter()
         .copied()
-        .filter(|upstream| !is_self(*upstream, listen) && !at_house.is_some_and(|house| is_self(*upstream, house)))
+        .filter(not_us)
+        .partition(|upstream| nodes.contains(&plain(upstream)));
+    if theirs.is_empty() { ours } else { theirs }.into()
+}
+
+/// Where the nodes other than `me` answer DNS for the LAN, by each address a node has.
+fn answering(store: &Store, me: &str) -> BTreeSet<SocketAddr> {
+    let others = store.list(Some("Node")).filter(|node| node.metadata.name != me);
+    others
+        .flat_map(|node| {
+            let port = node.status.as_ref().and_then(|status| status["serves"]["dns"].as_u64());
+            let port = port.and_then(|port| u16::try_from(port).ok());
+            let at = |address: &str| Some(address.parse::<SocketAddr>().ok()?.ip().to_canonical());
+            let addresses = node.node_addresses().filter_map(at);
+            let addresses = addresses.filter(|at| !at.is_loopback() && !at.is_unspecified());
+            addresses
+                .filter_map(move |at| Some(SocketAddr::new(at, port?)))
+                .collect::<Vec<_>>()
+        })
         .collect()
 }
 
@@ -835,14 +866,33 @@ pub async fn run(
         crate::home::configured(&state.store).map(|home| home.address)
     };
     house_wants.send_replace(configured());
-    let ours = move |all: &[SocketAddr], house: Option<Ipv4Addr>| others(all, listen, house);
+    // (A lease that names the cluster's DNS nodes, as a house's DHCP then does, names them to these
+    // nodes too: node after node would ask the next. What the owner told this node to ask, it asks, and
+    // so do the resolvers of the node itself and of its pods, which no node asks.)
+    let told_so = upstreams.has_changed().is_err();
+    let for_the_lan = !listen.ip().is_loopback() && listen.ip() != crate::pods::range().gateway();
+    let nodes = move |store: &Store, me: &str| match for_the_lan && !told_so {
+        true => answering(store, me),
+        false => BTreeSet::new(),
+    };
+    let (nodes_are, mut nodes_seen) = watch::channel({
+        let state = shared.store.lock().expect("nothing panics holding the store");
+        nodes(&state.store, shared.members.me())
+    });
+    let ours = move |all: &[SocketAddr], house: Option<Ipv4Addr>, nodes: &BTreeSet<SocketAddr>| {
+        others(all, listen, house, nodes)
+    };
     let said = move |now: &[SocketAddr]| {
         eprintln!("kithd: serving DNS on {listen}; other names go to {now:?}");
         if now.is_empty() {
             eprintln!("kithd: no other resolver to ask (--dns-upstream): only names in the store resolve");
         }
     };
-    let (ask, asked) = watch::channel(ours(&upstreams.borrow_and_update(), *house_wanted.borrow()));
+    let (ask, asked) = watch::channel(ours(
+        &upstreams.borrow_and_update(),
+        *house_wanted.borrow(),
+        &nodes_seen.borrow_and_update(),
+    ));
     said(&asked.borrow());
     let mut house_seen = house_wanted.clone();
     house_seen.mark_unchanged();
@@ -857,10 +907,21 @@ pub async fn run(
                         return std::future::pending::<()>().await;
                     }
                 }
+                got = nodes_seen.changed() => {
+                    if got.is_err() {
+                        return std::future::pending::<()>().await;
+                    }
+                }
             }
-            let now = ours(&upstreams.borrow_and_update(), *house_seen.borrow_and_update());
-            said(&now);
-            ask.send_replace(now);
+            let now = ours(
+                &upstreams.borrow_and_update(),
+                *house_seen.borrow_and_update(),
+                &nodes_seen.borrow_and_update(),
+            );
+            if *ask.borrow() != now {
+                said(&now);
+                ask.send_replace(now);
+            }
         }
     };
     let (zones, served) = watch::channel(Arc::new(Zones::default()));
@@ -888,6 +949,12 @@ pub async fn run(
                 let state = shared.store.lock().expect("nothing panics holding the store");
                 let home = crate::home::configured(&state.store).map(|home| home.address);
                 house_wants.send_if_modified(|was| std::mem::replace(was, home) != home);
+                let there = nodes(&state.store, shared.members.me());
+                nodes_are.send_if_modified(|was| {
+                    let changed = *was != there;
+                    *was = there;
+                    changed
+                });
                 built.changed(&state.store).then(|| {
                     let mesh = shared
                         .cluster
@@ -898,6 +965,7 @@ pub async fn run(
                         built.local = compose_names(&state.store, mesh, shared.members.me(), clients.clone());
                     }
                     built.blocks = lists_now.borrow().to_vec();
+                    built.peers = answering(&state.store, shared.members.me());
                     zones.send_replace(Arc::new(built));
                     let stale = |(key, report): &(String, Value)| {
                         let live = state.store.get(key).and_then(|resource| resource.status.as_ref());
@@ -1982,8 +2050,47 @@ spec: {}
         let at = |address: &str| address.parse::<SocketAddr>().unwrap();
         let (listen, house) = (at("0.0.0.0:5353"), Some(Ipv4Addr::new(10, 9, 0, 100)));
         let all = [at("10.9.0.100:5353"), at("1.1.1.1:5353"), at("10.9.0.100:53")];
-        assert_eq!(*others(&all, listen, house), [at("1.1.1.1:5353"), at("10.9.0.100:53")]);
-        assert_eq!(*others(&all, listen, None), all);
+        let none = BTreeSet::new();
+        assert_eq!(
+            *others(&all, listen, house, &none),
+            [at("1.1.1.1:5353"), at("10.9.0.100:53")]
+        );
+        assert_eq!(*others(&all, listen, None, &none), all);
+    }
+
+    /// A house's DHCP names the cluster's DNS nodes and then the router, to those nodes too: each asks
+    /// the router and none of the others, whatever the two of them are told.
+    #[test]
+    fn the_clusters_other_dns_nodes_are_not_asked() {
+        let mut store = Store::default();
+        for (name, address, serves) in [
+            ("a", "10.9.0.1:7443", json!({ "dns": 53 })),
+            ("b", "[::ffff:10.9.0.2]:7443", json!({ "dns": 53, "ingress": true })),
+            ("c", "10.9.0.3:7443", json!({ "ingress": true })),
+        ] {
+            let node = json!({ "apiVersion": "kith.dev/v1", "kind": "Node", "metadata": { "name": name }, "spec": {} });
+            store.apply_all(vec![serde_json::from_value(node).unwrap()]).unwrap();
+            store
+                .set_status(
+                    &format!("Node/{name}"),
+                    Some(json!({ "address": address, "serves": serves })),
+                )
+                .unwrap();
+        }
+        let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+        let lease = [
+            at("10.9.0.1:53"),
+            at("10.9.0.2:53"),
+            at("10.9.0.3:53"),
+            at("10.9.0.254:53"),
+        ];
+        let asks = |me: &str, listen: &str| others(&lease, at(listen), None, &answering(&store, me)).to_vec();
+        assert_eq!(asks("a", "10.9.0.1:53"), lease[2..]);
+        assert_eq!(asks("b", "10.9.0.2:53"), lease[2..]);
+        // A lease of the other alone: that one is asked, as it was before nodes were left out.
+        let only = |lease: &[SocketAddr]| others(lease, at("10.9.0.1:53"), None, &answering(&store, "a")).to_vec();
+        assert_eq!(only(&lease[..2]), lease[1..2]);
+        assert_eq!(only(&[lease[1], lease[3]]), lease[3..]);
     }
 
     /// The addresses `client` is told `name` is (type AAAA), sorted.

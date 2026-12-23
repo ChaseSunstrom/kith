@@ -635,7 +635,9 @@ hosts can restore stopped directories from before the upgrade.
 refuses the following new fields until the mark.
 
 A Source can specify `credentials` and `git.signers`. A KindDefinition
-can specify `statusSchema` and `versions`.
+can specify `statusSchema` and `versions`. A Backup can specify
+`incremental` and `encryptedWith`, an Image can set `from` and a Service
+can choose `expose.link`.
 
 After the mark, use a build that reads format 11. Only service hosts
 can restore stopped directories from before the upgrade.

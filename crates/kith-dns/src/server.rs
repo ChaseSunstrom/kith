@@ -3,7 +3,7 @@
 use crate::cache::{Cache, Key};
 use crate::wire::{self, Query, REFUSED};
 use crate::{Answer, Chase, Cidr, Zones, answer, servfail};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -109,10 +109,21 @@ struct Cached {
     hit: Option<Vec<u8>>,
 }
 
+/// `at`, where an IPv4 address in IPv6's clothes is the IPv4 one it is.
+fn plain(at: SocketAddr) -> SocketAddr {
+    SocketAddr::new(at.ip().to_canonical(), at.port())
+}
+
 impl Shared {
-    /// The resolvers to ask now.
-    fn upstreams(&self) -> Arc<[SocketAddr]> {
-        self.upstreams.borrow().clone()
+    /// The resolvers to ask now for `from`: not another server of ours for one of those.
+    fn upstreams(&self, from: IpAddr) -> Arc<[SocketAddr]> {
+        let all = self.upstreams.borrow().clone();
+        let peers = &self.zones.borrow().peers;
+        let from = from.to_canonical();
+        if !peers.iter().any(|peer| peer.ip() == from) {
+            return all;
+        }
+        all.iter().copied().filter(|up| !peers.contains(&plain(*up))).collect()
     }
 
     /// Looks `query` up in the cache.
@@ -236,7 +247,7 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
                     let _ = sock.send_to(&c.plain(), from).await;
                     continue;
                 };
-                let (sock, upstreams) = (sock.clone(), sh.upstreams());
+                let (sock, upstreams) = (sock.clone(), sh.upstreams(from.ip()));
                 tokio::spawn(async move {
                     let _ = sock.send_to(&chase(&c, &upstreams, false).await, from).await;
                     drop(held);
@@ -256,9 +267,11 @@ async fn serve_udp(sock: UdpSocket, sh: Shared) {
                 ) else {
                     continue;
                 };
-                let (query, sock, upstreams, sh) = (buf[..n].to_vec(), sock.clone(), sh.upstreams(), sh.clone());
+                let zones = sh.zones.borrow().clone();
+                let (query, sock, upstreams, sh) =
+                    (buf[..n].to_vec(), sock.clone(), sh.upstreams(from.ip()), sh.clone());
                 tokio::spawn(async move {
-                    let (reply, _) = forward(&query, &upstreams, false, UPSTREAM_TIMEOUT).await;
+                    let (reply, _) = forward(&query, &upstreams, &zones.peers, false, UPSTREAM_TIMEOUT).await;
                     sh.keep(key, generation, &reply);
                     let _ = sock.send_to(&wire::truncate(reply, limit), from).await;
                     drop((permit, held));
@@ -305,7 +318,7 @@ async fn tcp_connection(mut s: TcpStream, from: SocketAddr, sh: Shared) -> io::R
             Answer::Chase(c) => {
                 let allowed = may_forward(from.ip(), &sh.forwarders);
                 match allowed.then(|| sh.forwards.take(from.ip(), FORWARDS_PER_IP)).flatten() {
-                    Some(_held) => chase(&c, &sh.upstreams(), true).await,
+                    Some(_held) => chase(&c, &sh.upstreams(from.ip()), true).await,
                     None => {
                         if allowed {
                             sh.slot_log.no_slot(from.ip());
@@ -319,7 +332,8 @@ async fn tcp_connection(mut s: TcpStream, from: SocketAddr, sh: Shared) -> io::R
                 Cached { hit: Some(hit), .. } => hit,
                 Cached { key, generation, .. } => match sh.forwards.take(from.ip(), FORWARDS_PER_IP) {
                     Some(_held) => {
-                        let (reply, _) = forward(&query, &sh.upstreams(), true, UPSTREAM_TIMEOUT).await;
+                        let upstreams = sh.upstreams(from.ip());
+                        let (reply, _) = forward(&query, &upstreams, &zs.peers, true, UPSTREAM_TIMEOUT).await;
                         sh.keep(key, generation, &reply);
                         reply
                     }
@@ -358,7 +372,14 @@ fn random_id() -> u16 {
 
 /// Asks each upstream in turn (over TCP when the client used it, so no truncation) and returns
 /// the first reply, or SERVFAIL. Each ask has its own random id; the reply gets the client's back.
-async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Duration) -> (Vec<u8>, Option<SocketAddr>) {
+/// (SERVFAIL of one of `peers`, the servers of ours, says that it may not ask further: the next is asked.)
+async fn forward(
+    query: &[u8],
+    upstreams: &[SocketAddr],
+    peers: &BTreeSet<SocketAddr>,
+    tcp: bool,
+    wait: Duration,
+) -> (Vec<u8>, Option<SocketAddr>) {
     for &up in upstreams {
         let Some(sent) = wire::for_upstream(query, random_id()) else {
             break;
@@ -371,6 +392,7 @@ async fn forward(query: &[u8], upstreams: &[SocketAddr], tcp: bool, wait: Durati
             }
         };
         match timeout(wait, ask).await {
+            Ok(Ok(reply)) if reply.get(3).is_some_and(|flags| flags & 0xF == 2) && peers.contains(&plain(up)) => {}
             Ok(Ok(mut reply)) => {
                 reply[..2].copy_from_slice(&query[..2]);
                 return (reply, Some(up));
@@ -588,7 +610,7 @@ async fn chase(c: &Chase, upstreams: &[SocketAddr], tcp: bool) -> Vec<u8> {
     // with the time that is left; if that does not answer, what UDP gave stays.
     if !tcp && reply[2] & 0x02 != 0 {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (whole, _) = forward(&ask, &[up], true, left).await;
+        let (whole, _) = forward(&ask, &[up], &BTreeSet::new(), true, left).await;
         if u16::from(whole[3] & 0xF) != wire::SERVFAIL {
             return c.finish(&whole);
         }

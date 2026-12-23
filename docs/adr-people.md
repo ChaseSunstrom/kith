@@ -572,7 +572,8 @@ A level that names an `exit` leaves by that Exit, on the node that holds it:
   reach. Without it the guard would drop a peer's packets on their way to `kx<number>`. The
   masquerade out by the tunnel is the people table's `post` chain (any link but kwg0), and its
   `-out` chain lets the internet out only by `kx<number>`: a named range never goes out an
-  Exit's link (condition 3, tested for an Exit level too).
+  Exit's link (condition 3, tested for an Exit level too). A public one did until T-1489, as
+  the internet it also is: each range is now dropped by name after the rule that accepts it.
 
 Not built: IPv6 through an Exit, the Exit of another node, the API or DNS through an Exit.
 

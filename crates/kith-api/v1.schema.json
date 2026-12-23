@@ -1537,6 +1537,20 @@
             }
           ],
           "description": "Send them to an S3-compatible bucket instead of the cluster's blob store."
+        },
+        "incremental": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Keep only what changed since the last whole copy, where that is half of it or less\n[default: false: each is whole]."
+        },
+        "encryptedWith": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Encrypt them with the `passphrase` of this Secret, in this namespace, as `age` does."
         }
       },
       "required": [
@@ -2388,6 +2402,17 @@
             }
           ],
           "description": "Who vouches for the host's certificate: `acme` (the default) asks the ACME\nauthority, which needs a name the world can reach; `cluster` has the cluster's own\nCA sign it, for a name only the LAN knows (a phone or laptop trusts `kith ca export`\nonce). The cluster CA then vouches for any name that says so: keep its key safe."
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExposeLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only who has the link opens it, and only until then (what `kith share` makes)."
         }
       },
       "required": [
@@ -2402,6 +2427,27 @@
         "acme",
         "cluster"
       ]
+    },
+    "ExposeLink": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "The SHA-256 of KEY, in hex: the store holds no key."
+        },
+        "until": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "When it ends, in seconds since 1970. A day later the host is served no more."
+        }
+      },
+      "required": [
+        "key",
+        "until"
+      ],
+      "description": "What opens a shared host: `https://HOST/?kith-share=KEY`."
     },
     "ExposePath": {
       "type": "object",
@@ -2712,6 +2758,13 @@
           "format": "uint32",
           "minimum": 0,
           "description": "How many nodes keep the image's blobs [default: 2]."
+        },
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "An Image, in this namespace, to put the volume's files on: they are added to its own, or\ntake the place of the same path. Its entrypoint, variables and the like stay unless said here."
         }
       },
       "required": [

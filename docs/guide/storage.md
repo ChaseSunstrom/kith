@@ -236,8 +236,13 @@ spec:
 - A restore, a replica's first copy and each sync unpack no more than the Volume's `size` and
   stop with an error when more arrives (no `size`, no cap: a Volume that outgrows it cannot be
   restored from its own Backup).
-- Not yet: each sync sends the whole volume, so this is for modest data; it cannot be `shared`
-  or in `kith-system`; moving a volume back is by hand.
+- After the first, a sync sends what changed: the replica names the pieces (about 1.3 MiB each) of
+  the copy it has, and the primary sends the bytes that are in none of them. What is built from
+  them must be the primary's archive to the byte, or the whole is fetched. It is sent whole, too,
+  while the primary runs an older kithd, and when it is smaller than two pieces. Both nodes still
+  read the whole volume when something changed, and the primary at every `sync`: choose a longer
+  one for a large volume.
+- Not yet: a replicated Volume cannot be `shared` or in `kith-system`.
 
 ### Encrypted volumes
 
@@ -288,8 +293,11 @@ spec:
   whose cluster does not confirm within 5 seconds that the node is up to date (its log says so
   once). Keep the system clock accurate across restarts because elapsed downtime counts toward
   the day. Reapplying a Volume cancels deletion once the node sees it.
-- A Backup or an Image of the volume is unencrypted. An encrypted volume has a fixed size.
-  It cannot be `shared`, have `replicas`, or be in `kith-system`.
+- An Image of the volume is unencrypted, and so is a Backup unless it says `encryptedWith`.
+- Raise `size` and the volume is that big once its node has restarted: it stays open while the node
+  runs, and grows when it is opened. Where the disk has no room for it, or its file system cannot be
+  grown, it opens as it was, and the Volume's status says so. A smaller `size` changes nothing.
+- It cannot be `shared`, have `replicas`, or be in `kith-system`.
 - kith OS provides a seed file system. Without the seed, kithd looks for `mkfs.ext4` in
   absolute directories on its `PATH` and runs it with an empty environment. If `PATH` is
   unset, it searches `/usr/sbin:/sbin:/usr/bin:/bin`. An empty `PATH` disables the search.
@@ -432,12 +440,59 @@ spec:
   Kith unpacks beside the old directory, then swaps the two and removes
   the displaced directory. Leave room for both copies. If unpacking
   or the swap fails, the original directory stays in place.
+- A file with holes (a VM's disk image) is archived as its data and a map of where it goes: the
+  holes are not read, kept or sent, and they are holes again after a restore. A kithd from before
+  this refuses to restore such an archive when the file has more than four runs of data, and says
+  so. An image's layers, a replica's copy and a download still have every byte.
 - An archive holds files, directories and links (never followed); pipes, sockets and devices are
   left out. A volume more than 128 directories deep, or with a file kithd cannot read, is not
   archived: the Backup's status says which.
 - Not yet: the archive is of the directory as it is while read, not a snapshot: stop what writes
-  to it for an exact backup, and the workloads that use a volume before restoring it. Each
-  backup is whole, and not encrypted beyond TLS. Deleting a Backup leaves what it made.
+  to it for an exact backup, and the workloads that use a volume before restoring it. Deleting a
+  Backup leaves what it made.
+
+**Smaller, and encrypted.** Both are refused until every node is updated (from store format 11 on: a
+node of an older version could not take in a Backup that says either):
+
+```yaml
+apiVersion: kith.dev/v1
+kind: Backup
+metadata: { name: nightly }
+spec:
+  volume: data
+  schedule: "0 3 * * *"
+  incremental: true              # only what changed since the last whole copy
+  encryptedWith: backup-key      # a Secret here with `passphrase`: 20 characters or more
+```
+
+- `incremental: true` keeps what changed since the last whole copy (`since` in `status.backups` says
+  which), in pieces of about 1.3 MiB. A copy that would be more than half the whole is made whole, and
+  so is the first on a node, one after the passphrase changed, one that goes to another place than
+  the last, one when the last whole copy is 30 days old, and every one of an encrypted Volume (what is
+  compared is a list on the node's own disk).
+  A whole copy stays for as long as a kept one needs it, so there can be one or more over `keep`. If it
+  is lost, so are those: raise `copies`, or leave `incremental` out where each copy must stand alone.
+  Before each one kithd looks whether the whole copy is there as it was made (it reads a Blob; it asks
+  a bucket for the object's length and tag, and reads the object where the tag is another), and else makes a whole one, whose `message` in
+  `status.backups` says why. A bucket with a rule that deletes what is older than N days takes the
+  whole copy first: give it 30 days more than you keep copies. The keys must be allowed to read: with
+  keys that may only write each copy is whole, on the bucket's word alone, its `message` says so, and it
+  cannot be restored or cleared away with them. A copy the bucket turns out not to have, or to have
+  with other bytes, is an error: what is there of it is removed, and the next try is at the next interval.
+  The node reads the whole volume every time, and needs room for the archive beside it.
+- `encryptedWith` encrypts each copy before it leaves the node, in the cluster's blob store or the
+  bucket. It is an [age](https://age-encryption.org) file: **keep the passphrase somewhere outside the
+  cluster**, and with it `age -d nightly-….tar.age | tar x` opens a whole copy with no kith at all.
+  Without it nobody opens one. A copy of only what changed (`….changes.age`) cannot be opened that
+  way: it takes kith to put together. For the day the cluster is gone, have a Backup without
+  `incremental`. A passphrase is one line, of characters that can be typed.
+- A restore takes the very file that was made, by its hash in `status.backups`: one that was changed,
+  or another copy in its place, is refused. (That hash is compared at a restore only: in between, a
+  bucket is asked for length and tag. Try a restore into a spare Volume now and then.)
+- To change the passphrase, set `passphrase` to the new one and keep the old one in the same Secret
+  under a name that starts so (`passphrase-2025`), until no copy made with it is kept.
+- A restore opens the copy on the volume's node, and the archive is in kithd's state directory in the
+  clear while it is unpacked.
 
 ### Images made in the cluster
 
@@ -486,6 +541,22 @@ spec:
       --set 'script=cc -static -o /out/hello /src/hello.c' | kith apply -f -
   ```
 
+- **On another image:** `from: NAME` puts the volume's files on the Image `NAME` of the namespace, as
+  a layer more: a file takes the place of the one at its path, and none can be taken away. The
+  entrypoint, arguments, variables and working directory are that Image's unless said here (an
+  `entrypoint` of its own does away with the other's `cmd`). When that Image is made again, so is
+  this one, under the same tag: give it a new one, as nodes keep what they pulled. Once it is made it
+  needs the other no more. Its Volume must be on a control node, and `from` is taken once every node is
+  updated. An image from a registry becomes such a base with a
+  build that copies its own builder, once:
+
+  ```sh
+  kith package render packages/kith-build --name debian --set node=n1 --set pod=true \
+      --set builder=docker.io/library/debian:13-slim --set 'script=cp -ax / /out' | kith apply -f -
+  kith package render packages/kith-build --name app --set node=n1 --set from=debian-kith-build \
+      --set builder=registry.example/tools:1 --set 'script=cp /src/app /out/app' | kith apply -f -
+  ```
+
 - Kith builds an Image once per spec and Job run. Deleting and recreating the Job
   starts a new run even with the same spec. Nodes keep tags they have pulled, so use
   a new tag for a rollout.
@@ -495,8 +566,59 @@ spec:
 - What runs in a namespace runs that namespace's Images only: a template in `web` naming
   `localhost:5000/default/hello:1` is not started, and says why. Writing an Image takes leave to
   read its Volume, including when a Release or controller creates the Image.
-- Not yet: a base image under the layer (`FROM`); Dockerfiles; `docker push`; a registry other
-  machines can reach; deleting an Image leaves its Blobs. Not tested: a pull on another node.
+- Not yet: `docker push` into this registry (it takes nothing from outside kithd), or a registry other
+  machines can reach. A Dockerfile is built as below. Not tested: a pull on another node.
+
+**From a Dockerfile, to a registry of your own.** kith has no builder: a Job runs
+[buildah](https://buildah.io), as a plain user in a user namespace of its own, and pushes what it made.
+
+```yaml
+apiVersion: kith.dev/v1
+kind: ConfigMap
+metadata: { name: hello-src }
+spec:
+  data:
+    Dockerfile: |
+      FROM docker.io/library/alpine:3.20
+      RUN echo built > /hello
+      CMD ["cat", "/hello"]
+---
+apiVersion: kith.dev/v1
+kind: Job
+metadata: { name: hello-image }
+spec:
+  retries: 0
+  template:
+    containers:
+      - name: build
+        image: quay.io/buildah/stable:v1.42
+        runAsUser: 1000
+        userNamespaces: true       # needs the right `unconfined`: see Who may do what
+        command:
+          - unshare
+          - -Urm
+          - sh
+          - -ec
+          - |
+            cd /src
+            buildah build --tag localhost/out:1 .
+            buildah push --authfile /auth/config.json localhost/out:1 "$TO"
+        env:
+          - { name: TO, value: "docker://registry.example/team/hello:1" }
+          - { name: HOME, value: /tmp }
+          - { name: TMPDIR, value: /var/lib/containers }
+          - { name: BUILDAH_ISOLATION, value: rootless }
+          - { name: STORAGE_DRIVER, value: vfs }
+          - { name: STORAGE_OPTS, value: vfs.ignore_chown_errors=true }
+        volumeMounts:
+          - { configMap: hello-src, path: /src }
+          - { secret: registry-login, path: /auth }      # config.json, as `podman login` writes it
+          - { scratch: work, path: /var/lib/containers }
+```
+
+- That namespace holds one user, so every file in the image is root's, and a `RUN` step that becomes
+  another user fails. Name another user at run time with `runAsUser`.
+- The node pulls it from there like any other image: `image: registry.example/team/hello:1`.
 
 ### Remote apps
 

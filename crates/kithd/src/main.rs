@@ -9,6 +9,7 @@
 mod access;
 mod access_sign;
 mod acme;
+mod age;
 mod api;
 mod audit;
 mod backups;
@@ -26,6 +27,7 @@ mod controllers;
 mod cron;
 mod crypt;
 mod data_disk;
+mod delta;
 mod devices;
 mod dhcp;
 mod dns;

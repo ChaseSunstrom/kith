@@ -1319,6 +1319,47 @@ fn nas_pod_and_share_use_the_same_writable_owner() {
     }
 }
 
+/// The controller's script reaches the cluster whole, the password as a reference to its Secret,
+/// and a UniFi key is not sent anywhere without a pin. (What the script does: ci/test_home_dns.py.)
+#[test]
+fn the_home_dns_package_renders_its_controller() {
+    let sandbox = Sandbox::new("home-dns");
+    let package = concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/home-dns");
+    let (code, out, err) = sandbox.kith(&["package", "lint", package]);
+    assert_eq!((code, out.as_str()), (0, "home-dns 0.1.0 ok\n"), "{err}");
+    let render = |values: &str| {
+        sandbox.write("mine.yaml", values);
+        sandbox.kith(&["package", "render", package, "--name", "home-dns", "-f", "mine.yaml"])
+    };
+    let plain = "kind: adguard\nurl: http://192.0.2.2:3000\ndomains: [a.test, b.test]\n";
+    let (code, _, err) = render(plain);
+    assert!(code != 0 && err.contains("plain: true"), "{err}");
+    let (code, out, err) = render(&format!("{plain}plain: true\n"));
+    assert_eq!(code, 0, "{err}");
+    let made: Vec<serde_json::Value> = out
+        .split("\n---\n")
+        .map(|doc| kith_yaml::from_str(doc).unwrap())
+        .collect();
+    let of = |kind: &str| made.iter().find(|r| r["kind"] == kind).unwrap();
+    let script = std::fs::read_to_string(format!("{package}/templates/_push.py")).unwrap();
+    let kept = of("ConfigMap")["spec"]["data"]["push.py"].as_str().unwrap();
+    assert_eq!(kept.trim_end(), script.trim_end());
+    let workload = of("Workload");
+    assert_eq!(workload["spec"]["identity"], "home-dns");
+    let env = workload["spec"]["template"]["containers"][0]["env"].as_array().unwrap();
+    let named = |name: &str| env.iter().find(|v| v["name"] == name);
+    assert_eq!(named("DNS_DOMAINS").unwrap()["value"], "a.test b.test");
+    assert_eq!(named("DNS_PASSWORD").unwrap()["secret"]["key"], "password");
+    assert!(named("DNS_TOKEN").is_none());
+    assert_eq!(named("DNS_PLAIN").unwrap()["value"], "true");
+    assert_eq!(named("DNS_REMOVE").unwrap()["value"], "false");
+    sandbox.write("rendered.yaml", &out);
+    let (code, _, err) = sandbox.kith(&["lint", "-f", "rendered.yaml"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = render("kind: unifi\nurl: https://192.0.2.1\ndomains: [a.test]\n");
+    assert!(code != 0 && err.contains("pin is the SHA-256"), "{err}");
+}
+
 #[test]
 fn the_nas_package_renders_a_share_and_its_smb_server() {
     let sandbox = Sandbox::new("nas");
@@ -2263,6 +2304,51 @@ fn launch_detached_makes_a_workload_of_one_replica() {
         (&workload[0]["kind"], &workload[0]["spec"]["replicas"]),
         (&"Workload".into(), &1.into())
     );
+}
+
+/// `kith share` prints a link, and makes a Service of its own that only the link's key opens: the
+/// one that is shared stays as it was, and the store holds no key.
+#[test]
+fn share_prints_a_link_and_leaves_the_service_as_it_is() {
+    let sb = Sandbox::new("share");
+    sb.write(
+        "web.yaml",
+        "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 80 }] }\n",
+    );
+    assert_eq!(sb.kith(&["apply", "-f", "web.yaml"]).0, 0);
+    let share = ["share", "web", "--host", "*.share.example.org", "--for", "2h"];
+    let (code, link, err) = sb.kith(&share);
+    assert_eq!(code, 0, "{err}");
+    let (host, key) = link
+        .trim()
+        .strip_prefix("https://")
+        .unwrap()
+        .split_once("/?kith-share=")
+        .unwrap();
+    assert!(host.ends_with(".share.example.org") && !host.starts_with('*'), "{link}");
+    assert!(key.len() == 32 && !err.contains(key), "{link}{err}");
+    let (_, all, _) = sb.kith(&["get", "service", "-o", "yaml"]);
+    assert!(all.contains(&format!("host: {host}")) && !all.contains(key), "{all}");
+    let (_, web, _) = sb.kith(&["get", "service/web", "-o", "yaml"]);
+    assert!(!web.contains("expose"), "{web}");
+    // Another is another link, and what is asked wrongly makes nothing.
+    assert_ne!(sb.kith(&share).1, link);
+    for (args, why) in [
+        (["share", "none", "--host", "x.example.org", "--for", "2h"], "not found"),
+        (
+            ["share", "web", "--host", "x.example.org", "--for", "60d"],
+            "from 1m to 30d",
+        ),
+        (
+            ["share", "web", "--host", "x_y.example.org", "--for", "2h"],
+            "no certificate authority issues for it",
+        ),
+    ] {
+        let (code, _, err) = sb.kith(&args);
+        assert!(code != 0 && err.contains(why), "{why}: {err}");
+    }
+    let (_, out, _) = sb.kith(&["get", "service"]);
+    assert_eq!(out.matches("web-share-").count(), 2, "{out}");
 }
 
 /// Against a store file: a launch in front has no logs to follow, `-d` works and numbers its

@@ -36,6 +36,10 @@ pub const NEW: &[Field] = &[
     field(11, &["Source"], "git.signers"),
     field(11, &["KindDefinition"], "statusSchema"),
     field(11, &["KindDefinition"], "versions"),
+    field(11, &["Backup"], "incremental"),
+    field(11, &["Backup"], "encryptedWith"),
+    field(11, &["Image"], "from"),
+    field(11, &["Service"], "expose.link"),
 ];
 
 /// Is every field of `resources` one that every member knows in the store's format? Asked before an

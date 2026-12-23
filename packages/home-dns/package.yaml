@@ -1,0 +1,5 @@
+# The names a cluster answers, written into the DNS server a house already has.
+name: home-dns
+version: 0.1.0
+description: Exposed hosts and DNS records, kept in AdGuard Home, Technitium or a UniFi gateway
+kithVersion: ">=1.0.0"
