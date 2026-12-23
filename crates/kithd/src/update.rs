@@ -1287,11 +1287,7 @@ impl Tried {
 
     // Keep the attempt until the plan has settled it. The old "updating"
     // status may outlive a change of selector during a download.
-    fn cancel(&mut self, state: &Path, disarmed: Result<(), String>) -> std::io::Result<()> {
-        self.call_off(state, "its turn ended before the restart", disarmed)
-    }
-
-    /// For `why` it is not started, where the entry that would start it was taken away (`disarmed`).
+    // `why`: what it is not started for; `disarmed`: whether the entry that would start it is gone.
     fn call_off(&mut self, state: &Path, why: &str, disarmed: Result<(), String>) -> std::io::Result<()> {
         self.why = why.into();
         if let Err(why) = disarmed {
@@ -1301,6 +1297,9 @@ impl Tried {
         self.write(state)
     }
 }
+
+/// Why an update that is on the ESP is not started, where its plan has let go of it.
+const TURN_OVER: &str = "its turn ended before the restart";
 
 fn needs_fetch(wanted: &str, version: &str, said: &Value) -> bool {
     wanted != version && said["failed"].as_str() != Some(wanted)
@@ -4007,7 +4006,7 @@ mod tests {
                 let turn = || still_its_turn(&shared, "turn-c", &of);
                 assert_eq!(turn(), Turn::Gone);
                 assert!(!commit_restart(turn, async || panic!("no restart"), Duration::ZERO).await);
-                attempt.cancel(&state, Ok(())).unwrap();
+                attempt.call_off(&state, TURN_OVER, Ok(())).unwrap();
             }
         }
         assert_eq!(downloads, 1);

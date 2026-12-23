@@ -186,7 +186,7 @@ impl System {
             }
             Ask::May { release } => self.may(&release).map(|_| Told::Done),
             Ask::Take { .. } => Err("an update is taken from a file".into()),
-            Ask::Withdraw => self.withdraw("its turn ended before the restart").map(|()| Told::Done),
+            Ask::Withdraw => self.withdraw(TURN_OVER).map(|()| Told::Done),
             Ask::Stage => self.stage().map(|()| Told::Done),
             Ask::HandOver => match &self.armed {
                 Some(armed) if armed.staged => {

@@ -2592,7 +2592,9 @@ mod tests {
             false
         };
         assert_eq!(joined(&[slow(), slow()], Duration::from_secs(30), &mut on), Joined::All);
-        let stuck = std::thread::spawn(move || drop(wait.recv()));
+        let stuck = std::thread::spawn(move || {
+            let _ = wait.recv();
+        });
         assert_eq!(
             joined(&[slow(), stuck], Duration::from_millis(60), &mut on),
             Joined::Late
