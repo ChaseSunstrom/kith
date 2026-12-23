@@ -445,7 +445,10 @@ def step(want, server, state, shrink, said):
             f"{len(gone)} of the {len(made)} records it made would go at once: nothing is changed. If that is meant, "
             "set shrink to 100, and back once they are gone"
         )
-    if new - made:
+    if new:
+        # (What the server called one that is gone from it says nothing of the one made now.)
+        for record in new:
+            state.called.pop(" ".join(record), None)
         state.write(made | new)
     # (A CNAME has its name to itself: one that goes, or gives way, goes first.)
     first = {record for record in gone if any(record[0] == n[0] and "CNAME" in (record[1], n[1]) for n in new)}
@@ -466,7 +469,9 @@ def step(want, server, state, shrink, said):
                     own = same[0]
                 server.remove(record, own)
             elif at := server.add(record):
+                # (At once: a round that stops at the next record would else forget it.)
                 state.called[" ".join(record)] = at
+                state.write()
             say(f"{'removed' if removes else 'added'} {' '.join(record)}")
         except Failed as e:
             # (One it will not take does not keep the others out; a server that takes none is left alone.)
@@ -477,7 +482,7 @@ def step(want, server, state, shrink, said):
     # (What is wanted and its own, there or just asked for, and what did not go. A record of somebody else's that
     # says the same as one of these stays theirs.)
     kept = (made | new) & want | left
-    if kept != state.made or new:
+    if kept != state.made:
         state.write(kept)
     if failed:
         raise Failed("; ".join(failed))

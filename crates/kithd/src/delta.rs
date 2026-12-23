@@ -68,37 +68,64 @@ fn cut(bytes: &[u8], len: usize, rolling: &mut u64) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-/// `from`, cut into its pieces.
-pub fn pieces(mut from: impl Read) -> Result<Vec<Piece>> {
-    let mut found = Vec::new();
-    let mut end = |hashed: Context, len: usize| {
-        let hash = hashed.finish().as_ref().try_into().expect("32 bytes of SHA-256");
-        found.push(Piece { hash, len: len as u32 });
-    };
-    let (mut hashed, mut len, mut rolling) = (Context::new(&SHA256), 0, 0);
-    let mut buffer = vec![0; LEAST];
-    loop {
-        let got = match from.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(got) => got,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        let mut rest = &buffer[..got];
-        while !rest.is_empty() {
-            let (taken, ends) = cut(rest, len, &mut rolling);
-            hashed.update(&rest[..taken]);
-            (len, rest) = (len + taken, &rest[taken..]);
-            if ends {
-                end(std::mem::replace(&mut hashed, Context::new(&SHA256)), len);
-                (len, rolling) = (0, 0);
-            }
+/// Cuts what is written to it into its pieces.
+pub struct Cutter {
+    found: Vec<Piece>,
+    hashed: Context,
+    len: usize,
+    rolling: u64,
+}
+
+impl Cutter {
+    pub fn new() -> Cutter {
+        Cutter {
+            found: Vec::new(),
+            hashed: Context::new(&SHA256),
+            len: 0,
+            rolling: 0,
         }
     }
-    if len > 0 {
-        end(hashed, len);
+
+    fn end(&mut self) {
+        let hashed = std::mem::replace(&mut self.hashed, Context::new(&SHA256));
+        let hash = hashed.finish().as_ref().try_into().expect("32 bytes of SHA-256");
+        let len = self.len as u32;
+        self.found.push(Piece { hash, len });
+        (self.len, self.rolling) = (0, 0);
     }
-    Ok(found)
+
+    pub fn finish(mut self) -> Vec<Piece> {
+        if self.len > 0 {
+            self.end();
+        }
+        self.found
+    }
+}
+
+impl Write for Cutter {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let (taken, ends) = cut(rest, self.len, &mut self.rolling);
+            self.hashed.update(&rest[..taken]);
+            (self.len, rest) = (self.len + taken, &rest[taken..]);
+            if ends {
+                self.end();
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `from`, cut into its pieces.
+pub fn pieces(from: impl Read) -> Result<Vec<Piece>> {
+    let mut cutter = Cutter::new();
+    std::io::copy(&mut std::io::BufReader::with_capacity(LEAST, from), &mut cutter)?;
+    Ok(cutter.finish())
 }
 
 /// `archive`, whose blob name is `name` and whose pieces are `pieces`, written to `out` as a delta

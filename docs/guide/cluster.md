@@ -1242,7 +1242,7 @@ kith logs Workload/home-dns -n home-dns     # what it added and removed, or why 
   only. A gateway takes no wildcard names. `dhcpNetwork=Home` sets the DNS servers of that network's
   DHCP to the nodes that answer DNS on port 53, three at most, and the gateway last. The nodes get that
   list too: each leaves the other DNS nodes out of whom it asks while the list names anybody else,
-  and so asks the gateway. Tell them
+  and so asks the gateway. A name one DNS node asks another for is not passed on to a third. Tell them
   `--dns-upstream` where the gateway is not to be asked.
 - **What the password can do** is on you: AdGuard Home's is its admin's. Whoever may apply a Workload in
   the package's namespace, or is root on the node it runs on, can read it. Give nobody a grant there.

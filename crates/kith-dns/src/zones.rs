@@ -366,6 +366,9 @@ pub struct Zones {
     /// Lists of names answered as not there, for names no zone holds. The first of them that
     /// names the client and the name decides.
     pub blocks: Vec<Block>,
+    /// The other servers of the same cluster, where each answers. What one of them asks is passed on to
+    /// none of them, whatever the resolvers named here are: it would go round between them.
+    pub peers: std::collections::BTreeSet<std::net::SocketAddr>,
 }
 
 impl Zones {

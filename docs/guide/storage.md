@@ -476,8 +476,9 @@ spec:
   a bucket for the object's length and tag), and else makes a whole one, whose `message` in
   `status.backups` says why. A bucket with a rule that deletes what is older than N days takes the
   whole copy first: give it 30 days more than you keep copies. The keys must be allowed to read: with
-  keys that may only write, an `incremental` Backup is an error (a plain one is made, on the bucket's
-  word alone, and cannot be restored or cleared away with them).
+  keys that may only write each copy is whole, on the bucket's word alone, its `message` says so, and it
+  cannot be restored or cleared away with them. A copy the bucket turns out not to have, or not all of,
+  is an error: what is there of it is removed, and the next try is at the next interval.
   The node reads the whole volume every time, and needs room for the archive beside it.
 - `encryptedWith` encrypts each copy before it leaves the node, in the cluster's blob store or the
   bucket. It is an [age](https://age-encryption.org) file: **keep the passphrase somewhere outside the

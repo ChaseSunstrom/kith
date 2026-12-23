@@ -430,7 +430,8 @@ fn marker(state: &Path, dir: &Dir) -> PathBuf {
     state.join(COPIES).join(&dir.namespace).join(&dir.name)
 }
 
-/// Where this node keeps the pieces of the archive it last synced of `dir` ([`crate::delta`]):
+/// Where this node keeps the pieces of its copy of `dir`, as it was put here by the last sync
+/// ([`crate::delta`]):
 /// `.NAME.pieces` beside its marker (a Volume's name starts with no dot).
 fn pieces(state: &Path, dir: &Dir) -> PathBuf {
     marker(state, dir).with_file_name(format!(".{}.pieces", dir.name))
@@ -580,8 +581,9 @@ pub async fn copy(
     send(shared, peer, namespace, name, have, None).await
 }
 
-/// `POST /v1/volume-copy/NS/NAME?have=HASH` (members only): what changed in the volume since the
-/// archive HASH, whose pieces have the hashes the body lists. (An older kithd answers 405.)
+/// `POST /v1/volume-copy/NS/NAME?have=HASH` (members only): 304 where the volume is still the archive
+/// HASH, else its archive now, as what is not among the pieces of the asker's copy, whose hashes the
+/// body lists. (An older kithd answers 405.)
 pub async fn changes(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -887,9 +889,6 @@ async fn sync(
         let into = crate::root_part::open(&state, &dir)?;
         let marker = self::marker(&state, &dir);
         let into = Destination::for_volume(&into)?;
-        // (Listed while the archive is there. A list that cannot be made or kept costs the next
-        // sync the whole volume, not this one its copy.)
-        let cut = std::fs::File::open(incoming.path()).and_then(crate::delta::pieces);
         let hash = place(incoming, &temp, &into, cap, |new| {
             let me = shared.members.me();
             put_in(&shared.store, &dir, me, &new, &into, &marker, aside, &epoch, |new| {
@@ -906,7 +905,16 @@ async fn sync(
         let wrote = std::fs::create_dir_all(marker.parent().unwrap_or(&state))
             .and_then(|()| write_synced(&marker, format!("{epoch}\n{hash}")));
         wrote.map_err(|e| format!("{}: {e}", marker.display()))?;
-        if let Err(e) = cut.and_then(|cut| crate::delta::remember(&listed, &hash, &cut)) {
+        // (Of the copy as it is here, which is what the next changes are put on, and not of the archive it
+        // came as: that has the time and the owner of the volume's own directory, say, which this one has
+        // not. A list that cannot be made or kept costs the next sync the whole volume, not this one its
+        // copy.)
+        let cut = crate::root_part::open(&state, &dir).and_then(|copy| {
+            let cut = crate::backups::stream(copy.held(), crate::delta::Cutter::new());
+            cut.map(crate::delta::Cutter::finish).map_err(|e| e.to_string())
+        });
+        let kept = cut.and_then(|cut| crate::delta::remember(&listed, &hash, &cut).map_err(|e| e.to_string()));
+        if let Err(e) = kept {
             eprintln!("kithd: {}: {e}", listed.display());
         }
         Ok::<_, String>(hash)
@@ -1237,10 +1245,15 @@ mod tests {
             })
             .unwrap()
         };
+        // (The volume's own directory is an old one, which the copy's is not.)
+        let old = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+        std::fs::File::open(&primary).unwrap().set_times(old).unwrap();
         let first = taken(packed(&primary, &temp, None, None).unwrap().unwrap());
-        let base = crate::delta::pieces(std::fs::File::open(first.path()).unwrap()).unwrap();
-        let hashes = crate::delta::hashes_in(&crate::delta::hashes(&base)).unwrap();
         let have = install(first);
+        let base = crate::backups::stream(&copy, crate::delta::Cutter::new())
+            .unwrap()
+            .finish();
+        let hashes = crate::delta::hashes_in(&crate::delta::hashes(&base)).unwrap();
         assert!(packed(&primary, &temp, Some(&have), Some(&hashes)).unwrap().is_none());
         // A file more before the big one, one byte in the big one, and one file gone.
         std::fs::write(primary.join("a-new"), "new").unwrap();
@@ -1343,6 +1356,10 @@ mod tests {
             noise[6 << 20] ^= 1;
             std::fs::write(files.held().join("big"), &noise).unwrap();
             std::fs::write(files.held().join("note"), note).unwrap();
+            // (Made long ago, as a volume's own directory mostly is: its copy's is not.)
+            let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let old = std::fs::FileTimes::new().set_modified(old);
+            std::fs::File::open(files.held()).unwrap().set_times(old).unwrap();
         };
         change("first");
         let first = synced().await;
