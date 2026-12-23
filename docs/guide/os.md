@@ -519,9 +519,18 @@ If the copy is too large, stop the upgrade. Preserve the running voters
 and their state. Save the accessible resources and workload data separately
 as described below. Defer the upgrade if those are insufficient. Deleting
 live data to fit the limit can also destroy the history you need.
-The copy omits node and CA private keys, the local vote, audit files,
-workload volumes, images and external services. Back those up separately.
-The trial restore cannot reinstall a machine or replace its identity.
+
+**Losing the cluster CA can prevent recovery.** If you lose the node
+that holds the cluster certificate authority (CA) and its private key,
+even verified copies from every voter cannot restore the original
+cluster. Kith OS cannot yet make a recovery copy of that key.
+`kith ca export` gives you a public certificate for services. It cannot
+replace the cluster CA private key.
+
+The copy also omits node private keys, the local vote, audit files,
+workload volumes, images and external services. Back up workload data
+and external services separately. The trial restore cannot reinstall a
+machine or replace its identity.
 
 **The first upgrade from an older Kith OS may have no restorable store
 backup.** Installing a newer client alone cannot add this endpoint. A
