@@ -29,6 +29,9 @@ pub struct Seen {
     pub endpoint: Option<std::net::SocketAddr>,
     /// How long ago the two last agreed on keys; `None`: never.
     pub handshake: Option<Duration>,
+    /// How long the interface has had its private key, where [`Device::set_private_key`] gave it another: read
+    /// with `handshake`, on one clock. A handshake longer ago than this was with the key before.
+    pub on_key: Option<Duration>,
 }
 
 /// A WireGuard interface of this machine.
@@ -40,6 +43,8 @@ pub struct Device {
     had: Option<BTreeMap<Key, Peer>>,
     /// The further addresses (services') this has put on the interface.
     held: BTreeSet<Ipv6Addr>,
+    /// When (since 1970, the clock the kernel dates handshakes by) this gave the interface another key.
+    keyed: Option<Duration>,
 }
 
 /// How long a read of the kernel's answer waits: it answers at once, or not at all.
@@ -141,6 +146,10 @@ pub(crate) fn link(index: u32, name: Option<&str>) -> LinkMessage {
     link.attributes
         .extend(name.map(|name| LinkAttribute::IfName(name.into())));
     link
+}
+
+fn since_1970() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 /// How long before `now` (since 1970) a peer shook hands `at`; none if it never did. To the nanosecond, as the
@@ -301,6 +310,7 @@ impl Device {
             family,
             had: None,
             held: BTreeSet::new(),
+            keyed: None,
         }))
     }
 
@@ -337,7 +347,38 @@ impl Device {
     /// The interface's private key replaced, in place: its peers stay, and its sessions are
     /// made again (the kernel expires them, so each peer is shaken hands with anew, by this key).
     pub fn set_private_key(&mut self, key: &Key) -> Result<()> {
-        self.set(vec![WireguardAttribute::PrivateKey(*key)])
+        self.set(vec![WireguardAttribute::PrivateKey(*key)])?;
+        // (At once: a mesh with traffic shakes hands within a millisecond of it, and then not for two minutes.
+        // After it, not before: one that ended in between may be the old key's, and is not taken for this one's.)
+        self.keyed = Some(since_1970());
+        self.greet()
+    }
+
+    /// Have every peer that is kept alive shaken hands with now, where there is no session with it. A new key
+    /// sends nothing by itself, and with no traffic it could be that nothing ever is sent: what a peer goes on
+    /// sending by the old session puts this end's own keepalive off each time. (The kernel sends one at once
+    /// when the interval goes from none to some.)
+    fn greet(&mut self) -> Result<()> {
+        let kept = self.had.iter().flatten().filter(|(_, peer)| peer.keepalive > 0);
+        let kept: Vec<(Key, u16)> = kept.map(|(key, peer)| (*key, peer.keepalive)).collect();
+        let every = |some: &[(Key, u16)], on: bool| {
+            let peer = |(key, seconds): &(Key, u16)| {
+                WireguardPeer(vec![
+                    WireguardPeerAttribute::PublicKey(*key),
+                    WireguardPeerAttribute::Flags(WireguardPeerFlags::UpdateOnly),
+                    WireguardPeerAttribute::PersistentKeepalive(if on { *seconds } else { 0 }),
+                ])
+            };
+            vec![WireguardAttribute::Peers(some.iter().map(peer).collect())]
+        };
+        for some in kept.chunks(16) {
+            if let Err(e) = self.set(every(some, false)).and_then(|()| self.set(every(some, true))) {
+                // (What the peers have now is not known: all of it is set again next time.)
+                self.had = None;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// The public key that goes with the private one.
@@ -382,7 +423,8 @@ impl Device {
 
     /// The peers the interface has now.
     pub fn peers(&mut self) -> Result<Vec<Seen>> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let now = since_1970();
+        let on_key = self.keyed.map(|at| now.saturating_sub(at));
         // (A peer with many allowed addresses comes in parts; the first has what is read.)
         let mut peers: BTreeMap<Key, Seen> = BTreeMap::new();
         for attribute in self.get()? {
@@ -404,6 +446,7 @@ impl Device {
                     key,
                     endpoint,
                     handshake,
+                    on_key,
                 };
                 peers.entry(key).or_insert(seen);
             }
@@ -836,6 +879,146 @@ mod tests {
         let result = Device::ensure(name, &[7; 32], 33231, Ipv6Addr::from(0xfd00u128 << 112 | 2));
         link.remove().unwrap();
         assert!(!result.unwrap().created());
+    }
+
+    /// With traffic the handshake on a new key comes at once: before whoever asked for the key has its answer.
+    /// It is told from one with the key before all the same.
+    #[test]
+    fn lo_only_a_handshake_right_after_a_new_key_is_told_from_one_before_it() {
+        if !crate::netns::own() {
+            let name = "lo_only_a_handshake_right_after_a_new_key_is_told_from_one_before_it";
+            return crate::netns::skip(name, LO_ONLY_HOW);
+        }
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        up(1).unwrap(); // (the two call each other over the loopback)
+        let at = |net: u128, host: u128| Ipv6Addr::from((0xfd00 + net) << 112 | host);
+        let (old, new, strange) = ([7; 32], [9; 32], [11; 32]);
+        let mut a = Device::ensure("wg-shake-a", &old, 33331, at(0, 1)).unwrap();
+        let mut b = Device::ensure("wg-shake-b", &[8; 32], 33332, at(1, 1)).unwrap();
+        let peer = |key: Key, port: Option<u16>| Peer {
+            key,
+            endpoint: port.map(|port| (Ipv4Addr::LOCALHOST, port).into()),
+            allowed: port.map(|_| (at(0, 0).into(), 48)).into_iter().collect(),
+            keepalive: 0,
+        };
+        a.set_peers(&[peer(b.public_key().unwrap(), Some(33332))]).unwrap();
+        b.set_peers(&[
+            peer(public_of(&old).unwrap(), Some(33331)),
+            peer(public_of(&new).unwrap(), None),
+        ])
+        .unwrap();
+        let wait_for = |a: &mut Device, what: &str, is: &dyn Fn(&Seen) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let seen = a.peers().unwrap().remove(0);
+                if is(&seen) {
+                    return seen;
+                }
+                assert!(std::time::Instant::now() < until, "{what}: {seen:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let on_this = |seen: &Seen| matches!((seen.handshake, seen.on_key), (Some(ago), Some(key)) if ago < key);
+        let socket = std::net::UdpSocket::bind("[::]:0").unwrap();
+        nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::BindToDevice, &"wg-shake-a".into()).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let _ = socket.send_to(b"x", (at(0, 5), 9));
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            });
+            let first = wait_for(&mut a, "no handshake", &|seen| seen.handshake.is_some());
+            assert_eq!(first.on_key, None);
+            // (One in the very instant of the switch does not count, and no other follows: the key is set again then.)
+            let shakes = |a: &mut Device| {
+                (0..3).any(|_| {
+                    a.set_private_key(&old).unwrap();
+                    a.set_private_key(&new).unwrap();
+                    let until = std::time::Instant::now() + Duration::from_secs(8);
+                    while std::time::Instant::now() < until {
+                        if on_this(&a.peers().unwrap()[0]) {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    false
+                })
+            };
+            assert!(shakes(&mut a), "no handshake on the new key");
+            // The same key given once more is no change to the kernel; with the old one in between it is.
+            a.set_private_key(&new).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !on_this(&a.peers().unwrap()[0]),
+                "a key the interface has made it shake hands anew"
+            );
+            assert!(shakes(&mut a), "no handshake on the new key set again");
+            // (The answer is on its way until here: by this time the handshake was before the new key.)
+            let answered = std::time::Instant::now();
+            let seen = wait_for(&mut a, "gone", &|_| true);
+            assert!(
+                seen.handshake.unwrap() > answered.elapsed() && on_this(&seen),
+                "{seen:?}"
+            );
+            stop.store(true, Relaxed);
+        });
+        // A key the peer does not know: the handshake that is there is the one with the key before.
+        a.set_private_key(&strange).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let seen = a.peers().unwrap().remove(0);
+        assert!(seen.handshake.is_some() && !on_this(&seen), "{seen:?}");
+        a.remove().unwrap();
+        b.remove().unwrap();
+    }
+
+    /// With no traffic at all: the other end goes on sending its keepalives by the old session, more often than
+    /// this end's are due, so these never are. The new key is shaken hands on all the same.
+    #[test]
+    fn lo_only_a_new_key_is_shaken_hands_on_in_a_quiet_mesh() {
+        if !crate::netns::own() {
+            return crate::netns::skip("lo_only_a_new_key_is_shaken_hands_on_in_a_quiet_mesh", LO_ONLY_HOW);
+        }
+        up(1).unwrap(); // (the two call each other over the loopback)
+        let at = |net: u128| Ipv6Addr::from((0xfd00 + net) << 112 | 1);
+        let (old, new) = ([7; 32], [9; 32]);
+        let mut a = Device::ensure("wg-quiet-a", &old, 33341, at(0)).unwrap();
+        let mut b = Device::ensure("wg-quiet-b", &[8; 32], 33342, at(1)).unwrap();
+        let peer = |key: Key, port: Option<u16>, keepalive: u16| Peer {
+            key,
+            endpoint: port.map(|port| (Ipv4Addr::LOCALHOST, port).into()),
+            allowed: Vec::new(),
+            keepalive,
+        };
+        b.set_peers(&[
+            peer(public_of(&old).unwrap(), Some(33341), 1),
+            peer(public_of(&new).unwrap(), None, 0),
+        ])
+        .unwrap();
+        a.set_peers(&[peer(b.public_key().unwrap(), Some(33342), 3)]).unwrap();
+        let within = |a: &mut Device, seconds: u64, is: &dyn Fn(&Seen) -> bool| {
+            let until = std::time::Instant::now() + Duration::from_secs(seconds);
+            while std::time::Instant::now() < until {
+                if is(&a.peers().unwrap()[0]) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(within(&mut a, 20, &|seen| seen.handshake.is_some()), "no handshake");
+        // (Long enough for the other end's keepalives to be under way.)
+        std::thread::sleep(Duration::from_millis(1500));
+        a.set_private_key(&new).unwrap();
+        let on_this = |seen: &Seen| matches!((seen.handshake, seen.on_key), (Some(ago), Some(key)) if ago < key);
+        assert!(
+            within(&mut a, 12, &on_this),
+            "nobody began a handshake: {:?}",
+            a.peers()
+        );
+        a.remove().unwrap();
+        b.remove().unwrap();
     }
 
     #[test]

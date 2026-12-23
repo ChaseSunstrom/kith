@@ -111,7 +111,7 @@ pub enum KeyStep {
     /// file (`mesh.next`), for a start to know the interface by. (The private one is in no file: with `--split`
     /// it could be another's choice there, or be kept by another name.)
     Make,
-    /// The interface run on the new key: its public key comes back.
+    /// The interface run on the new key: its public key comes back. Asked again, it shakes hands anew.
     Use,
     /// The interface run on the file's key again, and the new key taken away.
     Revert,
@@ -1294,7 +1294,15 @@ pub trait Hands {
             KeyStep::Use => {
                 let new = made()?;
                 let public = kith_mesh::public_of(&new).map_err(io)?;
-                device(|device| device.set_private_key(&new))?;
+                let old = crate::mesh::read_key(key).map_err(io)?;
+                // (The kernel takes a key it has for no change, and its sessions stay: so the old one in between,
+                // where nobody reads it. Failed after that, it is on the old one: the asker reverts.)
+                device(|device| {
+                    if device.public_key()? == public {
+                        device.set_private_key(&old)?;
+                    }
+                    device.set_private_key(&new)
+                })?;
                 Ok(Some(public))
             }
             KeyStep::Revert => {
@@ -2618,6 +2626,8 @@ mod tests {
         let new = Nobody.mesh_key(KeyStep::Make, &key).unwrap().unwrap();
         assert!(new != original);
         assert!(Nobody.mesh_key(KeyStep::Use, &key).unwrap() == Some(new));
+        assert!(Nobody.mesh_key(KeyStep::Use, &key).unwrap() == Some(new));
+        assert!(device(|device| device.public_key()).unwrap() == new);
         // (Another now would be the one a start knows the interface by, which is on this one.)
         assert!(Nobody.mesh_key(KeyStep::Make, &key).unwrap_err().contains("reverted"));
         // A new process starts with no handle. The kernel retains the interface.
