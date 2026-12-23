@@ -458,8 +458,10 @@ def step(want, server, state, shrink, said):
             if removes:
                 same, own = there[record], state.called.get(" ".join(record))
                 if own not in same:
-                    if len(same) > 1:
-                        say(f"{' '.join(record)} is there {len(same)} times, and not all are its own: all are left")
+                    # (Somebody took its own away and made one that says the same; or which of them is its own was
+                    # never written down, and then a single one is.)
+                    if own is not None or len(same) > 1:
+                        say(f"{' '.join(record)}: which record there is its own is not known: left as it is")
                         continue
                     own = same[0]
                 server.remove(record, own)

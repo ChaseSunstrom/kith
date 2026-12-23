@@ -451,7 +451,21 @@ class HomeDns(unittest.TestCase):
         self.cluster = [r for r in whole if r["metadata"]["name"] != "nas"]
         self.round("unifi", server)
         self.assertEqual((own in there.policies, "mine" in there.policies), (True, True))
-        self.assertEqual(len([s for s in self.said if "is there 2 times" in s]), 1, self.said)
+        unsure = [s for s in self.said if "its own is not known" in s]
+        self.assertEqual(len(unsure), 1, self.said)
+
+    def test_a_policy_made_in_the_place_of_its_own_is_left(self):
+        there = UniFi()
+        server = self.unifi(there)
+        self.round("unifi", server)
+        (own,) = [at for at, p in there.policies.items() if p.get("ipv4Address") == "192.0.2.20"]
+        # The owner takes it away by hand and makes the same one.
+        there.policies["mine"] = {**there.policies.pop(own), "id": "mine"}
+        self.cluster = [r for r in self.cluster if r["metadata"]["name"] != "nas"]
+        for _ in range(2):
+            self.round("unifi", server)
+        self.assertIn("mine", there.policies)
+        self.assertEqual(len([s for s in self.said if "its own is not known" in s]), 1, self.said)
 
     def test_remove_takes_back_all_it_made_and_nothing_else(self):
         there = UniFi()
