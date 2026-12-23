@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # kithd's TLS (ring) has C in it; the static build needs a musl C compiler.
       # A software TPM: kithd's test of its TPM commands is not let to check nothing here.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools swtpm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools swtpm python3-pytest
       - run: cargo fmt --all --check
       # Every link between the README and docs/guide/, and to each heading, goes somewhere.
       - run: python3 ci/doclinks.py --self-test && python3 ci/doclinks.py
@@ -34,9 +34,10 @@ jobs:
       # steps, so a failure of those does not skip it.
       - name: The guide's pages are what its markdown makes
         run: python3 ci/site_docs.py --self-test && python3 ci/site_docs.py --check
-      # Each ci/test_*.py runs its own cases offline (the numbers' checks, the stress adapter's exits and stall clock).
+      # Every ci/test_*.py, offline (the numbers' checks, the stress adapter's exits and stall clock). By pytest: started
+      # one by one with python3, the files with no main of their own ran nothing and passed.
       - name: The Python tests (ci/test_*.py)
-        run: for t in ci/test_*.py; do python3 "$t" || exit 1; done
+        run: python3 -m pytest -q ci
       # ci/vm.sh's own selftests: sh, mktemp and python3 only, no KVM (the VM tests themselves run elsewhere).
       - name: ci/vm.sh and OS build selftests (os/prune.sh, os/conflicts.sh)
         run: |
