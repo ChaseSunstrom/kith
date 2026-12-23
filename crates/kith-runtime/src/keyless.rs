@@ -847,8 +847,7 @@ fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::
         .filter(|der| authority(der))
         .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
         .collect();
-    let readable = |der| webpki::EndEntityCert::try_from(der).is_ok();
-    if !tsa.iter().any(readable) {
+    if !tsa.iter().any(|der| webpki::anchor_from_trusted_cert(der).is_ok()) {
         return Err("the timestamp authority's root is no certificate".into());
     }
     let mut refused: Vec<String> = Vec::new();
@@ -1005,13 +1004,20 @@ fn elements(mut input: &[u8]) -> impl Iterator<Item = Option<(u8, &[u8])>> {
     })
 }
 
-/// Whether the certificate `der` may sign others: it says so (its basic constraints), or signed itself.
+/// Whether the certificate `der` may sign others: it says so (its basic constraints), or its issuer is its
+/// subject. (Read here and not by webpki, which reads none of version 1 but as an anchor.)
 fn authority(der: &CertificateDer) -> bool {
     const CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
-    let says = || {
+    let read = || {
         let (0x30, cert, _) = element(der)? else { return None };
         let (0x30, tbs, _) = element(cert)? else { return None };
-        let (_, extensions) = elements(tbs).flatten().find(|(tag, _)| *tag == 0xa3)?;
+        let parts: Vec<_> = elements(tbs).collect::<Option<_>>()?;
+        // (A version is [0], and left out in version 1; then serial, algorithm, issuer, dates and subject.)
+        let named = parts.get(usize::from(parts.first()?.0 == 0xa0)..)?;
+        if named.get(2)? == named.get(4)? {
+            return Some(());
+        }
+        let (_, extensions) = parts.iter().find(|(tag, _)| *tag == 0xa3)?;
         let (0x30, extensions, _) = element(extensions)? else {
             return None;
         };
@@ -1025,7 +1031,7 @@ fn authority(der: &CertificateDer) -> bool {
         let (0x30, said, _) = element(value)? else { return None };
         matches!(element(said), Some((0x01, [0xff], _))).then_some(())
     };
-    says().is_some() || webpki::EndEntityCert::try_from(der).is_ok_and(|cert| cert.issuer() == cert.subject())
+    read().is_some()
 }
 
 /// Whom a certificate (DER) names: its one email address or URI, and the issuer its signer
@@ -1811,6 +1817,9 @@ pub(crate) mod tests {
         assert!(timestamp(&mut signed, &roots).is_err());
     }
 
+    /// A self-signed certificate of version 1 (made with openssl for this test, its key thrown away).
+    const X509V1_ROOT: &[u8] = include_bytes!("testdata/v1-root.der");
+
     /// (T-1371) The certificates a rule gives in `tsa` beside its root: they find the signer of a timestamp
     /// that carries none, each held to its own time and use, and none of them is an authority itself.
     #[test]
@@ -1895,6 +1904,13 @@ pub(crate) mod tests {
             taken(b"", &key, 5000, &[&leaf, &again, &tsa.root]),
             Ok((START + 5000) as i64)
         );
+
+        // A root of version 1 (it has no extensions to say what it is) is one still, as it was.
+        let root = X509V1_ROOT;
+        assert!(webpki::EndEntityCert::try_from(&CertificateDer::from(root)).is_err());
+        assert!(authority(&CertificateDer::from(root)));
+        let odd = CertificateDer::from(root);
+        refused(taken(&leaf, &key, 300, &[&odd]), "not from the authority named");
 
         // An intermediate authority given alone ends a chain, as it did.
         let middle = tsa.intermediate(2027);

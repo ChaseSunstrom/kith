@@ -363,6 +363,20 @@ pub(crate) async fn join(
     }
 }
 
+/// How long what VIA sent before it ended may take to the client.
+const LAST_WORDS: Duration = Duration::from_secs(2);
+
+/// Waits until the process `pid`, a child of kithd's, has ended, and does not collect it: until that is done
+/// its number is its own, and its group's.
+async fn ended(pid: Option<i32>) {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let Some(pid) = pid else { return };
+    let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    while let Ok(WaitStatus::StillAlive) = waitid(Id::Pid(nix::unistd::Pid::from_raw(pid)), peek) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// A directory only kithd's user can enter, with a name nobody can guess, gone when dropped.
 struct Dir(PathBuf);
 
@@ -596,12 +610,20 @@ impl App {
     async fn serve(mut self, mut stop: watch::Receiver<bool>, tunnel: impl AsyncRead + AsyncWrite + Unpin) {
         let connected = tokio::select! {
             accepted = self.listener.accept() => accepted.ok(),
-            _ = self.child.wait() => None,
+            () = ended(self.group) => None,
             _ = tokio::time::sleep(START) => None,
             _ = stop.wait_for(|stopped| *stopped) => None,
         };
         if let Some((connection, _)) = connected {
-            join(stop, tunnel, connection).await;
+            // (VIA done is the end, whether or not the client closes its side; what is on its way comes through.)
+            let done = async {
+                ended(self.group).await;
+                tokio::time::sleep(LAST_WORDS).await;
+            };
+            tokio::select! {
+                () = join(stop, tunnel, connection) => {}
+                () = done => {}
+            }
         }
         self.end();
         drop(self.child.kill().await);
@@ -1398,6 +1420,22 @@ spec: {{adminKey: '{}', signing: required}}
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
         assert!(ended, "the program that left its session stays");
         assert!(gone(&format!("/sys/fs/cgroup{cgroup}")).await, "{cgroup} stays");
+    }
+
+    /// VIA that is done is waited for though the client keeps its end open: until then the controller's
+    /// `reap_orphans` stops at it, and collects nothing behind it.
+    #[tokio::test]
+    async fn run_ends_with_via_though_the_client_stays() {
+        let world = World::new("via-done").await;
+        let alice = world.user("alice");
+        let spec = json!({"on": "a", "via": world.stand_in(), "argv": ["sh", "-c", "echo $PPID"]});
+        let tunnel = tunnel(&alice, world.a_port, "/v1/run", spec).await.unwrap();
+        let mut tunnel = BufReader::new(tunnel);
+        let mut first = String::new();
+        tunnel.read_line(&mut first).await.unwrap();
+        let via: i32 = first.trim().parse().expect("VIA's pid");
+        assert!(gone(&format!("/proc/{via}")).await, "VIA ended and is not waited for");
+        drop(tunnel);
     }
 
     /// At start, what an earlier kithd of the same state directory left (runs' cgroups and
