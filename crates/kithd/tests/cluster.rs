@@ -3462,7 +3462,9 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
         node.ok(&["apply", "-f", "apply.yaml"]);
     };
     // A Secret nothing places, a certificate kept by hand for a host nothing exposes, and a
-    // Service exposed at a host, through the nodes that serve ingress.
+    // Service exposed at a host, through the nodes that serve ingress. (Not on port 80: each node
+    // listens on the Service's address too, and here they share one network namespace, where
+    // another node's listener would keep the edge's ingress from port 80 of every address.)
     let (unplaced, gone) = ("the-word-nothing-places", "the-key-of-a-host-nothing-exposes");
     apply(
         &alpha,
@@ -3471,7 +3473,7 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
              apiVersion: kith.dev/v1\nkind: Secret\nmetadata: {{ name: tls-gone.example.test }}\n\
              spec: {{ data: {{ tls.crt: none, tls.key: {gone} }} }}\n---\n\
              apiVersion: kith.dev/v1\nkind: Service\nmetadata: {{ name: shop }}\nspec:\n  selector: {{ app: shop }}\n  \
-             ports: [{{ port: 80, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
+             ports: [{{ port: 8080, targetPort: 8080 }}]\n  expose: {{ host: shop.example.test, via: edge }}\n"
         ),
     );
     // A plain worker, and a worker whose token says it serves ingress.
