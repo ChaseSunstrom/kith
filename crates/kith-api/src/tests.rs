@@ -2880,20 +2880,6 @@ fn an_access_level_is_checked() {
         ("{ services: ['media/*'] }", "services: `media/*` is not namespace/name"),
         ("{ dns: example.org }", "dns: `example.org` is not an IP address"),
         ("{ dns: '192.0.2.0/24' }", "dns: `192.0.2.0/24` is not an IP address"),
-        ("{ dns: 0.0.0.0 }", "dns: `0.0.0.0` is not the address of one machine"),
-        ("{ dns: '::' }", "dns: `::` is not the address of one machine"),
-        (
-            "{ dns: 224.0.0.251 }",
-            "dns: `224.0.0.251` is not the address of one machine",
-        ),
-        (
-            "{ dns: 'ff02::fb' }",
-            "dns: `ff02::fb` is not the address of one machine",
-        ),
-        (
-            "{ dns: '::ffff:0.0.0.0' }",
-            "dns: `::ffff:0.0.0.0` is not the address of one machine",
-        ),
         (
             "{ dns: 192.0.2.53, internet: true, exit: nl-1 }",
             "internet and exit: not both",
@@ -2905,6 +2891,38 @@ fn an_access_level_is_checked() {
     ] {
         let refused = read(bad).unwrap_err();
         assert!(refused.contains(why), "{bad}: {refused}");
+    }
+}
+
+/// What is refused of a new level and a new peer is not of one that an older kithd logged: every node takes the
+/// log's entry as the others do, or their stores are two.
+#[test]
+fn a_new_level_and_a_new_peer_meet_more_than_a_logged_one() {
+    let read = |kind: &str, spec: &str| {
+        let text = format!("apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ name: one }}\nspec: {spec}\n");
+        Resource::from_source(&text).unwrap().remove(0).unwrap()
+    };
+    for dns in ["0.0.0.0", "::", "224.0.0.251", "ff02::fb", "::ffff:0.0.0.0"] {
+        let level = read("AccessLevel", &format!("{{ dns: '{dns}' }}"));
+        store::Store::default().apply(level.clone()).unwrap();
+        for why in [level.submitted(), level.submitted_by_node()] {
+            let why = why.unwrap_err();
+            assert_eq!(why, format!("dns: `{dns}` is not the address of one machine to ask"));
+        }
+    }
+    let peer = |key: &str| {
+        let spec = format!("{{ node: n1, level: family, publicKey: '{key}' }}");
+        read("RemotePeer", &spec)
+    };
+    let zeros = peer("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    store::Store::default().apply(zeros.clone()).unwrap();
+    assert!(zeros.submitted().unwrap_err().contains("nobody's key"));
+    for fine in [
+        read("AccessLevel", "{ dns: 192.0.2.53 }"),
+        read("AccessLevel", "{}"),
+        peer("AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    ] {
+        fine.submitted().unwrap();
     }
 }
 
@@ -2922,8 +2940,7 @@ fn a_remote_peer_is_checked() {
     assert!(!kind("RemotePeer").unwrap().namespaced);
     let zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     let peer = |key: &str| format!("{{ node: n1, level: family, publicKey: '{key}' }}");
-    let one = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    for key in [one, "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="] {
+    for key in [zeros, "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="] {
         read(&peer(key)).unwrap_or_else(|e| panic!("{key}: {e}"));
     }
     let stars = format!("{}*=", "A".repeat(42));
@@ -2943,7 +2960,6 @@ fn a_remote_peer_is_checked() {
         (peer(&"A".repeat(44)), "not 32 bytes of base64"),
         (peer(&format!("{}==", "A".repeat(42))), "not 32 bytes of base64"),
         (peer(&stars), "a character that is not in base64"),
-        (peer(zeros), "all zeros, which is nobody's key"),
         (peer(&bits), "a bit set past the 32nd byte"),
         (
             "{ node: n1, level: family, publicKey: 'AAAA', key: x }".to_string(),

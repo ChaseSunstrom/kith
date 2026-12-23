@@ -1537,9 +1537,11 @@ pub(crate) mod tests {
         settle(&mut store);
         // (Past the checks, which are of what is read, not of what is stored.)
         let mut write = |key: &str, field: &str, value: Value| {
-            let mut resource = store.get(key).unwrap().clone();
-            resource.spec[field] = value;
-            store.apply(resource).unwrap();
+            let mut whole = serde_json::to_value(&store).unwrap();
+            let spec = &mut whole["resources"][key].as_array_mut().unwrap().last_mut().unwrap()["resource"]["spec"];
+            assert!(spec.is_object(), "{key}");
+            spec[field] = value;
+            store = serde_json::from_value(whole).unwrap();
         };
         for (level, dns) in [("zero", "0.0.0.0"), ("group", "ff02::fb"), ("mapped", "::ffff:0.0.0.0")] {
             write(&format!("AccessLevel/{level}"), "dns", dns.into());

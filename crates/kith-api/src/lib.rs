@@ -629,6 +629,16 @@ impl Resource {
                     spec.submitted()?;
                 }
             }
+            "RemotePeer" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::RemotePeerSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
+            "AccessLevel" => {
+                if let Ok(spec) = serde_json::from_value::<kinds::AccessLevelSpec>(self.spec.clone()) {
+                    spec.submitted()?;
+                }
+            }
             "KindDefinition" => {
                 if let Ok(spec) = serde_json::from_value::<kinds::KindDefinitionSpec>(self.spec.clone()) {
                     spec.submitted()?;

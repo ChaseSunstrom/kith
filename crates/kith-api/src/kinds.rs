@@ -2848,10 +2848,29 @@ fn public_key_checked(key: &str) -> Result<(), String> {
     if base64_value(bytes[42]).is_some_and(|last| last & 0b11 != 0) {
         return Err("publicKey: its last character has a bit set past the 32nd byte".into());
     }
-    if bytes[..43].iter().all(|&b| b == b'A') {
-        return Err("publicKey: all zeros, which is nobody's key".into());
-    }
     Ok(())
+}
+
+impl RemotePeerSpec {
+    /// What a new RemotePeer must meet beyond its shape (`Resource::submitted`, not `check`: replay runs
+    /// `check` again and takes one an older binary logged; the node leaves such a peer out).
+    pub fn submitted(&self) -> Result<(), String> {
+        match self.public_key.bytes().take(43).all(|b| b == b'A') {
+            true => Err("publicKey: all zeros, which is nobody's key".into()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl AccessLevelSpec {
+    /// What a new AccessLevel must meet beyond its shape, as [`RemotePeerSpec::submitted`].
+    pub fn submitted(&self) -> Result<(), String> {
+        let dns = self.dns.as_deref().unwrap_or_default();
+        match dns.parse::<std::net::IpAddr>() {
+            Ok(at) if !one_machine(at) => Err(format!("dns: `{dns}` is not the address of one machine to ask")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The IPv4 ranges a network may not lie over: the people's, and the pods' default (`--pod-range`
@@ -2898,12 +2917,10 @@ impl Spec for AccessLevelSpec {
                 return Err(format!("services: `{service}` is not namespace/name or `*`"));
             }
         }
-        if let Some(dns) = &self.dns {
-            match dns.parse() {
-                Ok(at) if one_machine(at) => {}
-                Ok(_) => return Err(format!("dns: `{dns}` is not the address of one machine to ask")),
-                Err(_) => return Err(format!("dns: `{dns}` is not an IP address")),
-            }
+        if let Some(dns) = &self.dns
+            && dns.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(format!("dns: `{dns}` is not an IP address"));
         }
         // (The internet is by the home's connection or by one Exit, and a peer that sends
         // everything here needs a resolver.)
