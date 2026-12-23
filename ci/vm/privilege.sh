@@ -261,6 +261,40 @@ EOF
                 esac
             }
             counts 1
+            # kithd's own state is no Volume's directory, whoever asks (T-1847): not itself, a part of it, what
+            # holds it, or another Volume by its path. A directory of the node's that is none of these is given.
+            asks() { # NAME PATH: a pod of kith-system with that directory of the node's
+                cat >"$work/apply.json" <<EOF
+[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"$1","namespace":"kith-system"},"spec":{"node":"n1","path":"$2"}},
+ {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"$1","namespace":"kith-system"},"spec":{"replicas":1,"template":{"pod":true,"containers":[
+  {"name":"tell","image":"kith.test/pod:1","command":["/bin/pod","tell","/given"],"volumeMounts":[{"volume":"$1","path":"/given"}]}]}}}]
+EOF
+                any POST /v1/apply "$work/apply.json" >/dev/null || fail "the pod $1 of kith-system was not applied"
+            }
+            asks own-state /var/lib/kith
+            asks own-keys /var/lib/kith/pki
+            asks own-above /var/lib
+            asks own-volume /var/lib/kith/volumes/default/big
+            asks other /run/other
+            for asked in own-state own-keys own-above own-volume; do
+                waited=0
+                until units Workload "$asked" | grep -q -- '--node-policy own-state'; do
+                    waited=$((waited + 1))
+                    [ "$waited" -lt 120 ] || fail "kithd's own state was not refused to a pod ($asked): $(units Workload "$asked")"
+                    sleep 1
+                done
+                ! any GET "/v1/logs/Workload/kith-system/$asked" 2>/dev/null | grep -q 'tell: ' || fail "a pod ran with kithd's own state ($asked)"
+            done
+            waited=0
+            until any GET /v1/logs/Workload/kith-system/other 2>/dev/null | grep -q 'tell: mount /given'; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 120 ] || fail "a directory of the node's own was not given: $(units Workload other)"
+                sleep 1
+            done
+            echo "vm.sh: kithd's own state asked for: $(units Workload own-above)" >&2
+            for asked in own-state own-keys own-above own-volume other; do
+                api 1 DELETE "/v1/resources/Workload/kith-system/$asked" >/dev/null || fail "the pod $asked was not deleted"
+            done
             # (What killed kithd is over: a start of the machine would run it again.)
             for job in strike strikeserving plant litter; do
                 api 1 DELETE "/v1/resources/Job/default/$job" >/dev/null || fail "the Job $job was not deleted"
@@ -355,5 +389,5 @@ print(json.dumps([{k: node[k] for k in ("apiVersion", "kind", "metadata", "spec"
             done
             [ "$(node_says n1 key)" != "$before" ] || fail "n1 says it replaced its mesh key, and has the one from before"
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"
-            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; with a second node it replaced its mesh key" >&2
+            echo "vm.sh: ok: one node with --split: the probe and the live serving part hold uid and gid 4100, no capability in any set, no_new_privs and a filter; the probe its own state directory's mount alone (a root of proc and var), and setuid, a capability, the node's disk, a mount, a namespace or a process made by clone, its tie to the root part taken off, clone3 and TIOCSTI are refused to it; the live one is the first of its own PID namespace; the root part killed under a pod, then the serving part: both started again each time, the pod the same process; a link the serving part left where a directory of its own was: moved aside, and never one process with root; a Volume of 2000 files given to another user, and a ConfigMap read there, not written, and changed; kithd's own state, its keys, what holds it and another Volume by its path given to no pod of kith-system, and another directory of the node given; started without the flag and with it again, an exec in the pod found its Volume as it left it; with an address by DHCP it says where it is, and says so again after another lease; with a second node it replaced its mesh key" >&2
             exit 0

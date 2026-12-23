@@ -59,7 +59,8 @@
         { vm_test_not_in "$test" access privilege; } || base=$osdir
       if [ "$test" = vms ]; then
         # One node. Its state disk supplies the nested guest's kernel, not a hypervisor.
-        others='' base=$osdir
+        # (kithd's own state is given to no machine: the directory of the test's in it is named, and no other.)
+        others='' base=$osdir more='--node-policy own-state=tools'
         seed() {
             mkdir -p "$work/seed/tools"
             cp "$base/vmlinuz" "$work/seed/tools/guest"

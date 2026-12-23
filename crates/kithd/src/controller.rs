@@ -4274,9 +4274,14 @@ async fn prepare(
             unit.command = e.command.clone();
             let (out, err) = (log("out")?, log("err")?);
             let (shared, runtime, name) = (shared.clone(), runtime.clone(), id.to_owned());
+            let (state, images) = (state.to_path_buf(), slot.images.clone());
             let undo = name.clone();
             blocking_create(
-                move || Direct::today(&shared.pods, runtime.here.as_ref()).exec(&name, &unit, out, err),
+                move || {
+                    // (A machine's files are the ones judged here, not what has their names once it runs.)
+                    crate::vm::hold(&mut unit, &images, &state)?;
+                    Direct::today(&shared.pods, runtime.here.as_ref()).exec(&name, &unit, out, err)
+                },
                 move |handle| {
                     if let Err((_, e)) = Direct::units().delete(handle, &undo) {
                         eprintln!("kithd: {undo}: made as kithd stopped, and not deleted: {e}");

@@ -72,7 +72,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// First argument of the helper an exec unit starts as (see [`exec_shim`]).
 const SHIM: &str = "--kith-exec-unit";
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// Call this first thing in `main` of the program that owns a [`Runtime`].
 ///
@@ -235,6 +235,11 @@ pub struct Unit {
     /// part gives a volume's owner with (see `GiveSlots`: half at most). Empty: none is named.
     #[serde(default)]
     pub namespace: String,
+    /// What an exec unit's command finds open under the numbers they have here (`/proc/self/fd/N`): files
+    /// that were judged as they were opened, and are not looked for by their names again. A container has
+    /// none. Not on the wire: a number means something in this process alone.
+    #[serde(skip)]
+    pub files: Vec<Held>,
 }
 
 /// How many ids a container's user namespace has where kithd is root: 0 to 65535, all an
@@ -1292,7 +1297,8 @@ impl Runtime {
             .clear_last_run(Path::new("/sys/fs/cgroup"), id, &marker, &marker)
             .ctx(&what)?;
         fs::create_dir(&marker).ctx(&what)?;
-        let child = Command::new(&self.shim)
+        let mut starts = Command::new(&self.shim);
+        starts
             .arg(SHIM)
             .arg(command)
             .args(args)
@@ -1303,9 +1309,12 @@ impl Runtime {
             .current_dir(unit.working_dir.as_deref().unwrap_or("/"))
             .stdin(Stdio::piped())
             .stdout(stdout)
-            .stderr(stderr)
-            .spawn();
-        let mut child = match child {
+            .stderr(stderr);
+        if !unit.files.is_empty() {
+            let files: Vec<BorrowedFd> = unit.files.iter().map(Held::fd).collect();
+            kith_dm_sys::leave_open(&mut starts, &files);
+        }
+        let mut child = match starts.spawn() {
             Ok(child) => child,
             Err(e) => {
                 let _ = fs::remove_dir(&marker);

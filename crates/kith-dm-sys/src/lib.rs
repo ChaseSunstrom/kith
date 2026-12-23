@@ -2344,6 +2344,22 @@ pub fn relro_ranges(headers: impl Iterator<Item = (u32, usize, usize)> + Clone, 
         .collect()
 }
 
+/// Leaves the descriptors `fds` open in `command`'s child, by the numbers they have here: they close on
+/// exec in every other. They have to be open here still when it is spawned.
+pub fn leave_open(command: &mut std::process::Command, fds: &[BorrowedFd]) {
+    use std::os::unix::process::CommandExt;
+    let fds: Vec<i32> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+    // SAFETY: the closure makes only an async-signal-safe call, on memory made before the fork.
+    unsafe {
+        command.pre_exec(
+            move || match fds.iter().all(|fd| libc::fcntl(*fd, libc::F_SETFD, 0) == 0) {
+                true => Ok(()),
+                false => Err(Error::last_os_error()),
+            },
+        );
+    }
+}
+
 /// Makes `command`'s child join the cgroup whose `cgroup.procs` is `procs` between the fork and
 /// the exec: from its first instruction, so nothing it forks can be outside. The child writes
 /// `0` (itself) with raw `open`, `write` and `close` (nothing that allocates, as a forked
@@ -2373,6 +2389,27 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    #[test]
+    fn a_child_has_the_descriptors_it_is_left_and_no_others() {
+        let (left, kept) = (
+            File::open("/proc/self/status").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        let has = |fd: &File| format!("test -e /proc/self/fd/{}", fd.as_raw_fd());
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", &format!("{} && ! {}", has(&left), has(&kept))]);
+        leave_open(&mut command, &[left.as_fd()]);
+        assert!(command.status().unwrap().success());
+        // Here it closes on exec as before.
+        assert!(
+            !std::process::Command::new("sh")
+                .args(["-c", &has(&left)])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 
     #[test]
     fn a_child_writes_zero_to_the_cgroup_file_before_it_execs_or_does_not_start() {
