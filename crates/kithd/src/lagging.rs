@@ -6,6 +6,7 @@ use crate::access::Caller;
 use crate::api::{ApiError, applied};
 use crate::cluster::pinned_peer::{at, node, shared_of};
 use crate::cluster::{Cluster, Peer, listen, node_router};
+use crate::view::Upstream;
 use crate::{Shared, pki};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -71,6 +72,26 @@ pub fn ending(ca: &pki::Ca, me: &pki::Identity, ends: u64) -> String {
         .unwrap()
 }
 
+/// The node `me` behind `tcp`, with the CA's key if it is given one and `nodes` in its store.
+async fn serves(me: &pki::Identity, tcp: tokio::net::TcpListener, ca: Option<pki::Ca>, nodes: &[Upstream]) -> Replica {
+    let shared = shared_of(&me.name, Cluster::new(me.clone(), ca).unwrap(), nodes).await;
+    let held = Arc::new(AtomicBool::new(false));
+    // (As `main` serves: refused in the handshake is who this node knows is gone, and whoever is out of
+    // its time and, for all it can know, does not stand here.)
+    let asks = |judge: fn(&Shared, &rustls::pki_types::CertificateDer<'_>) -> bool| -> pki::Revoked {
+        let knows = Arc::downgrade(&shared);
+        Arc::new(move |cert| knows.upgrade().is_some_and(|shared| judge(&shared, cert)))
+    };
+    let (revoked, stands) = (asks(crate::cluster::revoked), asks(crate::cluster::known));
+    let live = shared.cluster.as_ref().unwrap().live.clone();
+    let serving = pki::served_late(&me.ca, live, Some(revoked), Some(stands)).unwrap();
+    let listener = listen(tcp, serving).unwrap();
+    let app = node_router(shared.clone()).layer(from_fn_with_state(held.clone(), hold));
+    let app = app.into_make_service_with_connect_info::<Peer>();
+    tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+    Replica { shared, held }
+}
+
 /// [`three`], with certificates that end at `ends` if it says so; with `issuer` the first holds the CA key,
 /// without it no one does.
 pub async fn three_with(tag: &str, ends: Option<u64>, issuer: bool) -> Vec<Replica> {
@@ -95,28 +116,15 @@ pub async fn three_with(tag: &str, ends: Option<u64>, issuer: bool) -> Vec<Repli
         .collect();
     let mut replicas = Vec::new();
     for (me, tcp, _) in made {
-        let shared = shared_of(&me.name, Cluster::new(me.clone(), ca.take()).unwrap(), &all).await;
+        let replica = serves(&me, tcp, ca.take(), &all).await;
+        let shared = &replica.shared;
         for node in &all {
             let status = json!({ "address": node.address, "state": "ready", "certificate": node.certificate,
                 "ca": issuer && node.name == holder, "raftId": kith_store::node_id(&node.name).to_string() });
             let store = &mut shared.store.lock().unwrap().store;
             store.set_status(&format!("Node/{}", node.name), Some(status)).unwrap();
         }
-        let held = Arc::new(AtomicBool::new(false));
-        // (As `main` serves: refused in the handshake is who this node knows is gone, and whoever is out of
-        // its time and does not stand here.)
-        let asks = |judge: fn(&Shared, &rustls::pki_types::CertificateDer<'_>) -> bool| -> pki::Revoked {
-            let knows = Arc::downgrade(&shared);
-            Arc::new(move |cert| knows.upgrade().is_some_and(|shared| judge(&shared, cert)))
-        };
-        let (revoked, stands) = (asks(crate::cluster::revoked), asks(crate::cluster::known));
-        let live = shared.cluster.as_ref().unwrap().live.clone();
-        let serving = pki::served_late(&me.ca, live, Some(revoked), Some(stands)).unwrap();
-        let listener = listen(tcp, serving).unwrap();
-        let app = node_router(shared.clone()).layer(from_fn_with_state(held.clone(), hold));
-        let app = app.into_make_service_with_connect_info::<Peer>();
-        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
-        replicas.push(Replica { shared, held });
+        replicas.push(replica);
     }
     // (The node with the CA key leads itself from its start, as the one a cluster is started on: the others
     // are taken in, as a join does.)
@@ -126,8 +134,12 @@ pub async fn three_with(tag: &str, ends: Option<u64>, issuer: bool) -> Vec<Repli
         return replicas;
     }
     let me = first.metrics().borrow().id;
+    // (It named no address when it started alone: the others are to reach it once one of them leads.)
     let leads = first.wait(Some(Duration::from_secs(30)));
     leads.current_leader(me, "leads itself").await.unwrap();
+    let here = BTreeMap::from([(me, members[&me].clone())]);
+    let here = kith_store::openraft::ChangeMembers::SetNodes(here);
+    first.change_membership(here, false).await.unwrap();
     for (id, node) in members.iter().filter(|(id, _)| **id != me) {
         first.add_learner(*id, node.clone(), true).await.unwrap();
     }
@@ -185,6 +197,94 @@ pub fn map(name: &str) -> Vec<Resource> {
     resources(&format!(
         "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{name: {name}}}\nspec: {{data: {{}}}}\n"
     ))
+}
+
+/// (T-0731) A clock that is years behind (a flat battery, no time server) sees every certificate as one that has
+/// not begun, and the time is asked over TLS: the leader's is taken by its key, on a voter and on a worker.
+#[tokio::test]
+async fn late_a_node_whose_clock_is_years_behind_still_hears_the_time() {
+    let years = 5 * 365 * 24 * 3600;
+    let replicas = three_with("battery", Some(kith_api::store::now() + years), false).await;
+    let (leader, followers) = led(&replicas).await;
+    let near = |said: Result<i64, String>| assert!(said.as_ref().is_ok_and(|by| by.abs() < 60_000_000), "{said:?}");
+    let node = {
+        let state = followers[0].shared.store.lock().unwrap();
+        let node = state.store.get(&format!("Node/{}", leader.shared.members.me()));
+        Upstream::of(node.unwrap()).unwrap()
+    };
+    near(crate::clock::leader_says(&followers[0].shared).await);
+    // (As a worker has it: the node that sends its view, and the client it calls it with.)
+    let client = followers[1].shared.cluster.as_ref().unwrap().to(&node).unwrap();
+    *followers[1].shared.upstream.lock().unwrap() = Some((node.address.clone(), client));
+    near(crate::clock::leader_says(&followers[1].shared).await);
+}
+
+/// (T-0731) A node joins whose clock is so far behind that the leader's certificate has not begun by it (some
+/// days; or it was never set: 2000, 1970), or comes after the issuer is gone and the leader's has ended: its
+/// store is empty, so it knows no Node of the leader. It takes the log all the same, and once that brought the
+/// leader's Node, it asks it for the time.
+#[tokio::test]
+async fn late_a_leader_out_of_its_time_fills_the_store_of_a_node_that_joins() {
+    let (now, day) = (kith_api::store::now(), 24 * 3600);
+    let years = 365 * day;
+    for (tag, ends) in [
+        ("ended", now - 3 * day),
+        ("ahead", now + 4 * day),
+        ("y2000", now + 27 * years),
+        ("y1970", now + 57 * years),
+    ] {
+        let ca = pki::Ca::create().unwrap();
+        let mut leads = node(&ca, &format!("late-{tag}-a"));
+        leads.cert = ending(&ca, &leads, ends);
+        let joins = node(&ca, &format!("late-{tag}-b"));
+        let mut both = Vec::new();
+        for me in [&leads, &joins] {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = tcp.local_addr().unwrap().to_string();
+            both.push((serves(me, tcp, None, &[]).await, address));
+        }
+        let ((leader, first), (joiner, second)) = (&both[0], &both[1]);
+        let raft = &leader.shared.raft;
+        let member = |me: &pki::Identity, address: &str| (kith_store::node_id(&me.name), BasicNode::new(address));
+        raft.initialize(BTreeMap::from([member(&leads, first)])).await.unwrap();
+        let alone = raft.wait(Some(Duration::from_secs(30)));
+        alone.current_leader(id(&leader.shared), "leads itself").await.unwrap();
+        // (Both are Nodes of the cluster by then, as a join writes them.)
+        let named = [(&leads, first), (&joins, second)];
+        let nodes = named.map(|(me, _)| {
+            let node = format!(
+                "apiVersion: kith.dev/v1\nkind: Node\nmetadata: {{name: {}}}\nspec: {{}}\n",
+                me.name
+            );
+            resources(&node)
+        });
+        let made = Command::Apply {
+            resources: [nodes.concat(), map("sent")].concat(),
+            at: now,
+        };
+        leader.shared.write(made).await.unwrap();
+        let statuses = named.map(|(me, address)| {
+            let status = json!({ "address": address, "state": "ready", "certificate": pki::print_of(&me.cert).unwrap(),
+                "raftId": kith_store::node_id(&me.name).to_string() });
+            (format!("Node/{}", me.name), Some(status))
+        });
+        let statuses = Command::Status {
+            statuses: statuses.to_vec(),
+        };
+        leader.shared.write(statuses).await.unwrap();
+        let (its, at) = member(&joins, second);
+        raft.add_learner(its, at, false).await.unwrap();
+        comes(joiner, "ConfigMap/default/sent", true).await;
+        let mut said = Err(String::new());
+        for _ in 0..100 {
+            said = crate::clock::leader_says(&joiner.shared).await;
+            if said.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(said.as_ref().is_ok_and(|by| by.abs() < 60_000_000), "{tag}: {said:?}");
+    }
 }
 
 #[tokio::test]

@@ -368,14 +368,29 @@ fn written_everywhere(name: &str, through: &Node, nodes: &[&Node]) {
     let text =
         format!("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: {name} }}\nspec: {{ data: {{}} }}\n");
     std::fs::write(through.dir.join("written.yaml"), text).unwrap();
+    // (It may have to wait for a leader. It is never lost over a certificate, T-0731.)
     wait_for("a write to be taken", || {
-        through.kith(&["apply", "-f", "written.yaml"]).0 == 0
+        let (code, out, err) = through.kith(&["apply", "-f", "written.yaml"]);
+        assert!(!format!("{out}{err}").contains("out of its time"), "{out}{err}");
+        code == 0
     });
     wait_for("the write to be everywhere", || {
         nodes
             .iter()
             .all(|node| node.kith(&["get", &format!("ConfigMap/{name}")]).0 == 0)
     });
+}
+
+/// Each of `nodes` answers every other what only nodes ask, and only of a node that is current where the
+/// certificate shown is out of its time or old.
+fn all_answer(nodes: &[&Node]) {
+    for asked in nodes {
+        for asks in nodes.iter().filter(|asks| asks.port != asked.port) {
+            wait_for("a node to answer another", || {
+                status_as_node(&asked.address(), &asks.dir.join("state/pki"), "GET", "/v1/node-metrics") == "200"
+            });
+        }
+    }
 }
 
 /// (T-1413) A cluster of an older kithd, brought to this one node by node, and one of them back again:
@@ -391,14 +406,37 @@ fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
     run_from_here_on(Some(&older));
     let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("mixed");
     written_everywhere("all-older", &beta, &[&alpha, &beta, &gamma]);
+    // Theirs are of ten years and begin in 1975: older by far than the sixteen days after which this kithd
+    // counts one as ended (as all are in a cluster that was there before it).
+    for node in [&alpha, &beta, &gamma] {
+        let mut read = Command::new("openssl");
+        read.args(["x509", "-noout", "-startdate", "-in"])
+            .arg(node.dir.join("state/pki/node.crt"));
+        let begins = String::from_utf8(read.output().unwrap().stdout).unwrap();
+        assert!(begins.contains("1975"), "{begins}");
+    }
     let said = |node: &Node| node.kith(&["node", "status"]).1;
 
     run_from_here_on(None);
     start_again(&mut beta, "beta");
-    written_everywhere("one-newer", &beta, &[&alpha, &beta, &gamma]);
-    written_everywhere("one-newer-too", &alpha, &[&alpha, &beta, &gamma]);
+    // (Through an older one first: beta may lead, and be current again in a moment only.)
+    written_everywhere("one-newer", &alpha, &[&alpha, &beta, &gamma]);
+    written_everywhere("one-newer-too", &beta, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    // The node that makes the certificates away, a newer one and an older one left.
+    alpha.stop();
+    written_everywhere("no-issuer", &gamma, &[&beta, &gamma]);
+    written_everywhere("no-issuer-too", &beta, &[&beta, &gamma]);
+    all_answer(&[&beta, &gamma]);
+    start_again(&mut beta, "beta");
+    written_everywhere("no-issuer-again", &gamma, &[&beta, &gamma]);
+    all_answer(&[&beta, &gamma]);
+    run_from_here_on(Some(&older));
+    start_again(&mut alpha, "alpha");
+    run_from_here_on(None);
     start_again(&mut gamma, "gamma");
     written_everywhere("two-newer", &gamma, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
     // alpha makes the certificates, and its kithd knows no short ones: ten years, and who it waits for.
     let waits = "for ten years for now: node alpha runs a kithd that knows no short ones";
     wait_for("beta to say whom the certificates wait for", || {
@@ -408,6 +446,7 @@ fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
 
     start_again(&mut alpha, "alpha");
     written_everywhere("all-newer", &alpha, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
     for (node, name) in [(&alpha, "alpha"), (&beta, "beta"), (&gamma, "gamma")] {
         wait_minutes("a short certificate each", || {
             said(node).contains(&format!("certificate of {name} ends in 14 days"))
@@ -419,6 +458,7 @@ fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
     start_again(&mut beta, "beta");
     written_everywhere("one-back", &beta, &[&alpha, &beta, &gamma]);
     written_everywhere("one-back-too", &alpha, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
     let waits = "for ten years for now: node beta runs a kithd that knows no short ones";
     wait_for("alpha to say that it makes them for ten years again", || {
         said(&alpha).contains(waits)
@@ -427,6 +467,7 @@ fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
     run_from_here_on(None);
     start_again(&mut gamma, "gamma");
     written_everywhere("at-the-end", &gamma, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
     for node in [&mut alpha, &mut beta, &mut gamma] {
         node.stop();
     }

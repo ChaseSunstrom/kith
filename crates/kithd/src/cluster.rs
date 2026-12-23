@@ -221,8 +221,9 @@ pub struct Peer {
 pub struct Connection {
     stream: TlsStream<TcpStream>,
     guest: Option<(Slot, Pin<Box<tokio::time::Sleep>>)>,
-    /// A node's: when the certificate it began with ends. It calls again, with its next one, or as one that
-    /// is out of its time ([`late`]): held open, a connection would outlast it.
+    /// A node's: when the certificate it began with ends, or is as old as one may be; [`LATE_LINK`] where it
+    /// was so from the start. It calls again, with its next one, or as one that is out of its time
+    /// ([`late`]): held open, a connection (a stream on it) would outlast it.
     until: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -383,7 +384,7 @@ impl Pools {
 /// and authorization still take place at the request as on every other connection.
 fn matches_member(ip: Ipv6Addr, subject: Option<&pki::Subject>) -> bool {
     let node = match subject {
-        Some(pki::Subject::Late(node)) => Some(&**node),
+        Some(pki::Subject::Late { node, .. }) => Some(&**node),
         subject => subject,
     };
     matches!(node, Some(pki::Subject::Node(name, ..)) if kith_mesh::node_address(ip, name) == ip)
@@ -485,7 +486,28 @@ pub fn listen_on(
     mesh: Option<Ipv6Addr>,
     people64: Option<Ipv6Addr>,
 ) -> std::io::Result<TlsListener> {
-    listen_pools(tcp, config, Pools::new(people64), mesh)
+    listen_pools(tcp, config, Pools::new(people64), mesh, LATE_LINK)
+}
+
+/// How long a connection lasts that began with a certificate out of its time: as one in its time may. Each
+/// request on it is asked about ([`late`]), but one that goes on (a stream) only when it begins, and the node
+/// asked may be cut off after that. (Not some hours: a volume's copy goes on for as long as it takes, and
+/// begins again from nothing.)
+const LATE_LINK: Duration = pki::NODE_LIFE;
+
+/// How long a connection may last that began at `now` with the certificate `cert` of `subject`: of nodes
+/// alone, and by the certificate.
+fn lasts(
+    subject: Option<&pki::Subject>,
+    cert: Option<&rustls::pki_types::CertificateDer<'_>>,
+    now: u64,
+    late: Duration,
+) -> Option<Duration> {
+    match subject? {
+        pki::Subject::Node(..) => pki::validity(cert?).map(|(from, to)| pki::counts_for(from, to, now)),
+        pki::Subject::Late { .. } => Some(late),
+        _ => None,
+    }
 }
 
 fn listen_pools(
@@ -493,6 +515,7 @@ fn listen_pools(
     config: Arc<rustls::ServerConfig>,
     pools: Pools,
     mesh: Option<Ipv6Addr>,
+    late: Duration,
 ) -> std::io::Result<TlsListener> {
     let local = tcp.local_addr()?;
     let filter = mesh.filter(|_| local.ip().is_unspecified());
@@ -530,15 +553,9 @@ fn listen_pools(
                     let guest = subject
                         .is_none()
                         .then(|| (slot, Box::pin(tokio::time::sleep(GUEST_TIME))));
-                    let ends = match &subject {
-                        Some(pki::Subject::Node(..)) => stream.get_ref().1.peer_certificates(),
-                        _ => None,
-                    };
-                    let ends = ends.and_then(|certs| pki::validity(certs.first()?));
-                    let until = ends.map(|(_, to)| {
-                        let left = to.saturating_sub(kith_api::store::now());
-                        Box::pin(tokio::time::sleep(Duration::from_secs(left)))
-                    });
+                    let cert = stream.get_ref().1.peer_certificates().and_then(|certs| certs.first());
+                    let until = lasts(subject.as_ref(), cert, kith_api::store::now(), late);
+                    let until = until.map(|left| Box::pin(tokio::time::sleep(left)));
                     let _ = tx
                         .send((Connection { stream, guest, until }, Peer { addr, subject }))
                         .await;
@@ -923,18 +940,54 @@ const LATE: [&str; 8] = [
 /// And what is asked by whoever has no certificate yet: a node that is out of its time is nobody there.
 const OPEN: [&str; 5] = ["/v1/ca", "/v1/join", "/v1/claim", "/v1/unlock", "/v1/forget"];
 
-const TOO_LATE: &str =
-    "this node's certificate is out of its time, and the node asked does not know the cluster's latest word on it";
+const TOO_LATE: &str = "this node's certificate is out of its time, and no Node stands here with its key";
+/// (Said with a 503, which every caller asks again; a 401 it takes for the end of it.)
+const NOT_NOW: &str = "this node's certificate is out of its time, and the node asked is not in contact with a \
+     majority just now, so it does not know the cluster's latest word on it: ask again";
+
+/// What this node's store says of the Node of a certificate that is out of its time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Here {
+    /// It stands, with the key of the certificate.
+    Stands,
+    /// This node may be too far behind to have heard of it ([`behind`]).
+    Unheard,
+    /// It is gone, or names another key.
+    Gone,
+}
+
+/// What a certificate that is out of its time comes to ([`takes_late`]).
+#[derive(Debug, PartialEq)]
+enum Taken {
+    /// It is the node it names, held to all that node's requests are.
+    Node,
+    /// It would be, were this node current.
+    NotNow,
+    Nobody,
+}
 
 /// The one place that says where a certificate out of its time counts: a node's ([`pki::Subject::Late`]),
-/// where this node's store has its Node with that very key (`stands`), for [`LATE`]; and for the rest of
-/// what nodes ask while this node is `current` by its own contact with a majority. Never anyone else's, and
-/// never where no certificate is asked for ([`OPEN`]). So a deleted node's is refused by whoever heard of the
-/// delete, and by whoever cannot hear of it once its days are over; and a cluster whose issuer is gone, or
-/// that was off for weeks, goes on.
-fn takes_late(subject: Option<&pki::Subject>, path: &str, stands: bool, current: impl FnOnce() -> bool) -> bool {
-    let node = matches!(subject, Some(pki::Subject::Late(node)) if matches!(**node, pki::Subject::Node(..)));
-    node && stands && !OPEN.contains(&path) && (LATE.contains(&path) || current())
+/// where its Node stands in this node's store (`here`), for [`LATE`]; and for the rest of what nodes ask
+/// while this node is `current` by its own contact with a majority. Never anyone else's, and never where no
+/// certificate is asked for ([`OPEN`]). One this node may not have heard of counts for [`CATCHING_UP`] alone,
+/// where the voters are asked about it as about one in its time ([`vouched`]).
+///
+/// So a deleted node's is refused by whoever heard of the delete; and by whoever cannot hear of it, once its
+/// days are over, for all but [`LATE`]. Not so where the deleted node still makes this one current: a voter,
+/// if this node and it are a majority of the voters this node knows, or the control node a worker has its
+/// view from. That lasts for as long as this node is cut off from the others: it cannot tell them from a
+/// cluster whose issuer is dead and whose survivors are these two, and that one has to go on.
+fn takes_late(subject: Option<&pki::Subject>, path: &str, here: Here, current: impl FnOnce() -> bool) -> Taken {
+    let node = matches!(subject, Some(pki::Subject::Late { node, .. }) if matches!(**node, pki::Subject::Node(..)));
+    if !node || OPEN.contains(&path) {
+        return Taken::Nobody;
+    }
+    match here {
+        Here::Stands if LATE.contains(&path) || current() => Taken::Node,
+        Here::Stands => Taken::NotNow,
+        Here::Unheard if CATCHING_UP.contains(&path) => Taken::Node,
+        Here::Unheard | Here::Gone => Taken::Nobody,
+    }
 }
 
 /// Whether the Node of the node certificate `subject` stands in `store` with the key it is for. (Unlike
@@ -947,10 +1000,33 @@ fn holds(store: &kith_api::store::Store, subject: &pki::Subject) -> bool {
     status.is_some_and(|status| status["raftId"].is_string() && status["certificate"] == *pki::key_print(key))
 }
 
-/// [`holds`], of a certificate shown in a handshake.
-pub fn known(shared: &Shared, cert: &rustls::pki_types::CertificateDer<'_>) -> bool {
+/// What this node's store says of `node`, whose certificate has `ended` or is only as old as an ended one: an
+/// ended one is held to the very key its Node names. (One that has years left is held to what it was before
+/// there were short ones, [`admitted`]: a Node from before the keys were written down names none.)
+fn here(shared: &Shared, node: &pki::Subject, ended: bool) -> Here {
+    let pki::Subject::Node(name, key, born) = node else {
+        return Here::Gone;
+    };
+    if !ended && admitted(shared, name, key) {
+        return Here::Stands;
+    }
+    let me = shared.cluster.as_ref().map_or("", |cluster| cluster.me.name.as_str());
+    // (Read before the store, as in `catching_up`.)
+    let applied = applied(shared);
     let state = shared.store.lock().expect("a handler panicked holding the store");
-    pki::subject_of(cert).is_some_and(|subject| holds(&state.store, &subject))
+    if holds(&state.store, node) {
+        Here::Stands
+    } else if behind(&state.store, me, applied, name, *born) {
+        Here::Unheard
+    } else {
+        Here::Gone
+    }
+}
+
+/// Whether the node certificate `cert`, shown in a handshake out of its time, is let through it: every
+/// request is asked about then ([`late`]).
+pub fn known(shared: &Shared, cert: &rustls::pki_types::CertificateDer<'_>) -> bool {
+    pki::subject_of(cert).is_some_and(|subject| here(shared, &subject, true) != Here::Gone)
 }
 
 /// Is this node's store the cluster's latest, by what this node found out itself: a majority of the voters
@@ -981,18 +1057,19 @@ async fn late(State(shared): State<Arc<Shared>>, mut request: Request, next: Nex
         .extensions()
         .get::<ConnectInfo<Peer>>()
         .map(|peer| peer.0.clone());
-    if let Some(Peer { addr, subject }) = peer
-        && let Some(pki::Subject::Late(node)) = &subject
+    if let Some(peer) = peer
+        && let Some(pki::Subject::Late { node, ended }) = &peer.subject
     {
-        let stands = holds(
-            &shared.store.lock().expect("a handler panicked holding the store").store,
-            node,
-        );
-        if takes_late(subject.as_ref(), request.uri().path(), stands, || {
-            current_itself(&shared)
-        }) {
-            let subject = Some((**node).clone());
-            request.extensions_mut().insert(ConnectInfo(Peer { addr, subject }));
+        let here = here(&shared, node, *ended);
+        let current = || current_itself(&shared);
+        match takes_late(peer.subject.as_ref(), request.uri().path(), here, current) {
+            Taken::Node => {
+                let subject = Some((**node).clone());
+                // (All else the connection says of itself goes along.)
+                request.extensions_mut().insert(ConnectInfo(Peer { subject, ..peer }));
+            }
+            Taken::NotNow => return refuse(StatusCode::SERVICE_UNAVAILABLE, NOT_NOW).into_response(),
+            Taken::Nobody => {}
         }
     }
     next.run(request).await
@@ -1078,7 +1155,7 @@ async fn members_only(
             };
             (status, EVICTED)
         }
-        Some(pki::Subject::Late(_)) => (StatusCode::UNAUTHORIZED, TOO_LATE),
+        Some(pki::Subject::Late { .. }) => (StatusCode::UNAUTHORIZED, TOO_LATE),
         Some(pki::Subject::User(..) | pki::Subject::Workload { .. }) => (
             StatusCode::FORBIDDEN,
             "this is for the cluster's nodes, not for an Identity",
@@ -4372,7 +4449,7 @@ spec: { role: session, subjects: [alice] }
             (id("carol"), BasicNode::new("127.0.0.1:1")),
         ]);
         shared.raft.initialize(members).await.unwrap();
-        let address = serving(shared.clone(), &gamma).await;
+        let address = serving_late(shared.clone(), &gamma).await;
         let send = |who: Identity, what: &'static str| {
             let address = address.clone();
             async move {
@@ -4408,6 +4485,17 @@ spec: { role: session, subjects: [alice] }
             assert_eq!(status, 200, "{said}");
         }
         assert_eq!(asked_now(), 2);
+
+        // The same of both once their certificates have ended: a leader that nobody is left to make a new one
+        // for has to be followed, and the voters' word on a deleted node is as good. Nothing else is its to ask.
+        let now = kith_api::store::now();
+        let ended = |who: &Identity| made(&ca, who, Some(50), now - 40 * 24 * 3600, pki::NODE_LIFE);
+        assert_eq!(send(ended(&d), "vote").await.0, 200);
+        let (status, said) = send(ended(&x), "vote").await;
+        assert!(status == 403 && said.contains(EVICTED), "{status} {said}");
+        assert_eq!(asked_now(), 2, "asked again of the same node and key");
+        let (status, said) = send(ended(&d), "stands").await;
+        assert!(status == 401 && said.contains(TOO_LATE), "{status} {said}");
 
         // "Not yet", no such route, and no answer are no word: refused.
         let (status, said) = send(born("n"), "append").await;
@@ -4665,6 +4753,145 @@ spec: { role: session, subjects: [alice] }
         }
     }
 
+    /// [`serving`], where every node's certificate that is out of its time gets through the handshake: what is
+    /// asked of each request ([`late`]) is all there is.
+    async fn serving_late(shared: Arc<Shared>, me: &Identity) -> String {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let anyone: pki::Revoked = Arc::new(|_| true);
+        let config = pki::served_late(&me.ca, pki::Live::new(me).unwrap(), None, Some(anyone)).unwrap();
+        let app = node_router(shared).into_make_service_with_connect_info::<Peer>();
+        let listener = listen(tcp, config).unwrap();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        address
+    }
+
+    /// `me` with a certificate `ca` made at `at`, to last `life`.
+    fn made(ca: &pki::Ca, me: &Identity, born: Option<u64>, at: u64, life: Duration) -> Identity {
+        use rustls::pki_types::pem::PemObject;
+        let der = rustls::pki_types::CertificateDer::from_pem_slice(me.cert.as_bytes()).unwrap();
+        let Some(pki::Subject::Node(name, key, _)) = pki::subject_of(&der) else {
+            panic!("a node's certificate");
+        };
+        Identity {
+            cert: ca.renew_node(&name, born, &key, at, life).unwrap(),
+            ..me.clone()
+        }
+    }
+
+    /// (T-0731) A certificate that ends in years and was made three weeks ago is worth what an ended one is: a
+    /// node that cannot know whether its node was deleted answers it only what brings nodes back together. An
+    /// ended one is held to the very key its Node names. And a worker with a view is current by that alone.
+    #[tokio::test]
+    async fn late_an_old_one_counts_as_ended_and_an_ended_one_needs_its_key() {
+        let ca = pki::Ca::create().unwrap();
+        let [me, b, unnamed, other] = ["late-a", "late-b", "late-n", "late-o"].map(|name| node(&ca, name));
+        let print = |who: &Identity| Some(pki::print_of(&who.cert).unwrap());
+        let nodes = [
+            at("late-a", "", print(&me)),
+            at("late-b", "", print(&b)),
+            at("late-n", "", None),
+            at("late-o", "", print(&b)),
+        ];
+        let shared = shared_with("late-old", me.clone(), &nodes).await;
+        let address = serving_late(shared.clone(), &me).await;
+        let ask = async |who: &Identity, path: &str| {
+            let (status, said) = call_as(who, |client| client.get(format!("https://{address}{path}"))).await;
+            let why = [(401, TOO_LATE), (503, NOT_NOW)].map(|(no, why)| status == no && said.contains(why));
+            assert!(status == 200 || why.contains(&true), "{path}: {status} {said}");
+            status
+        };
+        let (now, day) = (kith_api::store::now(), 24 * 3600);
+        let old = |who: &Identity| made(&ca, who, None, now - 20 * day, pki::FIRST_LIFE);
+        let ended = |who: &Identity| made(&ca, who, None, now - 20 * day, pki::NODE_LIFE);
+        let (clock, metrics) = ("/v1/clock", "/v1/node-metrics");
+        assert!(!current_itself(&shared));
+        assert_eq!(
+            (ask(&b, clock).await, ask(&b, metrics).await),
+            (200, 200),
+            "in its time"
+        );
+        assert_eq!((ask(&old(&b), clock).await, ask(&old(&b), metrics).await), (200, 503));
+        assert_eq!(
+            (ask(&ended(&b), clock).await, ask(&ended(&b), metrics).await),
+            (200, 503)
+        );
+        // A Node that names no key: as before for one that has years left, not for an ended one.
+        assert_eq!(
+            (ask(&old(&unnamed), clock).await, ask(&ended(&unnamed), clock).await),
+            (200, 401)
+        );
+        // One that names another key.
+        assert_eq!(
+            (ask(&ended(&other), clock).await, ask(&old(&other), clock).await),
+            (401, 401)
+        );
+
+        // A worker: once the control node it has its view from sent a line of it, and until it is silent.
+        shared.view.send_replace(Some(1));
+        assert_eq!(ask(&ended(&b), metrics).await, 503, "no line of a view was sent");
+        let heard = |ago| *shared.view_heard.lock().unwrap() = Some(std::time::Instant::now() - ago);
+        heard(Duration::ZERO);
+        assert_eq!(ask(&ended(&b), metrics).await, 200);
+        heard(Duration::from_secs(60));
+        assert_eq!(ask(&ended(&b), metrics).await, 503, "its view is a minute old");
+    }
+
+    /// (T-0731) A connection ends with the certificate it began with, a stream on it too: the node calls again
+    /// with its next one. One that began out of its time ends after as many days ([`LATE_LINK`]; some seconds here).
+    #[tokio::test]
+    async fn late_a_stream_ends_with_the_certificate_and_a_late_one_after_as_long() {
+        use futures_util::StreamExt;
+        let ca = pki::Ca::create().unwrap();
+        let (me, b) = (node(&ca, "link-a"), node(&ca, "link-b"));
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", tcp.local_addr().unwrap());
+        let anyone: pki::Revoked = Arc::new(|_| true);
+        let config = pki::served_late(&me.ca, pki::Live::new(&me).unwrap(), None, Some(anyone)).unwrap();
+        let link = Duration::from_secs(4);
+        let listener = listen_pools(tcp, config, Pools::new(None), None, link).unwrap();
+        // (A word at once, and then no end.)
+        let word =
+            || futures_util::stream::iter([Ok::<_, std::io::Error>("on")]).chain(futures_util::stream::pending());
+        let app = Router::new().route("/", get(move || async move { axum::body::Body::from_stream(word()) }));
+        let app = app.into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+
+        let now = kith_api::store::now();
+        let day = 24 * 3600;
+        let lasting = [
+            ("in its time", made(&ca, &b, None, now, pki::NODE_LIFE), false),
+            // Ten years, and as old as one may be in a few seconds.
+            (
+                "of an age",
+                made(&ca, &b, None, now + 3600 + 5 - 16 * day, pki::FIRST_LIFE),
+                true,
+            ),
+            (
+                "ends in seconds",
+                made(&ca, &b, None, now, Duration::from_secs(5)),
+                true,
+            ),
+            ("ended", made(&ca, &b, None, now - 20 * day, pki::NODE_LIFE), true),
+            (
+                "of ten years, old",
+                made(&ca, &b, None, now - 20 * day, pki::FIRST_LIFE),
+                true,
+            ),
+        ];
+        let streams = lasting.iter().map(|(what, who, ends)| {
+            let client = client_for(&who.ca, Some(pki::Live::new(who).unwrap()), None).unwrap();
+            let sent = client.get(&url).send();
+            async move {
+                let mut body = sent.await.unwrap().bytes_stream();
+                assert_eq!(body.next().await.unwrap().unwrap(), "on", "{what}");
+                let over = tokio::time::timeout(Duration::from_secs(12), body.next()).await;
+                assert_eq!(matches!(over, Ok(None | Some(Err(_)))), *ends, "{what}");
+            }
+        });
+        futures_util::future::join_all(streams).await;
+    }
+
     /// (T-0731) Every kind of caller against every kind of route: a certificate out of its time counts only for
     /// a node whose Node stands here with its key, never where none is asked for, and beyond what brings
     /// nodes back together only while this node is current.
@@ -4678,7 +4905,12 @@ spec: { role: session, subjects: [alice] }
             name: "web".into(),
             node: "b".into(),
         };
-        let late = |subject: &pki::Subject| Some(pki::Subject::Late(Box::new(subject.clone())));
+        let late = |subject: &pki::Subject| {
+            Some(pki::Subject::Late {
+                node: Box::new(subject.clone()),
+                ended: true,
+            })
+        };
         let callers = [
             ("a node, late", late(&node), true),
             ("a node, in time", Some(node.clone()), false),
@@ -4715,10 +4947,19 @@ spec: { role: session, subjects: [alice] }
         ];
         for (who, subject, may) in &callers {
             for (path, back) in routes {
-                for (stands, current) in [(false, false), (false, true), (true, false), (true, true)] {
-                    let wanted = *may && stands && back.is_some_and(|back| back || current);
-                    let got = takes_late(subject.as_ref(), path, stands, || current);
-                    assert_eq!(got, wanted, "{who} asks {path}, stands: {stands}, current: {current}");
+                for current in [false, true] {
+                    for here in [Here::Stands, Here::Unheard, Here::Gone] {
+                        // (What a leader sends a store that is behind, and no more.)
+                        let sent = ["/v1/raft/append", "/v1/raft/vote", "/v1/raft/snapshot"].contains(&path);
+                        let wanted = match (*may, here, back) {
+                            (true, Here::Stands, Some(back)) if back || current => Taken::Node,
+                            (true, Here::Stands, Some(_)) => Taken::NotNow,
+                            (true, Here::Unheard, _) if sent => Taken::Node,
+                            _ => Taken::Nobody,
+                        };
+                        let got = takes_late(subject.as_ref(), path, here, || current);
+                        assert_eq!(got, wanted, "{who} asks {path}, {here:?}, current: {current}");
+                    }
                 }
             }
         }
@@ -5515,7 +5756,7 @@ mod tests {
         let pools = Pools::new(Some(people));
         let _full = pools.others.room.clone().try_acquire_many_owned(GUESTS as u32).unwrap();
         let line = pools.others.line.clone();
-        let _listener = listen_pools(tcp, pki::server_config(&me).unwrap(), pools, None).unwrap();
+        let _listener = listen_pools(tcp, pki::server_config(&me).unwrap(), pools, None, LATE_LINK).unwrap();
         // Three of the others, behind a full pool: each is picked up (a seat in the line) and
         // waits for its slot, neither hung up on nor holding the loop.
         let mut strangers = Vec::new();

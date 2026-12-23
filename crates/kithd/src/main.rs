@@ -1719,7 +1719,8 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             let knows = Arc::downgrade(&shared);
             let revoked: pki::Revoked =
                 Arc::new(move |cert| knows.upgrade().is_some_and(|shared| cluster::revoked(&shared, cert)));
-            // (And a node's that is out of its time is let in only where its Node stands with that key.)
+            // (And a node's that is out of its time is let in only where its Node stands with that key, or this
+            // node may not have heard of it.)
             let knows = Arc::downgrade(&shared);
             let stands: pki::Revoked =
                 Arc::new(move |cert| knows.upgrade().is_some_and(|shared| cluster::known(&shared, cert)));

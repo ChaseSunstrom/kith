@@ -250,7 +250,7 @@ impl Certificate {
                 let state = shared.store.lock().expect("a handler panicked holding the store");
                 crate::workload_identity::stands(&state.store, identity, namespace, name, node).is_ok()
             }
-            pki::Subject::Late(_) => false,
+            pki::Subject::Late { .. } => false,
         }
     }
 }
@@ -412,7 +412,7 @@ pub fn who(
             node,
         }) => (identity, Err((namespace, name, node))),
         // (A node's that is out of its time says no more of who asks than none.)
-        None | Some(pki::Subject::Late(_)) => {
+        None | Some(pki::Subject::Late { .. }) => {
             let why = "a certificate from this cluster's CA is needed, one that has not ended".to_string();
             if shared.audit.stranger() {
                 shared

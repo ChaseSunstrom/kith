@@ -4557,7 +4557,7 @@ fn print_rows(header: &[&str], rows: &[Vec<String>]) {
 /// The nodes' certificates as `kith node status` says them: a line for each, and what is wrong with them.
 fn certificates_said(said: &serde_json::Value) -> (Vec<String>, Vec<String>) {
     let ends = |left: i64| {
-        let (days, hours) = (left.abs() / 86_400, left.abs() / 3600);
+        let (days, hours) = (left.unsigned_abs() / 86_400, left.unsigned_abs() / 3600);
         let long = if days >= 2 {
             format!("{days} days")
         } else {

@@ -65,7 +65,8 @@ pub const FIRST_LIFE: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 /// the short one. (So long can the node that makes them be gone before people's clients turn away; and Apple's
 /// refuse one of more than 825 days, of a private CA too.)
 pub const SERVES_LIFE: Duration = Duration::from_secs(398 * 24 * 3600);
-/// With more life left than this, a certificate is one of ten years (a clock may be a day off).
+/// With more life left than this, a certificate is one of ten years (a clock may be a day off). And no node's
+/// counts as in its time that began longer ago, whatever its end says ([`shown_at`]).
 const NODE_LIFE_MOST: u64 = NODE_LIFE.as_secs() + 24 * 3600;
 /// A P-256 public key's SubjectPublicKeyInfo (DER) up to its point, as `KeyPair::generate`
 /// makes them: the one kind of key a node may send for a Workload's certificate.
@@ -294,7 +295,11 @@ impl Ca {
         let mut names = vec![format!("{name}{NODE_SUFFIX}"), ANY_NODE.into()];
         names.extend(born.map(|born| format!("{born}{BORN_SUFFIX}")));
         let both = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-        let params = self.params(name, names, both)?;
+        let mut params = self.params(name, names, both)?;
+        // (It says when it was made, as every other does: its age is what ends it, [`shown_at`]. A day early:
+        // the clock of who is shown it may be some hours behind.)
+        let begins = kith_api::store::now().saturating_sub(24 * 3600);
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(begins);
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(key, &issuer))?.pem())
     }
@@ -462,7 +467,8 @@ impl Ca {
         let mut names = vec![format!("{name}{NODE_SUFFIX}"), ANY_NODE.into()];
         names.extend(born.map(|born| format!("{born}{BORN_SUFFIX}")));
         let mut params = self.params(name, names, usages)?;
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        let begins = now.saturating_sub(early(life).as_secs());
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(begins);
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + life;
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(&NodeKey(point), &issuer))?.pem())
@@ -645,8 +651,8 @@ pub fn served(ca: &str, live: Arc<Live>, revoked: Option<Revoked>) -> Fallible<A
     served_late(ca, live, revoked, None)
 }
 
-/// [`served`], and a node's certificate outside its time is let in where `stands` says that the node's Node
-/// stands with that very key.
+/// [`served`], and a node's certificate outside its time is let in where `stands` says so: that the node's Node
+/// stands with that very key, or may not have been heard of yet (`cluster::known`).
 pub fn served_late(
     ca: &str,
     live: Arc<Live>,
@@ -673,8 +679,8 @@ pub fn served_late(
 
 /// The CA's own check of a client certificate, and then the node's: nothing the CA signed is
 /// let in once `Revoked` says it is not good.
-/// A node's outside its time is let in where the third says that its Node stands here with that very key,
-/// as [`Subject::Late`]; no one else's is.
+/// A node's outside its time is let in where the third says so ([`served_late`]), as [`Subject::Late`]; no one
+/// else's is.
 struct Refusing(Arc<dyn ClientCertVerifier>, Option<Revoked>, Option<Revoked>);
 
 impl std::fmt::Debug for Refusing {
@@ -818,11 +824,25 @@ impl Live {
     }
 }
 
+impl Live {
+    /// Of the two it has, what it shows at `now` to whoever calls: one in its time over one that is not, and
+    /// then the one that ends last (where the cluster makes them for ten years for now, that one).
+    pub fn answers(&self, now: u64) -> Arc<CertifiedKey> {
+        let current = self.current();
+        let good = |shown: &Arc<CertifiedKey>| {
+            let (from, to) = validity(shown.cert.first()?)?;
+            Some((from <= now && now < to, to))
+        };
+        match self.serves() {
+            Some(serves) if good(&serves) > good(&current) => serves,
+            _ => current,
+        }
+    }
+}
+
 impl ResolvesServerCert for Live {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // (Of the two the one that ends last: where the cluster makes them for ten years for now, that one.)
-        let ends = |shown: &Arc<CertifiedKey>| validity(shown.cert.first()?).map(|(_, to)| to);
-        self.serves().into_iter().chain([self.current()]).max_by_key(ends)
+        Some(self.answers(kith_api::store::now()))
     }
 }
 
@@ -914,6 +934,19 @@ pub fn validity(cert: &[u8]) -> Option<(u64, u64)> {
 pub fn renewal_due(from: u64, to: u64, now: u64) -> bool {
     let life = to.saturating_sub(from).min(NODE_LIFE.as_secs());
     long(to, now) || to.saturating_sub(now) * 3 < life * 2
+}
+
+/// How long before it is made a certificate that is to last `life` begins: an hour, as the clock of who is shown
+/// it may be behind the signer's (a taken leader can part two nodes' clocks by some seconds a day); and at most
+/// a tenth of its life, so that a short one is not due as soon as it is made.
+pub fn early(life: Duration) -> Duration {
+    Duration::from_secs(3600).min(life / 10)
+}
+
+/// How long a node may be taken for itself by one shown at `now` that is good from `from` to `to`
+/// ([`shown_at`]).
+pub fn counts_for(from: u64, to: u64, now: u64) -> Duration {
+    Duration::from_secs(to.min(from.saturating_add(NODE_LIFE_MOST)).saturating_sub(now))
 }
 
 /// Whether a certificate that ends at `to` has more life left at `now` than one made today is given.
@@ -1163,9 +1196,10 @@ impl ServerCertVerifier for Maker {
 /// Whose a verified client certificate is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subject {
-    /// A node (a `Node`) whose certificate has ended, or has not begun, by this node's clock. It is
-    /// nobody but where `cluster::late` takes it for the node it names.
-    Late(Box<Subject>),
+    /// A node (a `Node`) whose certificate has ended, or has not begun, by this node's clock (`ended`), or
+    /// began longer ago than one made today lasts, though it ends in years. It is nobody but where
+    /// `cluster::late` takes it for the node it names.
+    Late { node: Box<Subject>, ended: bool },
     /// A node, the public key (DER) the certificate is for, and the index of the store by
     /// which its Node was there, if the certificate says: it stands for the node only
     /// while that node's Node names the same key (`cluster::admitted`).
@@ -1187,9 +1221,16 @@ pub enum Subject {
 /// Whose the verified certificate `cert` is as it is shown at `now` (seconds since 1970).
 pub fn shown_at(cert: &CertificateDer<'_>, now: u64) -> Option<Subject> {
     let subject = subject_of(cert)?;
-    let late = validity(cert).is_some_and(|(from, to)| now < from || now > to);
+    let dates = validity(cert);
+    let ended = dates.is_some_and(|(from, to)| now < from || now > to);
+    // (One of ten years, of a join, from before the short ones or made while a node knew none: a copy of it
+    // is worth no more days than a short one's.)
+    let old = dates.is_some_and(|(from, _)| now.saturating_sub(from) > NODE_LIFE_MOST);
     Some(match &subject {
-        Subject::Node(..) if late => Subject::Late(Box::new(subject)),
+        Subject::Node(..) if ended || old => Subject::Late {
+            node: Box::new(subject),
+            ended,
+        },
         _ => subject,
     })
 }
@@ -1930,7 +1971,8 @@ mod tests {
                 clock == now,
                 "{clock}"
             );
-            let late = matches!(shown_at(&cert, clock), Some(Subject::Late(node)) if Some(&*node) == subject_of(&cert).as_ref());
+            let late = matches!(shown_at(&cert, clock), Some(Subject::Late { node, ended: true })
+                if Some(&*node) == subject_of(&cert).as_ref());
             assert_eq!(late, clock != now, "{clock}");
         }
         assert!(clients.verify_client_cert(&user, &[], at(now)).is_ok());

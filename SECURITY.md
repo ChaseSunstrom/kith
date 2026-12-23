@@ -1580,7 +1580,14 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     the node asked is current: a majority of the voters answered calls it made itself. A person's or
     a pod's is never taken after its end, nor is a node's for a join. A call to a node is
     held to the key its Node names, whatever the dates. So a cluster goes on without its CA node.
-    A connection ends with the certificate it began with.
+    A connection ends with the certificate it began with, and after fifteen days where that was out of its
+    time from the start.
+  - A node that is behind, and has not heard of the Node of such a certificate at all (it was away while the
+    other joined, or has just joined itself), takes Raft's messages from it and nothing else, and those only
+    if a voter it knows says that the node stands and none says it does not. One that has just joined knows no
+    voter to ask, and takes who sends it the store, as before.
+  - A certificate of more years counts as one that has ended once it is sixteen days old, whatever its end
+    says: one from before this, one of a join, one made while an older kithd ran, and a copy of any.
   - What a node shows whoever calls it is another certificate for the same key, a server's alone and good
     for 398 days, made anew each time the short one is: kubectl, a browser and `kith --server` know the CA
     and the dates and no Node. It opens nothing, no node takes it from a caller, and the node that holds
@@ -1591,13 +1598,20 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
     docs/guide/cluster.md ("When nobody makes certificates any more").
     What the days end is the certificate of a node that was deleted, with a node that is cut off and
     never hears of the delete. What stays: whoever copies a node's key has the node until it is
-    deleted, and renews as the node does; and a node cut off with a deleted *voter* it still knows counts
-    that voter towards its majority.
+    deleted, and renews as the node does. And **no number of days ends a deleted *voter*** with a node that is
+    cut off and still counts it: where the two are a majority of the voters that node knows (two of three),
+    the deleted one can lead it, writes what it likes into that node's store, and is taken for all a control
+    node may do there, for as long as the node is cut off from the others. If that node holds the CA key it
+    makes the deleted one's certificates too, the one of 398 days among them. A deleted control node has as
+    much of a worker that still has its view from it. The node cut off cannot tell this from a cluster that
+    lost its other nodes and has to go on. Connect it again, or switch it off.
+    A clock that is turned back takes an ended certificate for one in its time.
   - Short ones are made only once every Node's kithd has said, to the node that holds the CA key, that it knows
     them: one from before refuses an ended certificate from anyone. While one such kithd runs, those
     that are due are made for ten years again (so a taken node that denies it knows them holds the
-    others at ten years: `kith node status` names it). A copy of a ten-year certificate from before
-    stays good as long as its Node stands with that key.
+    others at ten years: `kith node status` names it; its own is short all the same, and theirs count for
+    sixteen days as any do). A write dated weeks ahead keeps the node with the CA key at ten years, and that
+    one alone; its status says so.
   - A node refuses at the TLS handshake, not only at each request, the certificate of a
     node whose Node is deleted or holds another key print, and the certificate of an
     Identity whose `publicKey` is another (the Identity was made again). This is

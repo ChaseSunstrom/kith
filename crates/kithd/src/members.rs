@@ -151,7 +151,13 @@ impl Members {
     pub(crate) fn said(&self, name: &str, theirs: &View, answered: bool) {
         let mut all = self.own();
         let own = all.entry(name.to_string()).or_default();
-        own.ends = Some(theirs.get(name).and_then(|seen| seen.ends));
+        // (Its word alone, and reckoned with: no later than some ten thousand years from now.)
+        own.ends = Some(
+            theirs
+                .get(name)
+                .and_then(|seen| seen.ends)
+                .map(|ends| ends.min(1 << 38)),
+        );
         if answered {
             own.answered = Some(Instant::now());
         }
