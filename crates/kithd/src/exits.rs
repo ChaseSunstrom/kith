@@ -97,6 +97,10 @@ fn spec(exit: &Resource) -> Option<ExitSpec> {
 /// that exit (here, or in the store) lists.
 pub fn admitted(store: &Store, resources: &[Resource]) -> Result<(), String> {
     for resource in resources {
+        // (A template that cannot be read may name any Exit.)
+        if ["Workload", "Job", "NodeWorkload"].contains(&resource.kind.as_str()) {
+            crate::controller::template_of(resource).map_err(|why| format!("{}: {why}", resource.key()))?;
+        }
         let Some(name) = named(resource) else { continue };
         let key = format!("Exit/{name}");
         let exit = resources

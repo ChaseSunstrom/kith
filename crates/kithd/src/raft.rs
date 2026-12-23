@@ -1357,6 +1357,7 @@ impl Shared {
             kith_store::fields::known(&state.store, applied)?;
             drop(state);
             kith_store::fields::by_name(applied)?;
+            applied.iter().try_for_each(kith_api::Resource::read_one_way)?;
         }
         if matches!(command, Command::Register { .. }) {
             return Err("a roaming registration needs the CA node's signature".into());

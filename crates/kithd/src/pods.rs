@@ -1294,7 +1294,12 @@ fn ports_of(resource: &kith_api::Resource) -> Vec<NodePort> {
 pub fn unshared(store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
     const KINDS: [&str; 3] = ["Workload", "Job", "NodeWorkload"];
     let asking = |r: &&kith_api::Resource| KINDS.contains(&r.kind.as_str());
-    let asked: Vec<_> = resources.iter().filter(asking).map(|r| (r, ports_of(r))).collect();
+    let mut asked = Vec::new();
+    for resource in resources.iter().filter(asking) {
+        // (A template that cannot be read may ask for any port, of a container or a machine.)
+        crate::controller::template_of(resource).map_err(|why| format!("{}: {why}", resource.key()))?;
+        asked.push((resource, ports_of(resource)));
+    }
     if asked.iter().all(|(_, ports)| ports.is_empty()) {
         return Ok(());
     }
@@ -1347,7 +1352,7 @@ fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
                 .into_iter()
                 .flat_map(|list| template[list].as_array().into_iter().flatten())
                 .flat_map(|container| container["ports"].as_array().into_iter().flatten())
-                .filter_map(|port| serde_json::from_value::<kith_api::kinds::Port>(port.clone()).ok())
+                .filter_map(|port| kith_yaml::from_value::<kith_api::kinds::Port>(port).ok())
                 .filter(|port| port.publish == Some(true))
                 .map(|port| (port.protocol == Some(kith_api::kinds::Protocol::Udp), port.port))
                 .collect();

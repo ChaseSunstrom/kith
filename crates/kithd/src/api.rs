@@ -287,24 +287,20 @@ fn beyond(store: &Store, resources: &[Resource]) -> Vec<Right> {
     let logins = resources
         .iter()
         .filter(|resource| ["Repository", "Source"].contains(&resource.kind.as_str()))
-        .filter_map(|resource| {
-            let named = resource.spec["credentials"].clone();
-            kith_yaml::from_value::<kith_api::kinds::RegistryCredentials>(&named).ok()
-        })
-        .map(|login| {
-            (
-                Verb::Get,
-                "Secret".to_string(),
-                Some(login.namespace),
-                Some(login.secret),
-            )
+        .map(|resource| resource.spec["credentials"].clone())
+        .filter(|named| !named.is_null())
+        .map(|named| {
+            // (One that cannot be read may name any Secret.)
+            let login = kith_yaml::from_value::<kith_api::kinds::RegistryCredentials>(&named).ok();
+            let (namespace, secret) = login.map(|login| (login.namespace, login.secret)).unzip();
+            (Verb::Get, "Secret".to_string(), namespace, secret)
         });
     made.chain(reached(&written)).chain(loose).chain(logins).collect()
 }
 
 /// Whether applying `resource` sets a container's seccomp unconfined, or names calls its filter
 /// allows: the same test the node's `unconfined` key is asked ([`crate::policy::needs`]). A
-/// CronJob's is the template of the Job it makes.
+/// CronJob's is the template of the Job it makes. A template that cannot be read may: it takes the right.
 fn unconfined(resource: &Resource) -> bool {
     let template = match resource.kind.as_str() {
         "CronJob" => kith_yaml::from_value::<CronJobSpec>(&resource.spec)
@@ -313,9 +309,9 @@ fn unconfined(resource: &Resource) -> bool {
         "Workload" | "Job" | "NodeWorkload" => crate::controller::template_of(resource)
             .ok()
             .map(|(template, _)| template),
-        _ => None,
+        _ => return false,
     };
-    template.is_some_and(|template| crate::policy::needs(&template, false, false).contains(&"unconfined"))
+    template.is_none_or(|template| crate::policy::needs(&template, false, false).contains(&"unconfined"))
 }
 
 /// What resources known by kind and namespace alone reach into besides themselves.
@@ -2839,7 +2835,11 @@ spec: {}
             serde_json::json!({ "selector": { "app": "a" }, "lan": { "name": lan },
             "ports": [{ "port": 80, "protocol": { "tcp": 1 } }] })
         };
+        let machine = serde_json::json!({ "template": { "vms": [{ "name": "m", "memory": "1Gi",
+            "ports": [{ "port": 2222, "guest": 22, "protocol": { "tcp": 1 } }] }] } });
         for (kind, odd) in [
+            ("Workload", machine.clone()),
+            ("NodeWorkload", machine),
             ("Service", service("not a label")),
             ("Node", serde_json::json!({ "trust": { "worker": null } })),
             ("Node", serde_json::json!({ "trust": { "worker": 1 } })),
@@ -2893,6 +2893,35 @@ spec: {}
             "metadata": { "name": "sent", "namespace": "default" },
             "spec": { "strategy": { "rolling": 1 }, "template": { "containers": [{ "name": "a", "image": "x" }] } } });
         let odd: Resource = serde_json::from_value(odd).unwrap();
+        // (And the two checks that read a template say so of one they cannot read, a machine's too.)
+        let ports = serde_json::json!([{ "port": 80, "protocol": { "tcp": 1 } }]);
+        for template in [
+            serde_json::json!({ "containers": [{ "name": "a", "image": "x", "ports": ports }] }),
+            serde_json::json!({ "vms": [{ "name": "m", "memory": "1Gi", "ports": ports }] }),
+        ] {
+            for kind in ["Workload", "Job", "NodeWorkload"] {
+                let mut odd = odd.clone();
+                odd.kind = kind.into();
+                odd.spec = serde_json::json!({ "template": template });
+                let batch = [odd];
+                assert!(
+                    crate::exits::admitted(&Store::default(), &batch).is_err(),
+                    "{kind} {template}"
+                );
+                assert!(
+                    crate::pods::unshared(&Store::default(), &batch).is_err(),
+                    "{kind} {template}"
+                );
+                let mut plain = batch;
+                for list in ["containers", "vms"] {
+                    if let Some(unit) = plain[0].spec["template"][list].get_mut(0) {
+                        unit["ports"][0]["protocol"] = "tcp".into();
+                    }
+                }
+                crate::exits::admitted(&Store::default(), &plain).unwrap();
+                crate::pods::unshared(&Store::default(), &plain).unwrap();
+            }
+        }
         let before = shared.raft.metrics().borrow().last_log_index;
         let command = Command::Apply {
             resources: vec![odd],

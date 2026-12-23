@@ -631,6 +631,28 @@ impl Resource {
         }
     }
 
+    /// Whether the spec reads in one way only (`kith_yaml::one_way`). What is asked of a resource before
+    /// it is in the log is asked of the spec as it was sent, by readers that differ: one compares a name,
+    /// another reads the whole type. The store's own reader takes more than they do and must go on so,
+    /// for the log may hold it. So a spec that they could take for different things is not put there:
+    /// this is asked by kithd of every new submission ([`Resource::submitted_by_node`]) and of every
+    /// entry before it is proposed, and never when one is applied. (Nor by the CLI: it may be older than
+    /// the cluster and hand back a field it does not know.)
+    pub fn read_one_way(&self) -> Result<(), String> {
+        let Some(info) = KINDS.iter().find(|info| info.kind == self.kind) else {
+            return Ok(());
+        };
+        // (Null is a spec left out: an empty one.)
+        let empty = Value::Object(Default::default());
+        let spec = if self.spec.is_null() { &empty } else { &self.spec };
+        let Err(e) = (info.spec)(Field::one_way(spec)) else {
+            return Ok(());
+        };
+        // (What cannot be read at all is said as `validated` says it.)
+        self.clone().validated()?;
+        Err(format!("{}/{}: spec: {}", self.kind, self.metadata.name, e.msg))
+    }
+
     /// A Service name, a Namespace name and a resource's namespace must each be one DNS
     /// label. Apply these rules to new submissions through the API, CLI, Releases, Sources
     /// and custom controllers. Keep replay compatible with older logs containing dotted
@@ -710,8 +732,10 @@ impl Resource {
     /// which asks it, and a local store enforces no policy; the CLI binaries (kith-remote's size is
     /// held to a budget) do not link the cidr parser for it.
     pub fn submitted_by_node(&self) -> Result<(), String> {
+        // (First: each rule here and in `submitted` reads the spec, and has nothing to say of one it cannot
+        // read. None gets that far.)
+        self.read_one_way()?;
         self.submitted()?;
-        // (A spec that cannot be read is `validated`'s to say, not this.)
         match self.kind.as_str() {
             "NetworkPolicy" => {
                 if let Ok(spec) = kith_yaml::from_value::<kinds::NetworkPolicySpec>(&self.spec) {

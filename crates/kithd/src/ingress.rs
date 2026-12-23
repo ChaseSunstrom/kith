@@ -440,7 +440,14 @@ pub fn lan_admitted(store: &Store, resources: &[Resource]) -> Result<(), String>
         .filter_map(|service| Some((service.key(), named(service)?)))
         .collect();
     for service in batch {
-        let (key, Some(name)) = (service.key(), named(service)) else {
+        let key = service.key();
+        // (Null is a spec left out. One that cannot be read may ask for any name.)
+        if !service.spec.is_null()
+            && let Err(e) = kith_yaml::from_value::<ServiceSpec>(&service.spec)
+        {
+            return Err(format!("Service {key}: spec: {e}"));
+        }
+        let Some(name) = named(service) else {
             continue;
         };
         if !kith_api::kinds::lan_label(&name) {

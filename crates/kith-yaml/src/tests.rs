@@ -429,6 +429,37 @@ fn a_field_is_read_apart_from_its_struct() {
     }
 }
 
+/// `from_json` takes what it ever took, and `one_way` refuses what of that another reader would not
+/// take, or would take for something else.
+#[test]
+fn what_reads_in_more_than_one_way_is_refused_by_one_way_alone() {
+    let sent = |mode: Json| json!({ "name": "a", "version": "v", "enabled": false, "mode": mode });
+    let plain: Typed = from_json(&sent(json!("rolling"))).unwrap();
+    one_way::<Typed>(&sent(json!("rolling"))).unwrap();
+    one_way::<Typed>(&sent(json!({ "custom": { "step": 2 } }))).unwrap();
+    for under in [json!(null), json!(5), json!(""), json!({ "a": [1] })] {
+        let odd = sent(json!({ "rolling": under }));
+        assert_eq!(from_json::<Typed>(&odd).unwrap(), plain, "{odd}");
+        let said = one_way::<Typed>(&odd).unwrap_err().msg;
+        assert!(said.starts_with("a name with a value under it"), "{odd}: {said}");
+    }
+    assert_eq!(from_json::<(u8, u8)>(&json!([1, 2, 3])).unwrap(), (1, 2));
+    assert_eq!(
+        one_way::<(u8, u8)>(&json!([1, 2, 3])).unwrap_err().msg,
+        "a list of 3 where 2 are read"
+    );
+    one_way::<(u8, u8)>(&json!([1, 2])).unwrap();
+    one_way::<Vec<u8>>(&json!([1, 2, 3])).unwrap();
+    // What neither reads is refused in the same words.
+    for bad in [json!(1), json!({ "custom": null }), json!({ "custom": { "step": -1 } })] {
+        let bad = sent(bad);
+        assert_eq!(
+            one_way::<Typed>(&bad).unwrap_err(),
+            from_json::<Typed>(&bad).unwrap_err()
+        );
+    }
+}
+
 /// A file taken apart at random is refused or read: it never panics (in kithd a panic
 /// ends kithd) and never takes long, whatever a client sends. 3,000 files from a fixed
 /// seed; the one that fails is printed.

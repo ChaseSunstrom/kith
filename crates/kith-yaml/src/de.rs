@@ -28,7 +28,8 @@ pub fn from_node<T: DeserializeOwned>(node: &Node) -> Result<T, Error> {
 ///
 /// Raft's log is read by this, so it must go on taking what it ever took. That is more than
 /// serde_json does: what is left of an array longer than its type is passed over, and so is a
-/// value under the name of a plain variant.
+/// value under the name of a plain variant (`{"tcp": 1}` is `tcp`). [`one_way`] says of a value
+/// whether it has any of that.
 pub fn from_json<T: DeserializeOwned>(json: &Json) -> Result<T, Error> {
     T::deserialize(De::Json(json, Rest::PassedOver))
 }
@@ -40,11 +41,20 @@ pub fn from_value<T: DeserializeOwned>(json: &Json) -> Result<T, Error> {
     T::deserialize(De::Json(json, Rest::Refused))
 }
 
+/// Whether `json` reads as a `T` in one way only: what [`from_json`] passes over is refused, and a
+/// plain variant is its name, a string. (`{"tcp": null}` is refused too, which serde_json takes for
+/// `tcp`: who compares the value with `"tcp"` would not see it.)
+pub fn one_way<T: DeserializeOwned>(json: &Json) -> Result<(), Error> {
+    Field::one_way(json).read::<T>().map(drop)
+}
+
 /// What becomes of the part of a JSON value that its type has no place for.
 #[derive(Clone, Copy, PartialEq)]
 enum Rest {
     PassedOver,
     Refused,
+    /// Refused, and so is a plain variant written as anything but its name.
+    OneWay,
 }
 
 /// One field of a struct, handed over unread: see [`Doc::apart`].
@@ -53,6 +63,13 @@ pub struct Field<'a>(De<'a>);
 impl<'a> From<Doc<'a>> for Field<'a> {
     fn from(doc: Doc<'a>) -> Self {
         Field(doc.de())
+    }
+}
+
+impl<'a> Field<'a> {
+    /// `json`, to be read as [`one_way`] does.
+    pub fn one_way(json: &'a Json) -> Self {
+        Field(De::Json(json, Rest::OneWay))
     }
 }
 
@@ -169,7 +186,7 @@ impl<'a> De<'a> {
     }
 
     fn refuses_rest(self) -> bool {
-        matches!(self, De::Json(_, Rest::Refused))
+        matches!(self, De::Json(_, Rest::Refused | Rest::OneWay))
     }
 
     fn is_null(self) -> bool {
@@ -333,12 +350,16 @@ impl Seq<'_> {
         }
     }
 
+    /// Why `whole`, a list its type read all but these items of, is refused.
     fn left_over(&self, whole: De) -> Error {
-        let all = match whole {
-            De::Json(Json::Array(items), _) => items.len(),
-            _ => self.len(),
-        };
-        de::Error::invalid_length(all, &"fewer elements in array")
+        match whole {
+            De::Json(Json::Array(items), Rest::OneWay) => {
+                let (all, read) = (items.len(), items.len() - self.len());
+                de::Error::custom(format!("a list of {all} where {read} are read"))
+            }
+            De::Json(Json::Array(items), _) => de::Error::invalid_length(items.len(), &"fewer elements in array"),
+            _ => de::Error::invalid_length(self.len(), &"fewer elements in array"),
+        }
     }
 }
 
@@ -493,6 +514,10 @@ impl<'de> de::VariantAccess<'de> for De<'_> {
 
     fn unit_variant(self) -> Result<(), Error> {
         // (serde_json reads the value as a `()`: `{"plain": 5}` is no way to say `plain`.)
+        if matches!(self, De::Json(_, Rest::OneWay)) {
+            let why = "a name with a value under it, where the name alone is said";
+            return Err(de::Error::custom(why));
+        }
         match self.refuses_rest() && !self.is_null() {
             true => Err(self.json_refuses(&"unit")),
             false => Ok(()),

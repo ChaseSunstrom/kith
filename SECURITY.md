@@ -754,8 +754,11 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   namespace, which a Role names by kind `Unconfined` or `*` with no namespaces (the local socket's
   admin has it; a Role over Workloads alone does not, and is refused with `may not apply
   Unconfined: no Role bound to it allows that`). A CronJob's Job template counts, and so does a
-  Release or Source that renders one. A Workload already stored keeps running; only its next apply
-  needs the right. Do not give them to someone you would not give a shell on
+  Release or Source that renders one. A spec that the checks and the store could read as two
+  things (`protocol: {tcp: 1}`, a list longer than its type) is refused before the log, whoever
+  sends it. Until every node is updated, a leader of an older kith can still log one, and then
+  the right may not have been asked (T-1851). A Workload already stored keeps running; only its
+  next apply needs the right. Do not give them to someone you would not give a shell on
   the node.
 
   **A node's owner can refuse them for that node, whatever the cluster says.** The
