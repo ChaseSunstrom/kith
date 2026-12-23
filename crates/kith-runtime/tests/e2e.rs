@@ -275,7 +275,7 @@ async fn image_tree_is_never_written() {
         match rt.create(id, &image, &unit, o, e) {
             Ok(made) => made.delete().map_err(|e| e.error).unwrap(),
             Err(e) => {
-                eprintln!("skipped {id}: {e}");
+                eprintln!("skipped: {id}: {e}");
                 continue;
             }
         }

@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -61,6 +62,9 @@ OLDER = "an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back"
 # rollout (T-1610), store format 4, so the oldest kithd an update is known to start from.
 UNRELEASED = "c89074def1385c48fac84ffc0d2dca3f1c89ed2b"
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "kith/older")
+BUILDING = "building-"
+# The modules of crates/kithd/tests/common, which have tests of their own.
+HELPERS = ("common::", "inside::")
 # What must run where this is asked for: a skip of it is a failure (the page a newcomer follows first).
 MUST = {"readme_first_run_is_what_happens"}
 
@@ -71,6 +75,8 @@ def skips(text):
     for line in text.splitlines():
         if head := re.fullmatch(r"---- (\S+) stdout ----", line):
             test = head[1]
+        elif said := re.match(r"SKIP ([a-z]\w+): (.+)", line):
+            found.append((said[1], said[2]))
         elif said := re.match(r"(?:::warning title=SKIP::SKIP \(not a pass\): |(?:\w+: )?skipped: )(.+)", line):
             if (test, said[1]) not in found:
                 found.append((test, said[1]))
@@ -84,6 +90,12 @@ def counts(text):
     namespace), or None: the program did not get to its end."""
     said = re.findall(r"^test result: \w+\. (\d+) passed; (\d+) failed;", text, re.M)
     return (int(said[-1][0]), int(said[-1][1])) if said else None
+
+
+def left_out(text):
+    """How many tests a test program in `text` was asked for and did not run: one that a test started
+    again, too. (Anywhere in a line: tests beside each other write into one another's lines.)"""
+    return sum(int(n) for n in re.findall(r"\b(\d+) ignored\b", text))
 
 
 def failures(text):
@@ -133,7 +145,12 @@ def older(rev):
     began = time.monotonic()
     print(f"e2e: building the kithd of {rev} ({commit[:8]}), once", flush=True)
     # (A folder of this process, renamed when whole: another run may build the same.)
-    work = f"{os.path.dirname(kept)}.{os.getpid()}"
+    os.makedirs(CACHE, exist_ok=True)
+    for name in os.listdir(CACHE):  # (Left by a run that was ended: none builds for six hours.)
+        left = os.path.join(CACHE, name)
+        if name.startswith(BUILDING) and time.time() - os.path.getmtime(left) > 6 * 3600:
+            shutil.rmtree(left, ignore_errors=True)
+    work = tempfile.mkdtemp(prefix=BUILDING, dir=CACHE)
     try:
         os.makedirs(f"{work}/src")
         tar = subprocess.run(["git", "archive", commit], cwd=ROOT, stdout=subprocess.PIPE, check=True).stdout
@@ -152,10 +169,10 @@ def older(rev):
     return kept, None
 
 
-def has(program, test):
-    """Whether the test program has a test called `test`."""
-    said = subprocess.run([program, "--list"], stdout=subprocess.PIPE, text=True, check=True).stdout
-    return f"{test}: test" in said.splitlines()
+def has(program, *asked):
+    """How many tests of the program the arguments `asked` name (a part of a name, or `--exact NAME`)."""
+    said = subprocess.run([program, "--list", *asked], stdout=subprocess.PIPE, text=True, check=True).stdout
+    return sum(line.endswith(": test") for line in said.splitlines())
 
 
 def run(name, program, folder, must, env, reasons):
@@ -164,6 +181,10 @@ def run(name, program, folder, must, env, reasons):
     _, _, before, args = TARGETS[name]
     args = args if "--test-threads" in args else ["--test-threads", str(THREADS), *args]
     ignored = ["--include-ignored"] if name in IGNORED else []
+    parts = [part for part in args if re.match("[a-z]", part)]
+    lost = [part for part in parts if not has(program, part)]
+    # (The tests of what the test files share say nothing of kith.)
+    helpers = 0 if parts or name in PLAIN else has(program, *HELPERS)
     log = os.path.join(ROOT, "target/e2e", f"{name}.txt")
     os.makedirs(os.path.dirname(log), exist_ok=True)
     began = time.monotonic()
@@ -183,10 +204,15 @@ def run(name, program, folder, must, env, reasons):
     for test, why in skipped:
         print(f"SKIPPED {name}: {test}: {why}")
     ran = counts(text) if name not in PLAIN else (int(code == 0), int(code != 0))
-    left_out = sorted({test for test, _ in skipped} & must)
-    for test in left_out:
-        print(f"{name}: {test} must run here, and was skipped")
-    good = code == 0 and ran is not None and ran[0] > 0 and not left_out
+    why = [f"{test} must run here, and was skipped" for test in sorted({test for test, _ in skipped} & must)]
+    why += [f"no test is called `{part}` any more" for part in lost]
+    if missed := left_out(text):
+        why.append(f"{missed} tests were asked for and not run (`ignored`)")
+    if ran is not None and ran[0] + ran[1] - helpers <= len({test for test, _ in skipped if not test.startswith(HELPERS)}):
+        why.append("nothing was tested")
+    good = code == 0 and ran is not None and not why
+    for said in why:
+        print(f"{name}: {said}")
     if ran is None:
         print(f"{name}: did not get to its end (exit {code}), {took:.0f} s")
     else:
@@ -223,6 +249,10 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     assert counts(again) == (4, 1) and counts("killed") is None
     assert failures("x\nfailures:\n\nwhy\nfailures:\n    a\n").strip().startswith("why")
     assert skips("skipped: said by a test run again\n") == [("?", "said by a test run again")]
+    assert skips("SKIP mesh_lan: no namespaces\n") == [("mesh_lan", "no namespaces")]
+    # A test that starts itself again, and the second run leaves it out: nine passed so, with nothing run.
+    inner = "test a ... ignored, set KITH_E2E=1\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured\n"
+    assert left_out(inner + text) == 1 and left_out(text) == 0
     print("e2e: the self-test passed")
 
 
@@ -242,7 +272,7 @@ def main():
     programs = built(names)
     print(f"e2e: built in {time.monotonic() - began:.0f} s", flush=True)
     env, reasons, must = {}, {}, MUST | ({OLDER} if asked.release else set())
-    if "cluster" in names and has(programs[TARGETS["cluster"][:2]][0], OLDER):
+    if "cluster" in names and has(programs[TARGETS["cluster"][:2]][0], "--exact", OLDER):
         kithd, why = older(asked.older)
         env, reasons = ({"KITH_OLDER_KITHD": kithd}, {}) if kithd else ({}, {OLDER: why})
     began = time.monotonic()
