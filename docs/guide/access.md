@@ -433,7 +433,8 @@ may ask for a container that is.
 To try it on a node, start its kithd again with the flag. On kith OS it goes where `--node-policy`
 does, and the machine starts again. **Turning the flag on or off restarts the node's containers** (on
 kith OS with the machine, elsewhere with kithd, as at any start of it there); what they keep in Volumes
-stays. The log says `two processes (--split): the serving part is confined`.
+stays. The log says `two processes (--split): the serving part is confined`. What this
+kithd cannot read, written for a newer one, is [not started again](cluster.md) until it can.
 
 **To go back**, start kithd without the flag, or with `--split=false` after it. The files of the
 state directory that were given to user 4100 are root's again; nothing else differs.
@@ -463,7 +464,8 @@ A node started with `--split` does not do these yet:
 | What | What you see |
 |---|---|
 | `--people`, `--mdns`, joining with `--roaming`, an encrypted Volume, a key or a copy kept for another node's Volume, a VM's disk, a second disk | kithd does not split, and says which it was |
-| exits, seats, VMs, a Workload's Identity, a Volume another node shares | the Workload says so |
+| exits, seats, a Workload's Identity, a Volume another node shares | the Workload says so |
+| VMs | the Node says `vms: false` in `status.policy`, and they go to other nodes; one that fits nowhere says so in `status.unschedulable` |
 | a Volume's files read or written by `kith`, `kith run`, netboot, encrypting a node that runs, adding a FIDO2 key | the command says so |
 | giving a Volume to other nodes, keeping copies of one | the Volume's `status.reason` says so |
 | backups of a Volume on the node | the Backup's `status.message` says so |
