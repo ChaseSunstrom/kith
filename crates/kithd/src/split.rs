@@ -580,6 +580,14 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
     }
     for name in by_fd::names(&top.dir).map_err(top.failed(""))? {
         let told = name.to_string_lossy();
+        // (What the last serving part says it ran under is not believed by a kithd that is root: with no record,
+        // what a policy may refuse is stopped, `controller::before`.)
+        if to.is_none()
+            && told.starts_with("policy.")
+            && by_fd::within(&top.dir, &name).and_then(std::fs::remove_file).is_ok()
+        {
+            continue;
+        }
         if serving_owns(&told) {
             give(&top, &top, &name, now, owners, &|within| {
                 told == "pki" && root_keeps(within)
@@ -1749,6 +1757,10 @@ mod tests {
         settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
         std::fs::write(dir.join("raft/log/2"), "new").unwrap();
         owners.own(&dir.join("raft/log/2"), SERVING_ID);
+        for name in ["policy.json", "published.json"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        owners.own(&dir.join("published.json"), SERVING_ID);
         // (As every start of kithd does, before it comes to this.)
         std::fs::set_permissions(&*dir, PermissionsExt::from_mode(0o700)).unwrap();
         settle_with(&dir, None, &owners).unwrap();
@@ -1756,6 +1768,8 @@ mod tests {
         assert!(owners.users.borrow().values().all(|owner| *owner == ROOT));
         assert_eq!((mode(&dir), mode(&dir.join("pki"))), (0o700, 0o700));
         assert_eq!(std::fs::read_to_string(dir.join("raft/log/2")).unwrap(), "new");
+        // The policy it says it ran under is its word alone, and goes.
+        assert!(!dir.join("policy.json").exists() && dir.join("published.json").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("pki/mesh.key")).unwrap(),
             "pki/mesh.key"

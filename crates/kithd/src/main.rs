@@ -660,7 +660,7 @@ fn serving(begun: split::Begun) -> ExitCode {
 }
 
 fn serve_apart(mut args: Args, told: &'static split::Told, begun: split::Begun) -> Result<(), String> {
-    policy::set(policy::read(args.node_policy.as_deref(), told.first)?);
+    policy::set(policy::read(args.node_policy.as_deref(), told.first)?.apart());
     policy::told_cut(told.cut);
     root_part::serving(begun.lanes)?;
     root_part::set_state(told.state.clone());

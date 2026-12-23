@@ -2534,6 +2534,32 @@ spec:
         assert_eq!(status["migrations"]["0"]["reason"], "boom", "{status}");
     }
 
+    /// A node of two processes says that it runs no VM: none is placed there, nor brought there by a drain.
+    #[test]
+    fn a_machine_goes_to_no_node_of_two_processes() {
+        let mut store = vm_web("{}");
+        let apart = json!({ "policy": crate::policy::Policy::default().apart().status() });
+        store.set_status("Node/b", Some(apart.clone())).unwrap();
+        assert_eq!(round(&mut store)["nodes"], json!({ "0": "a", "1": "a" }));
+        let mut a = store.get("Node/a").unwrap().clone();
+        drain_on(&mut a.spec);
+        store.apply(a).unwrap();
+        assert_eq!(
+            round(&mut store)["nodes"],
+            json!({ "0": "a", "1": "a" }),
+            "there is no other"
+        );
+        let mut nowhere = vm_web("{}");
+        for node in ["Node/a", "Node/b"] {
+            nowhere.set_status(node, Some(apart.clone())).unwrap();
+        }
+        let why = round(&mut nowhere)["unschedulable"]["0"].to_string();
+        assert!(why.contains("a node's own policy may refuse (vms"), "{why}");
+        let both = json!({ "policy": crate::policy::Policy::default().status() });
+        store.set_status("Node/b", Some(both)).unwrap();
+        assert_eq!(round(&mut store)["nodes"], json!({ "0": "b", "1": "b" }));
+    }
+
     /// `web`'s status after a round with the nodes `nodes` alone in it, each with room.
     fn round_of(store: &mut Store, nodes: &[&str]) -> Value {
         let there = |node: &str| {

@@ -4727,9 +4727,6 @@ async fn prepare(
         }
         Run::Exec(e) => {
             unit.command = e.command.clone();
-            if crate::vm::is_qemu(&unit.command) && crate::split::serving() {
-                return Err(crate::split::lacks("a VM"));
-            }
             if let Some(port) = crate::vm::port_taken(&unit.command) {
                 let me = shared.cluster.as_ref().map(|cluster| cluster.me.name.as_str());
                 let state = shared.store.lock().expect("a handler panicked holding the store");
@@ -5234,6 +5231,39 @@ mod tests {
                 "{case}: {said}"
             );
         }
+    }
+
+    /// A node of two processes runs no VM: one that ran there before is not taken back. (Its scheduler says why.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_of_two_processes_runs_no_machine() {
+        let key = "Workload/default/vm";
+        let (shared, _dir, mut controller) = leading("apart", &vm("vm", "always", "")).await;
+        controller.policy = crate::policy::Policy::default().apart();
+        says_of(&shared, key, json!({ "nodes": { "0": "a" } }));
+        let me = std::process::id() as i32;
+        let started = kith_runtime::started(nix::unistd::Pid::from_raw(me)).unwrap();
+        let id = format!("{}_m", pod_of(key, 0));
+        let ran = (kith_runtime::adopted_for_test(me, started).into(), "a mark".to_string());
+        controller.adopted = BTreeMap::from([(id.clone(), ran)]);
+        // (Tried a moment ago: this test's own process is not to be stopped.)
+        controller.stuck = BTreeMap::from([(id, Instant::now())]);
+        let (_stop, stopping) = watch::channel(false);
+        controller.reconcile(&shared, &stopping).await;
+        assert!(
+            controller.slots.is_empty() && controller.adopted.len() == 1,
+            "not taken back"
+        );
+        let why = controller.policy.refusal("vms").unwrap();
+        assert!(why.starts_with("a VM: not on a node started with --split"), "{why}");
+        // (Under the same node's plain policy it is the node's to run: it waits for the one that is still there.)
+        controller.policy = crate::policy::Policy::default();
+        controller.reconcile(&shared, &stopping).await;
+        assert!(
+            slot(&controller)
+                .message
+                .as_ref()
+                .is_some_and(|why| why.starts_with("stopping"))
+        );
     }
 
     /// A port of the node that something has: the machine is not started into it, and says whose it is.
