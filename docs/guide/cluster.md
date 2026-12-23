@@ -297,7 +297,9 @@ know:
   old key, which counts as given up. One exception: a rotation given up because no peer was reached
   is not kept, so a restart tries it again.
 - Traffic between the node and its peers pauses from the switch until their next handshake, up to
-  half a minute. Rotate a node when that is fine; the others are not touched.
+  half a minute. If a peer has not shaken hands 45 seconds after the switch, the node sets the key once
+  more, and its traffic to the other peers pauses a second time, for a moment. Rotate a node when that is
+  fine; the others are not touched.
 - After a crash between switching the interface and committing the key,
   kithd recognizes the pending key in `mesh.next` and restores the key in
   `mesh.key`. If the Node still requests a rotation it has yet to acknowledge,

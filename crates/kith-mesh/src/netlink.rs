@@ -931,8 +931,30 @@ mod tests {
             });
             let first = wait_for(&mut a, "no handshake", &|seen| seen.handshake.is_some());
             assert_eq!(first.on_key, None);
+            // (One in the very instant of the switch does not count, and no other follows: the key is set again then.)
+            let shakes = |a: &mut Device| {
+                (0..3).any(|_| {
+                    a.set_private_key(&old).unwrap();
+                    a.set_private_key(&new).unwrap();
+                    let until = std::time::Instant::now() + Duration::from_secs(8);
+                    while std::time::Instant::now() < until {
+                        if on_this(&a.peers().unwrap()[0]) {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    false
+                })
+            };
+            assert!(shakes(&mut a), "no handshake on the new key");
+            // The same key given once more is no change to the kernel; with the old one in between it is.
             a.set_private_key(&new).unwrap();
-            wait_for(&mut a, "no handshake on the new key", &on_this);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !on_this(&a.peers().unwrap()[0]),
+                "a key the interface has made it shake hands anew"
+            );
+            assert!(shakes(&mut a), "no handshake on the new key set again");
             // (The answer is on its way until here: by this time the handshake was before the new key.)
             let answered = std::time::Instant::now();
             let seen = wait_for(&mut a, "gone", &|_| true);

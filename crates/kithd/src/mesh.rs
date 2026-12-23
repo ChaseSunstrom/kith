@@ -485,6 +485,11 @@ fn to_rotate(spec: Option<String>, rotated: Option<&String>, failed: Option<&Str
 /// shake hands on it) before the node goes back to the old key it never left the file of.
 const ROTATE_WAIT: Duration = Duration::from_secs(120);
 
+/// How long the interface is on the new key before it is given it again, where a peer has not shaken hands
+/// since. (A handshake in the instant of the switch is not told from one before it, and WireGuard makes the
+/// next only after two minutes, as long as the wait. Longer than a keepalive and a pass: 25 s and 10 s.)
+const AGAIN: Duration = Duration::from_secs(45);
+
 /// A rotation of this node's key under way (T-1017), as this node holds it. In memory only: a
 /// node that stops in the middle has `mesh.key` still the old key and starts on it, and what it
 /// says first leaves out the `next` it said. (How one ended is kept: `record`.)
@@ -497,13 +502,16 @@ struct Rotation {
     /// When the peers were asked to take the key, then when the interface was switched to it.
     since: Instant,
     switched: Option<Instant>,
+    /// The interface was given the key a second time (`AGAIN`).
+    again: bool,
 }
 
 /// What a rotation does next.
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
     Wait,
-    /// Every peer has taken the key: the interface runs on it.
+    /// Every peer has taken the key: the interface runs on it. Or it does already, and not every peer has shaken
+    /// hands on it: it is given the key again, and so shakes hands anew.
     Switch,
     /// Every peer has shaken hands on the new key: the file is the new key.
     Commit,
@@ -535,6 +543,8 @@ fn turn(
                 Turn::Commit
             } else if waited(at) {
                 Turn::Revert("no handshake on the new key")
+            } else if !rotation.again && on_key.is_some_and(|key| key >= AGAIN) {
+                Turn::Switch
             } else {
                 Turn::Wait
             }
@@ -844,6 +854,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                                     need,
                                     since: now,
                                     switched: None,
+                                    again: false,
                                 });
                             }
                             (true, made) => {
@@ -888,7 +899,9 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
                     }
                     Turn::Switch => match step(KeyStep::Use) {
                         Ok(Some(key)) if key == active.next => {
-                            active.switched = Some(Instant::now());
+                            // (The wait is from the first time.)
+                            active.again = active.switched.is_some();
+                            active.switched.get_or_insert(Instant::now());
                             Ok(false)
                         }
                         Ok(_) => Err("the interface did not answer with the new key".to_string()),
@@ -1347,6 +1360,7 @@ mod spec_tests {
             need: Vec::new(),
             since: Instant::now(),
             switched: None,
+            again: false,
         };
         assert_eq!(takes_said("node-b", &nexts, Some(&rotating), held), [hex(&[1u8; 32])]);
         let switched = Rotation {
@@ -1367,6 +1381,7 @@ mod spec_tests {
             need: vec![other.into()],
             since: Instant::now(),
             switched: None,
+            again: false,
         };
         let (a, b) = ("node-a", "node-b");
         // Who says it takes this node's next: the other, if it is one that may take it (`says_take`).
@@ -1793,6 +1808,7 @@ mod tests {
             need,
             since,
             switched,
+            again: false,
         }
     }
 
@@ -1837,6 +1853,21 @@ mod tests {
         // The answer to the switch came 30 ms after it, and the peers had shaken hands by then.
         let answered = rotation(&["a", "b"], start, Some(now - Duration::from_millis(39_970)));
         assert_eq!(turn(&answered, &both, &near(39_998, 39_999), on_key, now), Turn::Commit);
+        // A while without a handshake: the key is set again, which begins the age anew and not the wait.
+        let on_it = |secs: u64| Some(Duration::from_secs(secs));
+        assert_eq!(turn(&r, &both, &ago(10, 50), on_it(45), now), Turn::Switch);
+        assert_eq!(turn(&r, &both, &ago(10, 20), on_it(45), now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &ago(10, 20), on_it(1), now), Turn::Wait);
+        // Once: it has every peer shake hands anew, and a second time would leave them too little of the wait.
+        let again = Rotation {
+            again: true,
+            ..rotation(&["a", "b"], start, r.switched)
+        };
+        assert_eq!(turn(&again, &both, &ago(10, 50), on_it(45), now), Turn::Wait);
+        assert_eq!(turn(&again, &both, &ago(10, 20), on_it(45), now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &ago(0, 0), on_it(1), now), Turn::Commit);
+        let given_up = turn(&r, &both, &ago(10, 50), on_it(45), now + ROTATE_WAIT);
+        assert!(matches!(given_up, Turn::Revert(_)));
         // (An interface that this kithd gave no other key proves nothing.)
         assert_eq!(turn(&r, &both, &ago(10, 20), None, now), Turn::Wait);
         let late = now + ROTATE_WAIT;
