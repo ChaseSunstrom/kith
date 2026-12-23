@@ -1,6 +1,6 @@
 [package]
 name = "kith-dm-sys"
-description = "Device-mapper by ioctl: a dm-crypt mapping made and removed with no userland. The workspace's one crate with unsafe code (PLAN.md §5)"
+description = "Device-mapper by ioctl: a dm-crypt mapping made and removed with no userland. One of the workspace's sys crates, which may use unsafe code (PLAN.md §5)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

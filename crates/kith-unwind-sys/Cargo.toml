@@ -1,0 +1,10 @@
+[package]
+name = "kith-unwind-sys"
+description = "The unwinder's calls, answered as a static binary without unwind tables answers them: there is no frame to walk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Not the workspace's: it forbids unsafe code, and a C symbol's name is given with `unsafe(no_mangle)`.
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1476,6 +1476,7 @@ dependencies = [
  "kith-kube",
  "kith-lang",
  "kith-packages",
+ "kith-unwind-sys",
  "kith-yaml",
  "nix 0.29.0",
  "rcgen",
@@ -1618,6 +1619,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kith-unwind-sys"
+version = "1.0.0"
+
+[[package]]
 name = "kith-yaml"
 version = "1.0.0"
 dependencies = [
@@ -1652,6 +1657,7 @@ dependencies = [
  "kith-runtime",
  "kith-sched",
  "kith-store",
+ "kith-unwind-sys",
  "kith-yaml",
  "log",
  "miniz_oxide",

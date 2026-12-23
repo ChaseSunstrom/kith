@@ -15,8 +15,10 @@ kith-api.workspace = true
 kith-packages = { path = "../kith-packages" }
 kith-lang = { path = "../kith-lang" }
 kith-kube = { path = "../kith-kube" }
-# Makes its own tables of functions read-only at start (the workspace's one crate with unsafe).
+# Makes its own tables of functions read-only at start (a sys crate: it may use unsafe).
 kith-dm-sys = { path = "../kith-dm-sys" }
+# (The release binary has no unwind tables: the unwinder and its reader of line tables are not linked.)
+kith-unwind-sys = { path = "../kith-unwind-sys" }
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

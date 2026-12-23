@@ -107,6 +107,8 @@ mod worker;
 mod workload_identity;
 
 use clap::Parser;
+// (Linked for its symbols: see the crate.)
+use kith_unwind_sys as _;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::ExitCode;

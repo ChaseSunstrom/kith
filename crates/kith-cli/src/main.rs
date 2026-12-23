@@ -7,6 +7,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kith_api::store::{self, Action, Change, FileStore, Revision, Store, rfc3339};
 use kith_api::{DEFAULT_NAMESPACE, KINDS, Resource};
+// (Linked for its symbols: see the crate.)
+use kith_unwind_sys as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
