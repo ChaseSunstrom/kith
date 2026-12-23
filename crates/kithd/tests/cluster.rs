@@ -407,7 +407,8 @@ fn all_answer(nodes: &[&Node]) {
 /// them: what was taken may not be lost.
 struct Writer {
     stop: Arc<AtomicBool>,
-    taken: Arc<Mutex<Vec<String>>>,
+    /// The name of each that was taken, and when.
+    taken: Arc<Mutex<Vec<(String, Instant)>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -428,7 +429,7 @@ impl Writer {
                 std::fs::write(dir.join("stream.yaml"), text).unwrap();
                 // (A node that is stopped, or has no leader for a moment, takes none: not counted.)
                 if Node::kith_in(dir, &["apply", "-f", "stream.yaml"]).0 == 0 {
-                    list.lock().unwrap().push(name);
+                    list.lock().unwrap().push((name, Instant::now()));
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -448,19 +449,28 @@ impl Writer {
         });
     }
 
-    /// No more writes: every one that was taken is on each of `nodes`.
+    /// No more writes: every one that was taken is on each of `nodes`, and there never was a minute without
+    /// one, whichever node was stopped (a leader is elected again, and a write that waits for one is taken).
     fn all_on(mut self, nodes: &[&Node]) {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().unwrap().join().unwrap();
         let taken = std::mem::take(&mut *self.taken.lock().unwrap());
-        assert!(!taken.is_empty());
+        let longest = taken.windows(2).map(|two| two[1].1 - two[0].1).max().unwrap();
+        eprintln!(
+            "{} writes were taken, and never none for longer than {longest:?}",
+            taken.len()
+        );
+        assert!(
+            longest < deadline_for(Duration::from_secs(60)),
+            "no write was taken for {longest:?}"
+        );
         for node in nodes {
             wait_for("each write that was taken to be on every node", || {
                 let (code, listed, _) = node.kith(&["get", "configmap", "-o", "json"]);
                 let listed: serde_json::Value = serde_json::from_str(&listed).unwrap_or_default();
                 let listed = listed.as_array().cloned().unwrap_or_default();
                 let has: BTreeSet<&str> = listed.iter().filter_map(|it| it["metadata"]["name"].as_str()).collect();
-                code == 0 && taken.iter().all(|name| has.contains(name.as_str()))
+                code == 0 && taken.iter().all(|(name, _)| has.contains(name.as_str()))
             });
         }
     }
