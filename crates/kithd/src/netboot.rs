@@ -2054,12 +2054,19 @@ mod tests {
         assert_eq!(err.to_string(), "the machine is too slow");
     }
 
-    /// Turned off, the HTTP port is closed: nothing answers there, not even a refusal.
+    /// Turned off, the HTTP port is closed: nothing answers there, not even a refusal. (The listener itself is
+    /// looked for, among what this process has open: its port, once free, may be another test's at once.)
     #[tokio::test]
     async fn netboot_http_serves_nothing_after_it_is_off() {
+        use std::os::fd::AsRawFd;
         let _serial = SERIAL.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = listener.local_addr().unwrap();
+        let its = std::fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
+        let is_open = || {
+            let mut open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            open.any(|fd| std::fs::read_link(fd.path()).is_ok_and(|is| is == its))
+        };
         *active() = Some(Active {
             image: Arc::new(vec![0; 64]),
             at: 0,
@@ -2072,11 +2079,11 @@ mod tests {
             until: Deadline::after(Duration::from_secs(60)),
             tasks: vec![tokio::spawn(http(listener, Default::default()))],
         });
-        assert!(tokio::net::TcpStream::connect(server).await.is_ok());
+        assert!(tokio::net::TcpStream::connect(server).await.is_ok() && is_open());
         for task in off() {
             assert!(task.await.unwrap_err().is_cancelled());
         }
-        assert!(tokio::net::TcpStream::connect(server).await.is_err());
+        assert!(!is_open(), "it listens still");
     }
 
     /// Sets its flag when dropped: a task holding one is done only once it has let go of it.
