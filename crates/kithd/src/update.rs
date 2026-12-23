@@ -1906,6 +1906,19 @@ fn effective(os_release: String, record: &Path, exe: &Path) -> String {
     }
 }
 
+/// The version of kith OS this node runs, and the slot it runs from: none on any other system.
+pub fn system() -> Option<(String, char)> {
+    let line = std::fs::read_to_string("/proc/cmdline").ok()?;
+    let slot = crate::init::options(&line).0.slot?;
+    let os_release = std::fs::read_to_string("/etc/os-release").ok()?;
+    let version = effective(
+        version_in(&os_release)?,
+        Path::new(HANDED_OVER),
+        Path::new("/proc/self/exe"),
+    );
+    Some((version, slot))
+}
+
 /// A hand-over whose kithd is not the one that runs (it crashed, and the keeper went back to
 /// this one) is a try that failed: written as `Tried`, so [`node`] does not fetch and hand over
 /// to that version again at every poll.

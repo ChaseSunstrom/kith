@@ -85,6 +85,8 @@ pub struct Told {
     pub modules: serde_json::Value,
     /// The system this kithd is of is on trial (`os::on_trial`), until [`Event::Good`].
     pub trial: bool,
+    /// The version of kith OS this node runs and the slot it runs from (`update::system`).
+    pub system: Option<(String, char)>,
     /// The id of the encrypted state's lock record, whose keeper is in the root part.
     pub lock: Option<String>,
 }
