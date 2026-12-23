@@ -124,3 +124,20 @@ echo "$absent $present"
     assert absent == "-", run.stdout
     assert 0 <= float(present) < 2, run.stdout
     assert elapsed < 2, elapsed
+
+
+def test_k3s_with_wireguard_has_a_column_of_its_own(tmp_path):
+    out = table_of(tmp_path, [KITH_ROW, K3S_ROW, K3S_ROW.replace("k3s ", "k3s-wg ", 1).replace("kept=24081", "kept=17000")])
+    assert "| | kith | k3s | k3s-wg |" in out, out
+    assert row(out, "Requests a second over connections that are kept") == ["26682", "24081", "17000"], out
+
+
+def test_a_system_not_measured_says_so_in_its_column(tmp_path):
+    out = table_of(tmp_path, [KITH_ROW, K3S_ROW])
+    assert row(out, "Requests a second over connections that are kept") == ["26682", "24081", "not measured"], out
+
+
+def test_only_takes_the_three_systems():
+    for system in ("k3s-wgx", "k3", "kith k3s"):
+        run = subprocess.run(["sh", os.path.join(HERE, "compare.sh"), "--only", system, "--table"], capture_output=True, text=True)
+        assert run.returncode == 2 and "k3s-wg" in run.stderr, (system, run.stderr)
