@@ -1103,9 +1103,10 @@ enum Woke {
     Closed,
 }
 
-/// How long the lanes of a serving part that ended have to finish what they do. Past it both parts end: the
-/// files it had are not looked through while a request of its is still being done.
-const JOINED: Duration = Duration::from_secs(60);
+/// How long the lanes of a serving part that ended have to finish what they do: longer than a program is waited
+/// for that will not enter a container. Past it both parts end: the files it had are not looked through while a
+/// request of its is still being done.
+const JOINED: Duration = Duration::from_secs(90);
 /// Where the ends of serving parts are counted ([`rest`]).
 pub const ENDS: &str = "/run/kith/serving-ends";
 
@@ -1129,14 +1130,13 @@ struct Signals {
 pub fn attend(
     first: Running,
     again: &mut dyn FnMut() -> Result<Running, String>,
-    holding: Holding,
+    holding: &Arc<Holding>,
     told: std::sync::mpsc::Receiver<Event>,
     tell: std::sync::mpsc::Sender<Event>,
     rt: &tokio::runtime::Runtime,
     early: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
 ) -> Result<Over, String> {
-    let holding = Arc::new(holding);
-    let over = lives(first, again, &holding, told, tell, rt, early);
+    let over = lives(first, again, holding, told, tell, rt, early);
     // (However it ended, an error too, and before any wait: nobody says now who was put out meanwhile. The next
     // start lets in who still may.)
     holding.rest.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1208,19 +1208,34 @@ fn lives(
         if crate::os::on_trial() {
             return Ok(Over::Failed(why));
         }
-        if PANICKED.load(std::sync::atomic::Ordering::Relaxed) {
+        // What no other serving part is started beside. (Asked again once the lanes are done: the last call
+        // of one may be what panics.)
+        let unfit = || {
+            if PANICKED.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(why.clone());
+            }
+            let odds = holding.rest.at_odds.load(std::sync::atomic::Ordering::Relaxed);
+            odds.then(|| format!("{why}: it told other facts of this node than the first did"))
+        };
+        if let Some(why) = unfit() {
             return Ok(Over::Failed(why));
         }
-        if holding.rest.at_odds.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(Over::Failed(format!(
-                "{why}: it told other facts of this node than the first did"
-            )));
+        let mut stop = || rt.block_on(stopped_meanwhile(&mut signals, Duration::from_millis(5)));
+        match joined(lanes, JOINED, &mut stop) {
+            Joined::All => {}
+            Joined::Stopped => {
+                holding.end_all();
+                return Ok(Over::Well);
+            }
+            Joined::Late => {
+                return Ok(Over::Failed(format!(
+                    "{why}, and what it asked is not done after {} s",
+                    JOINED.as_secs()
+                )));
+            }
         }
-        if !joined(lanes, JOINED) {
-            return Ok(Over::Failed(format!(
-                "{why}, and what it asked is not done after {} s",
-                JOINED.as_secs()
-            )));
+        if let Some(why) = unfit() {
+            return Ok(Over::Failed(why));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let wait = rest(Path::new(ENDS), now.unwrap_or_default());
@@ -1229,6 +1244,7 @@ fn lives(
             wait.as_secs()
         );
         if rt.block_on(stopped_meanwhile(&mut signals, wait)) {
+            holding.end_all();
             return Ok(Over::Well);
         }
         holding.rest.again();
@@ -1242,16 +1258,46 @@ fn lives(
     }
 }
 
-/// Whether all `lanes` end within `limit`.
-fn joined(lanes: Vec<std::thread::JoinHandle<()>>, limit: Duration) -> bool {
+/// What a wait for lanes came to ([`joined`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Joined {
+    All,
+    Late,
+    Stopped,
+}
+
+/// Waits until all `lanes` have ended, at most `limit`, or `stop`, which takes a moment and says whether kithd
+/// is told to.
+fn joined(lanes: Vec<std::thread::JoinHandle<()>>, limit: Duration, stop: &mut dyn FnMut() -> bool) -> Joined {
     let until = Instant::now() + limit;
     while lanes.iter().any(|lane| !lane.is_finished()) {
-        if Instant::now() > until {
-            return false;
+        if stop() {
+            return Joined::Stopped;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if Instant::now() > until {
+            return Joined::Late;
+        }
     }
-    true
+    Joined::All
+}
+
+/// This part's own ends of a serving part's lanes, shut when this goes: `serve_split` else reads on for as
+/// long as anybody has the other end, and a serving part that was taken can have given it to a unit.
+struct Ends(Vec<UnixDatagram>);
+
+impl Ends {
+    fn of(lanes: &[OwnedFd]) -> std::io::Result<Ends> {
+        let ends = lanes.iter().map(|lane| lane.try_clone().map(UnixDatagram::from));
+        ends.collect::<std::io::Result<_>>().map(Ends)
+    }
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        for end in &self.0 {
+            let _ = end.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// Whether kithd is told to stop within `wait`.
@@ -1284,6 +1330,7 @@ fn life(
         lanes,
     } = running;
     let closed = Arc::new(tokio::sync::Notify::new());
+    let ends = Ends::of(&lanes).map_err(|e| format!("a second handle of a serving part's sockets: {e}"))?;
     let mut served = Vec::new();
     for (lane, name) in lanes
         .into_iter()
@@ -1371,6 +1418,8 @@ fn life(
             }
         }
     });
+    // (First of all: whoever it gave a socket to asks nothing more by it.)
+    drop(ends);
     leases.abort();
     // (Its end of the events' socket with it: what happens now is told to nobody.)
     *hearing.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1426,6 +1475,7 @@ fn watch(holding: &Holding, ended: &(Mutex<bool>, Condvar), tell: &std::sync::mp
             match made.try_wait() {
                 Ok(None) => mains.push(pid),
                 Ok(Some(code)) => {
+                    holding.units.over(id, code);
                     let id = id.to_string();
                     gone |= tell.send(Event::Ended { id, pid, code }).is_err();
                 }
@@ -2427,10 +2477,54 @@ mod tests {
     fn the_lanes_of_a_serving_part_that_ended_are_waited_for_and_not_for_ever() {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let slow = || std::thread::spawn(|| std::thread::sleep(Duration::from_millis(30)));
-        assert!(joined(vec![slow(), slow()], Duration::from_secs(30)));
+        let mut on = || {
+            std::thread::sleep(Duration::from_millis(5));
+            false
+        };
+        assert_eq!(
+            joined(vec![slow(), slow()], Duration::from_secs(30), &mut on),
+            Joined::All
+        );
         let stuck = std::thread::spawn(move || drop(wait.recv()));
-        assert!(!joined(vec![slow(), stuck], Duration::from_millis(60)));
+        assert_eq!(
+            joined(vec![slow(), stuck], Duration::from_millis(60), &mut on),
+            Joined::Late
+        );
+        assert_eq!(
+            joined(vec![slow()], Duration::from_secs(30), &mut || true),
+            Joined::Stopped
+        );
         drop(go);
+    }
+
+    /// A serving part that was taken can give its end of a lane to a unit it made. Once it has ended, that unit
+    /// asks nothing: the end it holds is of a socket that is shut, and each lane is over.
+    #[test]
+    fn a_lane_is_shut_with_its_serving_part_whoever_has_its_other_end() {
+        let holding = Arc::new(Holding {
+            pods: Mutex::new(crate::pods::Pods::default()),
+            runtime: Err("none in a test".into()),
+            units: Default::default(),
+            rest: Default::default(),
+        });
+        let (ours, theirs): (Vec<_>, Vec<_>) = (0..5).map(|_| kith_dm_sys::socketpair().unwrap()).unzip();
+        let ends = Ends::of(&ours).unwrap();
+        let lanes: Vec<_> = ours
+            .into_iter()
+            .map(|lane| {
+                let holding = holding.clone();
+                std::thread::spawn(move || crate::root_part::serve_split(&holding, lane))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(lanes.iter().all(|lane| !lane.is_finished()));
+        drop(ends);
+        let mut on = || {
+            std::thread::sleep(Duration::from_millis(5));
+            false
+        };
+        assert_eq!(joined(lanes, Duration::from_secs(10), &mut on), Joined::All);
+        assert!(kith_dm_sys::send_fds(theirs[0].as_fd(), b"{}", &[]).is_err());
     }
 
     #[test]

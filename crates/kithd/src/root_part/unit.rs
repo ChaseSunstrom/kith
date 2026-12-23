@@ -111,7 +111,8 @@ impl Made {
         match self {
             Made::Here(handle) => handle.try_wait().map_err(|e| e.to_string()),
             Made::There(there) => {
-                let ended = crate::split::ended(&there.held.0, there.facts.pid);
+                // (One that was over when it was taken back was told with it, and is told of once.)
+                let ended = crate::split::ended(&there.held.0, there.facts.pid).or(there.facts.ended.take());
                 there.reaped |= ended.is_some();
                 Ok(ended)
             }
@@ -141,6 +142,7 @@ impl Made {
                 cgroup: handle.cgroup.clone(),
                 note: handle.note.map(String::from),
                 started: self.started(),
+                ended: None,
             },
         }
     }

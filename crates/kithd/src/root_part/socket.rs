@@ -137,6 +137,8 @@ struct Known {
     /// None: it was not started.
     mark: Option<String>,
     devices: Vec<PathBuf>,
+    /// How it ended, once it has: its serving part may be gone before it heard.
+    code: Option<i32>,
 }
 
 impl<M> Default for Units<M> {
@@ -214,8 +216,25 @@ impl<M> Units<M> {
 
     /// One that is new here, with its device nodes and, if it was started, what it was started as.
     fn put_new(&self, id: String, made: M, devices: Vec<PathBuf>, mark: Option<String>) {
-        self.known().insert(id.clone(), Known { mark, devices });
+        self.put_known(
+            id,
+            made,
+            Known {
+                mark,
+                devices,
+                code: None,
+            },
+        );
+    }
+
+    fn put_known(&self, id: String, made: M, known: Known) {
+        self.known().insert(id.clone(), known);
         self.put(id, made);
+    }
+
+    /// It ended with `code`. (Said while it is held: [`Units::each`].)
+    pub fn over(&self, id: &str, code: i32) {
+        self.known().entry(id.into()).or_default().code = Some(code);
     }
 
     /// It was started as `mark`.
@@ -327,6 +346,9 @@ pub struct Facts {
     /// When its process started, in clock ticks since the machine did.
     #[serde(default)]
     pub started: Option<u64>,
+    /// How it ended, of one taken back that ended while no serving part ran: no event tells of it again.
+    #[serde(default)]
+    pub ended: Option<i32>,
 }
 
 /// What an earlier run left that the start's sweep could not remove, by id.
@@ -1265,19 +1287,25 @@ fn take_first<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) -> Taken {
 }
 
 /// The units held here, for a serving part started after one that ended (T-0568): those that run are taken
-/// back by what they were started as, as a kithd takes back what one before it started. What was not
-/// started, or ended while nobody served, is removed, and run again where it is wanted.
+/// back by what they were started as, as a kithd takes back what one before it started, and so are those that
+/// ended while nobody served, with how: a Job's unit that is done is not run again. What was not started is
+/// removed, and made again where it is wanted.
 fn take_again<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) -> Taken {
     let (mut marks, mut remains) = (BTreeMap::new(), BTreeMap::new());
     let ids: Vec<String> = held.held().keys().cloned().collect();
     for id in ids {
         let Some(made) = held.take(&id) else { continue };
-        let Known { mark, devices } = held.known().remove(&id).unwrap_or_default();
-        if let Some(mark) = mark.filter(|_| !root.hands.ended(&made)) {
-            marks.insert(id.clone(), (mark.clone(), root.hands.facts(&made)));
-            held.put_new(id, made, devices, Some(mark));
+        let known = held.known().remove(&id).unwrap_or_default();
+        if let Some(mark) = &known.mark {
+            let facts = Facts {
+                ended: known.code,
+                ..root.hands.facts(&made)
+            };
+            marks.insert(id.clone(), (mark.clone(), facts));
+            held.put_known(id, made, known);
             continue;
         }
+        let devices = known.devices;
         match root.delete(made, &id) {
             Ok(()) => {}
             Err((Some(made), why)) => {
@@ -1289,6 +1317,25 @@ fn take_again<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) -> Taken {
         }
     }
     (marks, remains)
+}
+
+/// Every unit held here ended and removed, as a serving part does it when kithd stops: for a stop that finds
+/// no serving part. What will not go is said, and left.
+pub fn end_all<H: Hands>(root: &Direct<H>, held: &Units<H::Made>) {
+    let _in_hand = held.in_hand();
+    let ids: Vec<String> = held.held().keys().cloned().collect();
+    for id in ids {
+        let Some(made) = held.take(&id) else { continue };
+        match root.delete(made, &id) {
+            Ok(()) => drop(held.known().remove(&id)),
+            Err((made, why)) => {
+                eprintln!("kithd: {id}: {why}");
+                if let Some(made) = made {
+                    held.put(id, made);
+                }
+            }
+        }
+    }
 }
 
 /// A request: of the Units family, done with the handle held for the id (a unit that is not held

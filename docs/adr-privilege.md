@@ -267,16 +267,20 @@ tells of each unit's end by the events' socket. When the root part ends, the ser
 (`PR_SET_PDEATHSIG`, and the end of its input), and with it whatever is in its PID namespace.
 
 **A serving part that ends by itself is followed by another (T-0568)**, and the units, their pods and the mesh go
-on under the root part. In this order: the old process is reaped; the people are taken off their device; the
-five threads finish what they do (60 s, else both parts end); then the wait, which grows with each failure
+on under the root part. In this order: the old process is reaped, and the root part's own ends of its sockets are
+shut, so that whoever it gave one to asks nothing more; the people are taken off their device; the
+five threads finish what they do (90 s, else both parts end); then the wait, which grows with each failure
 up to 10 minutes; then `begins`, `settle`, a new admin socket, new sockets and a new `Told`. The new one takes back what
-runs from what the root part holds, by the mark each unit was started as. What was made and not started, or
-ended meanwhile, is removed, and run again where it is wanted. A program somebody ran in a container ends.
+runs from what the root part holds, by the mark each unit was started as, and what ended meanwhile, with how: a Job that is done is not
+run again. What was made and not started is removed, and made again where it is wanted. A program somebody ran in a container ends.
 What was told once stays told: a later serving part that tells it otherwise ends both, for either may be the
 one that lied. Both parts end, and what started kithd starts both, where the system is on trial, a thread of the
-root part panicked, or the next serving part cannot be started. **It heals a crash and not a break-in**: what
-a taken serving part had made runs on, so a unit's output is a file or a pipe and never a socket, which the
-unit would hold on to.
+root part panicked, the threads do not finish in time (a big volume given or a big image unpacked may take
+minutes), or the next serving part cannot be started. Told to stop in the wait, the root part ends what runs
+itself. **It heals a crash and not a break-in**: what
+a taken serving part had made runs on. Such a unit can have been given what that part held: a socket it
+listened on, so a port of kithd's may be held by it, or an outgoing connection. It has no way left to the root
+part, and no admin socket.
 
 A stop is told to the root part, which passes it on and kills a serving part that has not stopped in 120 s. One
 that has not said for 5 minutes that it runs is killed too, and followed. The count of failures is the root

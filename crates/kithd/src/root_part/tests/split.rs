@@ -343,9 +343,10 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
 }
 
 /// A serving part that ended is followed by another (T-0568): what runs is told to it by what it was started
-/// as and is a unit still; what was not started, or ended meanwhile, is gone.
+/// as and is a unit still, and so is what ended meanwhile, with how: a Job that is done is not run again. What
+/// was not started is gone. A stop that finds no serving part ends them all.
 #[test]
-fn the_next_serving_part_takes_back_what_runs_and_nothing_else() {
+fn the_next_serving_part_takes_back_what_runs_and_what_ended() {
     let (book, state) = book("taken-again");
     stored(&state.canonicalize().unwrap(), DIGEST);
     let root = Direct::with(Fake::default(), &book).under(policy(""));
@@ -381,20 +382,42 @@ fn the_next_serving_part_takes_back_what_runs_and_nothing_else() {
         made(socket, "w_half_b_0_c");
     });
     root.hands.adopting([]);
-    root.hands.fail("w_ends_b_0_c", true);
+    // (As the thread that collects each end says it, whether or not a serving part hears.)
+    units.each(|id, _| {
+        if id == "w_ends_b_0_c" {
+            units.over(id, 3);
+        }
+    });
     for _ in 0..2 {
         life(&|socket| {
             let mut taken = socket.adopt();
             let marks: Vec<(&str, &str)> = taken.iter().map(|(id, (_, mark))| (&**id, &**mark)).collect();
-            assert_eq!(marks, [("w_old_b_0_c", "mark"), ("w_runs_b_0_c", "ab12")]);
+            assert_eq!(
+                marks,
+                [
+                    ("w_ends_b_0_c", "ab12"),
+                    ("w_old_b_0_c", "mark"),
+                    ("w_runs_b_0_c", "ab12")
+                ]
+            );
+            assert_eq!(socket.facts("w_ends_b_0_c").ended, Some(3));
+            assert_eq!(socket.facts("w_runs_b_0_c").ended, None);
             assert!(socket.remains().is_empty());
             // It is a unit made here: one that is asked for again is refused, and it is killed as before.
             let (mut held, _) = taken.remove("w_runs_b_0_c").unwrap();
             assert_eq!(socket.kill(&mut held, "w_runs_b_0_c"), Ok(()));
         });
     }
-    assert!(!units.has("w_half_b_0_c") && !units.has("w_ends_b_0_c") && units.has("w_runs_b_0_c"));
-    assert_eq!(root.hands.reached().iter().filter(|call| **call == "delete").count(), 2);
+    assert!(!units.has("w_half_b_0_c") && units.has("w_ends_b_0_c") && units.has("w_runs_b_0_c"));
+    let deleted = || root.hands.reached().iter().filter(|call| **call == "delete").count();
+    let before = deleted();
+    socket::end_all(&root, &units);
+    assert!(
+        ["w_ends_b_0_c", "w_old_b_0_c", "w_runs_b_0_c"]
+            .iter()
+            .all(|id| !units.has(id))
+    );
+    assert_eq!((before, deleted()), (1, 4));
 }
 
 /// What a node is is told once. A later serving part that tells it otherwise may be the honest one, after

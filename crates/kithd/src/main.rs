@@ -1306,7 +1306,7 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     {
         let why = format!("the files of the serving part that ran on this node: {e}");
         return match first_process {
-            true => again_later(&why, &rt),
+            true => again_later(&why, &rt, None),
             false => Err(why),
         };
     }
@@ -1405,7 +1405,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
                     "--split: {why}. A serving part has run on this node, and what is in the way may be its doing: nothing is served until both parts start. Taking --split out of the node's config is what makes it one process again"
                 );
                 eprintln!("kithd: WARNING: {why}");
-                again_later(&why, rt).map(|()| None)
+                again_later(&why, rt, None).map(|()| None)
             }
         }
     };
@@ -1514,25 +1514,25 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         Some(port) => rest.people = Some(Mutex::new(levels::Part::new(people_config(&args), port))),
         None => people::left_over(),
     }
-    let holding = root_part::Holding {
+    let holding = Arc::new(root_part::Holding {
         pods: Mutex::new(pods),
         runtime,
         units: Default::default(),
         rest,
-    };
-    let over = split::attend(running, &mut start, holding, told, tell, &rt, opened.early);
+    });
+    let over = split::attend(running, &mut start, &holding, told, tell, &rt, opened.early);
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
         split::Over::Well => Ok(()),
-        split::Over::Failed(why) => again_later(&why, &rt),
+        split::Over::Failed(why) => again_later(&why, &rt, Some(holding.as_ref())),
     }
 }
 
 /// There is no serving part, for `why`: kithd ends as after a crash of the one process, for both parts
 /// to be started again. What runs goes on for the next kithd to take back, and the machine is not
 /// started again for it. Before that it waits, longer each time, by this part's own count; it comes back
-/// from here only where kithd is told to stop meanwhile.
-fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
+/// from here only where kithd is told to stop meanwhile, and then what it is `holding` is ended first.
+fn again_later(why: &str, rt: &tokio::runtime::Runtime, holding: Option<&root_part::Holding>) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let count = std::path::Path::new(split::ENDS);
     // (On trial, none: a system whose serving part cannot run is not to be found good for the
@@ -1548,6 +1548,9 @@ fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
         );
         // (A stop that comes meanwhile is a stop: the serving part is gone already.)
         if rt.block_on(split::stopped_within(wait))? {
+            if let Some(holding) = holding {
+                holding.end_all();
+            }
             return Ok(());
         }
     }
