@@ -10,6 +10,7 @@ use openraft::{
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 type Failed = StorageError<u64>;
@@ -193,6 +194,11 @@ impl State {
         crate::authority::check_snapshot(self, next, check)
     }
 
+    /// The last entry in this state.
+    pub(crate) fn end(&self) -> Option<LogId<u64>> {
+        self.applied
+    }
+
     /// How far into the log this state is.
     pub fn index(&self) -> u64 {
         self.applied.map_or(0, |id| id.index)
@@ -287,6 +293,11 @@ fn read(bytes: &[u8], file: &Path) -> Result<Saved, String> {
     serde_json::from_slice(bytes).map_err(reading)
 }
 
+/// The index after `end`.
+fn after(end: Option<LogId<u64>>) -> u64 {
+    end.map_or(0, |end| end.index + 1)
+}
+
 #[derive(Clone)]
 pub struct Machine {
     pub state: Arc<Mutex<State>>,
@@ -294,6 +305,8 @@ pub struct Machine {
     /// How far the snapshot file goes. Held while it is written: Raft may build one
     /// snapshot while it installs another, and the older must not replace the newer.
     saved: Arc<Mutex<Option<LogId<u64>>>>,
+    /// The first entry it does not cover, for the log to know what it may drop ([`crate::Log::until_saved`]).
+    pub(crate) reaches: Arc<AtomicU64>,
     /// Called after each batch of entries is applied, with the keys the batch changed (what
     /// [`State::touched`] keeps); `None` when it replaced the store, or Raft cannot say which keys.
     changed: Arc<dyn Fn(Option<Vec<String>>) + Send + Sync>,
@@ -325,6 +338,7 @@ impl Machine {
         state.forget();
         let machine = Machine {
             saved: Arc::new(Mutex::new(state.applied)),
+            reaches: Arc::new(AtomicU64::new(after(state.applied))),
             state: Arc::new(Mutex::new(state)),
             file,
             changed,
@@ -366,6 +380,7 @@ impl Machine {
         })();
         written.map_err(|e| failed(&e))?;
         *on_disk = saved.meta.last_log_id;
+        self.reaches.store(after(*on_disk), SeqCst);
         Ok(())
     }
 

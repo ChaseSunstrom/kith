@@ -1163,6 +1163,7 @@ where
     };
     let mut log = Log::open(&dir.join("log.redb"))?;
     let machine = Machine::open(dir, changed, check)?;
+    log.until_saved(&machine);
     let mut forgotten = machine.forgot.subscribe();
     let state = machine.state.clone();
     // The snapshot may have a forget in it (or have cut a key from before) whose log this
@@ -1179,6 +1180,24 @@ where
         });
         left.map(|key| (index, key))
     };
+    let end = state.lock().expect("nothing runs on it yet").end();
+    let reading = |e| format!("reading the log in {}: {e}", dir.display());
+    let gone = log.last_purged().map_err(|e| reading(e.to_string()))?;
+    if let Some(gone) = gone.filter(|gone| end.is_none_or(|end| gone.index > end.index)) {
+        return Err(format!(
+            "{}: the store saved here ends at entry {}, and its log begins after entry {}: this node stopped while it \
+             took over a snapshot, before kithd kept the log until that was saved. What is missing is not on this \
+             machine, so it does not start. Do not empty it if it holds the cluster's CA key. What to do is in the \
+             guide, under `If a node says that its log begins after its store ends` (docs/guide/cluster.md)",
+            dir.display(),
+            end.map_or(0, |end| end.index),
+            gone.index
+        ));
+    }
+    // (Stopped after a snapshot was saved and before the log it took the place of was dropped.)
+    if let Some(end) = end.filter(|end| !log.holds(end)) {
+        log.drop_upto(end).map_err(|e| reading(e.to_string()))?;
+    }
     let config = Arc::new(settings().validate().map_err(|e| format!("raft settings: {e}"))?);
     let raft = Raft::new(id, config, network, log.clone(), machine).await;
     let raft = raft.map_err(|e| format!("starting the store in {}: {e}", dir.display()))?;

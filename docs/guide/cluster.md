@@ -64,6 +64,13 @@ join token": update the joiner first.)
   at the logs of the other voters. If they do not say it and go on without this node, delete
   its Node and join it again with an empty state. If they say it too, do not: a new node
   cannot join them, and one that is away for some minutes may not come back.
+- **If a node says that its log begins after its store ends**, it stopped, by a power cut say, while it
+  took over a snapshot, with a kithd of before the log was kept until that is saved. It does not
+  start again, and what is missing is not on it. With a majority of the others up, delete its Node
+  and join the machine again with an empty state. That takes the machine's volumes with it: save
+  what is only there first. **Not on the node that holds the CA key**, usually the first one: the key
+  would go with the state, and no node could join after that. Keep its state as it is. So too if it is the
+  only control node, or if no majority is left: only a copy of the store from before helps then.
 - **When the voters cannot go on together**: a leader is there and no change is ever taken, or
   none is elected, for minutes, with a majority of them on. The log of one voter then says that
   another node `names` an entry and that another `is committed here`. No restart helps. There are
@@ -81,6 +88,9 @@ join token": update the joiner first.)
     a majority of them ([Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store));
   - **on kith OS there is no way to put a store back yet.** Set the machines up anew and
     apply the resources you saved. Their revisions and history are lost.
+- **If the node that holds the CA key is lost**, usually the first one, the others run on while a
+  majority of the voters is up, but no node can join and no node's certificate is renewed. What it means
+  for a recovery is in the OS guide, under backups.
 - **If the admin key is lost**, running workloads, status reports and the current
   voters can continue. Changes to access or voters need another trusted admin key
   or the original passphrase. A node certificate cannot replace it. Without either,

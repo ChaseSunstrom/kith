@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 mod delete_hooks;
 mod drain;
 mod fields;
+mod install;
 mod register;
 
 /// A directory under the system's temporary one, removed when dropped.
