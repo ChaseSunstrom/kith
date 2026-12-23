@@ -4,12 +4,12 @@
  "apply.peak.budget": 4,
  "by_crate": {
   "kithd": [
-   219341,
-   2977
+   223775,
+   3022
   ],
   "kith-cli": [
-   18981,
-   239
+   19121,
+   240
   ],
   "kith-api": [
    10126,
@@ -44,8 +44,8 @@
    21
   ],
   "kith-runtime": [
-   19479,
-   236
+   19858,
+   240
   ],
   "kith-rules": [
    206,
@@ -72,8 +72,8 @@
    24
   ],
   "kith-mesh": [
-   5195,
-   53
+   5378,
+   55
   ],
   "kith-store": [
    8487,
@@ -196,8 +196,8 @@
  ],
  "remote.on": "2026-12",
  "remote.tests": 376,
- "rust_lines": 309187,
- "tests": 4076,
+ "rust_lines": 314323,
+ "tests": 4128,
  "version": "1.0.0",
  "vm_tests": 42
 }
