@@ -322,9 +322,17 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
 
 /// The people's device made or found on `port`, up, with the people's table written first and no
 /// peers (docs/adr-people.md, "Built"). Its key is `pki/people.key`, made the first time and kept.
-/// Says the device's public key.
-pub fn up(state: &Path, port: u16, interface: &str, people64: Ipv6Addr) -> std::io::Result<kith_mesh::Key> {
+/// Says the device's public key. `forward` is the step before all of it: the node's guard on what it
+/// passes on, then its forwarding ([`crate::pods::pass_on`]); where that fails there are no people.
+pub fn up(
+    state: &Path,
+    port: u16,
+    interface: &str,
+    people64: Ipv6Addr,
+    forward: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<kith_mesh::Key> {
     up_with(state, port, people64, || {
+        forward()?;
         kith_mesh::people::send(people64, &[], &[], interface, &[]).map_err(no_masquerade)
     })
 }
@@ -427,7 +435,7 @@ pub async fn device(
     };
     let node = format!("Node/{}", cluster.me.name);
     let people64 = prefix(&cluster.me.ca);
-    let public = match up(&state, port, &interface, people64) {
+    let public = match up(&state, port, &interface, people64, || crate::pods::pass_on(&shared)) {
         Ok(public) => public,
         Err(e) => {
             eprintln!("kithd: no people: {e} (it takes root)");
@@ -436,7 +444,7 @@ pub async fn device(
             return crate::mesh::left(shared, "people", stopping).await;
         }
     };
-    // (Pods made before the people's table get kwg0 passed now.)
+    // (kwg0 is passed from now: the tables made before the people's have no rule for it.)
     crate::pods::serve_again(&shared);
     eprintln!("kithd: people on {}: UDP port {port}", kith_mesh::people::DEVICE);
     let status = said(Some(&public), port, endpoint.as_deref());
@@ -1247,6 +1255,17 @@ mod tests {
     /// kwg0 holds this node's key, the port, its two addresses and no peers, behind the table, and
     /// its public key is said; a second start keeps the key and empties the peers. Without the
     /// flag, the start itself takes all of that away.
+    /// Nothing of the people's is made before the node guards what it passes on and passes it: where that
+    /// step fails there is no table and no device, and the start says that step's error.
+    #[test]
+    fn no_people_without_the_guard_and_forwarding_first() {
+        let state = crate::scratch::Scratch::new("kithd-people-forward");
+        std::fs::create_dir_all(state.join("pki")).unwrap();
+        let refused = || Err(std::io::Error::other("no guard"));
+        let why = super::up(&state, 51821, "kith0", people(), refused).unwrap_err();
+        assert_eq!(why.to_string(), "no guard");
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn people_device() {

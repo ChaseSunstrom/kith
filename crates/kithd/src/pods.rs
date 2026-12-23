@@ -116,6 +116,12 @@ pub struct Pods {
     /// Whether the people's table was there when the tables were last made (the guard passes kwg0
     /// then): [`guard_again`] makes them again when that changes.
     people: std::sync::atomic::AtomicBool,
+    /// This node passes on what its people send ([`pass_on`]): its tables are kept with no pod made too.
+    passes: bool,
+    /// What the tables were made for, each time, in place of the kernel's: how many pods, and whether
+    /// kwg0 passes. Only a test sets it.
+    #[cfg(test)]
+    laid: Option<std::sync::Mutex<Vec<(usize, bool)>>>,
 }
 
 /// A `Pods` of a test, whose records are in a directory of its own: a sweep of another test's, or of
@@ -207,6 +213,41 @@ impl Pods {
         PathBuf::from(RECORDS)
     }
 
+    /// The node begins to pass packets on: its guard, then its forwarding (`kith_mesh::pod::node`), and
+    /// that it guards is written down, for the next to say so (which finds a node that passes packets on).
+    fn begin(&self) -> std::io::Result<()> {
+        let guarded = self.serve()?;
+        if guarded {
+            let _ = std::fs::write(GUARDED, "");
+        } else if let Some(said) = guard_said(guarded)
+            && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("{said}");
+        }
+        Ok(())
+    }
+
+    /// The first step of `--people` ([`pass_on`]).
+    fn pass_on(&mut self) -> std::io::Result<()> {
+        if !self.awaited() {
+            self.begin()?;
+        }
+        self.passes = true;
+        Ok(())
+    }
+
+    /// Whether pods of a kithd before this one are still to be taken back ([`Pods::adopt`]) and none is
+    /// yet. Their tables stand, and tables made now would shut their links until each is.
+    fn awaited(&self) -> bool {
+        self.made.is_empty()
+            && std::fs::read_dir(self.records_dir()).is_ok_and(|mut records| records.next().is_some())
+    }
+
+    /// Whether this node has tables to keep: for the pods made here, or for its people.
+    fn kept(&self) -> bool {
+        !self.made.is_empty() || (self.passes && !self.awaited())
+    }
+
     /// The pod `id` (of `namespace`, called `hostname`), made if it is not there yet.
     /// `net`: this node's /80 of the mesh, where there is a cluster. `exit`: the tunnel it
     /// leaves by, and where it asks for names (through it), for one of an exit's. `owner`
@@ -227,14 +268,7 @@ impl Pods {
         let failed = |e: std::io::Error| format!("the pod's network: {e}");
         let range = range();
         if self.made.is_empty() {
-            let guarded = self.serve().map_err(failed)?;
-            if guarded {
-                let _ = std::fs::write(GUARDED, "");
-            } else if let Some(said) = guard_said(guarded)
-                && !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                eprintln!("{said}");
-            }
+            self.begin().map_err(failed)?;
             self.up.notify_one();
         }
         if let Some(pod) = self.made.get(id)
@@ -612,7 +646,7 @@ impl Pods {
 
     /// Makes the tables again where they are gone, or the people's table with them ([`guard_again`]).
     pub fn guard(&self) {
-        if self.made.is_empty() {
+        if !self.kept() {
             return;
         }
         let served = self.people.load(std::sync::atomic::Ordering::Relaxed);
@@ -632,6 +666,12 @@ impl Pods {
     fn serve(&self) -> std::io::Result<bool> {
         // (The root part makes them, of what it was told: by `rules`, `open` and each pod made.)
         if crate::split::serving() {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if let Some(laid) = &self.laid {
+            let people = self.people.load(std::sync::atomic::Ordering::Relaxed);
+            laid.lock().unwrap().push((self.made.len(), people));
             return Ok(true);
         }
         let served: Vec<kith_mesh::pod::Served> = self
@@ -930,6 +970,13 @@ fn asked(more: crate::root_part::more::More) -> bool {
 }
 
 impl Pods {
+    /// The tables made again where there are any to keep ([`serve_again`]).
+    fn again(&mut self) {
+        if self.kept() {
+            self.remake();
+        }
+    }
+
     /// Make the tables again; one that could not be sent is tried again by `hold_again`.
     fn remake(&mut self) {
         self.unsent = match self.serve() {
@@ -970,7 +1017,8 @@ pub async fn keep_held(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>)
 }
 
 /// Make the node's tables for its pods again where they are gone while pods run (`nft flush
-/// ruleset`, say): else an exit's pods would reach the node itself, kithd's API among it.
+/// ruleset`, say): else an exit's pods would reach the node itself, kithd's API among it. And on a
+/// node of `--people` with no pod: it passes packets on, and never without its guard.
 ///
 /// Also when the people's table is there and the tables were made without it, or the other way
 /// (`flush ruleset` and the levels making it again, or someone deleting it): else kwg0 stays
@@ -988,10 +1036,14 @@ fn people_changed(served: bool, present: Option<bool>) -> bool {
 /// Make the node's tables for its pods again, for the people's table made or taken away (the guard
 /// passes kwg0 only while it is there: T-0987).
 pub fn serve_again(shared: &Shared) {
-    let mut pods = shared.pods.lock().expect("nothing panics holding the pods");
-    if !pods.made.is_empty() {
-        pods.remake();
-    }
+    shared.pods.lock().expect("nothing panics holding the pods").again();
+}
+
+/// What `--people` needs of the node before its table and its device (docs/adr-people.md, "Between
+/// start and the rules, nothing passes"): the guard, then forwarding, whether a pod is made here or
+/// not. Until a node had a pod it passed nothing on, and a person's way out ended at it.
+pub fn pass_on(shared: &Shared) -> std::io::Result<()> {
+    shared.pods.lock().expect("nothing panics holding the pods").pass_on()
 }
 
 /// DNS sees assignments and releases immediately, even before the next
@@ -1919,6 +1971,44 @@ mod tests {
             owner: owner.into(),
             egress,
         }
+    }
+
+    /// `--people` makes the guard and the forwarding (one call, in that order) with no pod on the node,
+    /// and makes them again with none; without it a node with no pod has none, as before.
+    #[test]
+    fn people_pass_on_a_node_with_no_pod() {
+        let laid = |pods: &Pods| pods.laid.as_ref().unwrap().lock().unwrap().len();
+        let mut pods = Pods {
+            laid: Some(Default::default()),
+            ..test_pods()
+        };
+        pods.again();
+        assert!(
+            !pods.kept() && laid(&pods) == 0,
+            "no people and no pod: no tables, no forwarding"
+        );
+        pods.pass_on().unwrap();
+        assert_eq!(laid(&pods), 1, "the guard and forwarding, before any pod");
+        pods.again();
+        assert_eq!(laid(&pods), 2, "and again once the people's table is there, or is gone");
+        assert!(pods.kept(), "looked after now and then (`guard`)");
+    }
+
+    /// A kithd started again beside running pods leaves their tables until the first is taken back, which
+    /// makes them: made now, for no pod, they would shut every link.
+    #[test]
+    fn people_leave_the_tables_of_pods_still_to_be_taken_back() {
+        let mut pods = Pods {
+            laid: Some(Default::default()),
+            ..test_pods()
+        };
+        let record = pods.records_dir().join("p_default_web_0");
+        std::fs::write(&record, "1 - 100.88.0.2\n").unwrap();
+        pods.pass_on().unwrap();
+        pods.again();
+        assert!(pods.laid.as_ref().unwrap().lock().unwrap().is_empty() && !pods.kept());
+        std::fs::remove_file(record).unwrap();
+        assert!(pods.kept(), "the pod went instead: the tables are kept for the people");
     }
 
     /// The pods' tables are made again when the people's table is not as it was at the last make

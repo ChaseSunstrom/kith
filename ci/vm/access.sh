@@ -117,14 +117,17 @@ print(f"{len(acked)} writes acknowledged of {len(writes)} tried, each held by al
             # level roamer (echo, and the internet by the Exit vpn: "outside", 198.51.100.1, is
             # the provider's, which no other way here reaches).
             # (The admin's Role may apply what these need, until the next Role below.)
-            printf '%s' '[{"apiVersion":"kith.dev/v1","kind":"Role","metadata":{"name":"cluster-admin"},"spec":{"rules":[{"kinds":["*"],"verbs":["get","list","watch","delete","exec"]},{"kinds":["Role","RoleBinding","Workload","Service","AccessLevel","RemotePeer","Exit","Secret"],"verbs":["apply"]}]}}]' >"$work/people-role.json"
+            printf '%s' '[{"apiVersion":"kith.dev/v1","kind":"Role","metadata":{"name":"cluster-admin"},"spec":{"rules":[{"kinds":["*"],"verbs":["get","list","watch","delete","exec"]},{"kinds":["Role","RoleBinding","Workload","Service","Volume","AccessLevel","RemotePeer","Exit","Secret"],"verbs":["apply"]}]}}]' >"$work/people-role.json"
             api 1 POST /v1/apply "$work/people-role.json" >/dev/null || fail "the admin was not allowed to apply the people's kinds"
+            # (Both on n3, which is what the volume they mount is for: n1, which ends the people's
+            # tunnels, has no pod of its own, and passes on what a phone sends all the same.)
             cat >"$work/people.json" <<EOF
-[{"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"echo","labels":{"app":"echo"}},"spec":{"replicas":1,"template":{"pod":true,"containers":[
-  {"name":"echo","image":"kith.test/pod:1","command":["/bin/pod","echo"],"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
+[{"apiVersion":"kith.dev/v1","kind":"Volume","metadata":{"name":"on3"},"spec":{"node":"n3","path":"own"}},
+ {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"echo","labels":{"app":"echo"}},"spec":{"replicas":1,"template":{"pod":true,"containers":[
+  {"name":"echo","image":"kith.test/pod:1","command":["/bin/pod","echo"],"volumeMounts":[{"volume":"on3","path":"/here"}],"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
  {"apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"echo"},"spec":{"selector":{"app":"echo"},"ports":[{"port":80}]}},
  {"apiVersion":"kith.dev/v1","kind":"Workload","metadata":{"name":"hidden","labels":{"app":"hidden"}},"spec":{"replicas":1,"template":{"pod":true,"containers":[
-  {"name":"hidden","image":"kith.test/pod:1","command":["/bin/pod","say"],"env":[{"name":"PASSWORD","value":"hidden"}],"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
+  {"name":"hidden","image":"kith.test/pod:1","command":["/bin/pod","say"],"env":[{"name":"PASSWORD","value":"hidden"}],"volumeMounts":[{"volume":"on3","path":"/here"}],"ports":[{"port":80}],"readiness":{"tcp":{"port":80}}}]}}},
  {"apiVersion":"kith.dev/v1","kind":"Service","metadata":{"name":"hidden"},"spec":{"selector":{"app":"hidden"},"ports":[{"port":80}]}}]
 EOF
             api 1 POST /v1/apply "$work/people.json" >/dev/null || fail "the Services echo and hidden were not applied"
@@ -150,6 +153,13 @@ sys.exit(1)
                 [ "$tries" -lt 300 ] || fail "the Services echo and hidden were given no address with a replica: $(units Workload echo); $(units Workload hidden)"
                 sleep 1
             done
+            any GET /v1/resources 2>/dev/null | python3 -c '
+import json, sys
+found = json.load(sys.stdin)
+found = found if isinstance(found, list) else found.get("resources", found.get("items", []))
+on = [(r["metadata"]["name"], u.get("node")) for r in found if r["kind"] == "Workload" and r["metadata"]["name"] in ("echo", "hidden") for u in (r.get("status") or {}).get("containers") or []]
+sys.exit(0 if on and all(node == "n3" for _, node in on) else f"the pods are on {on}")
+' || fail "a pod is not on n3: this has to show n1 passing packets on with no pod of its own"
             level() { # NAME SPEC: an AccessLevel
                 printf '[{"apiVersion":"kith.dev/v1","kind":"AccessLevel","metadata":{"name":"%s"},"spec":%s}]' "$1" "$2" >"$work/level-$1.json"
                 api 1 POST /v1/apply "$work/level-$1.json" >/dev/null || fail "the AccessLevel $1 was not applied"
