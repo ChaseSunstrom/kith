@@ -203,7 +203,15 @@ async fn writable_root() {
     let files = || (File::create(&out).unwrap(), File::create(&err).unwrap());
     let (o, e) = files();
     match rt.create("can", &image, &unit, o, e) {
-        Ok(made) => made.delete().map_err(|e| e.error).unwrap(),
+        Ok(made) => {
+            // (Refused, the root is read-only instead, and the container says so.)
+            let refused = made.note;
+            made.delete().map_err(|e| e.error).unwrap();
+            if let Some(why) = refused {
+                eprintln!("skipped: no overlay for this user here: {why}");
+                return fs::remove_dir_all(&dir).unwrap();
+            }
+        }
         Err(e) => {
             eprintln!("skipped: no overlay for this user here: {e}");
             return fs::remove_dir_all(&dir).unwrap();
