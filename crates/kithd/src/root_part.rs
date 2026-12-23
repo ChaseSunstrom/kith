@@ -5832,7 +5832,8 @@ mod tests {
             let file = regular();
             let dir = std::fs::File::open(state.parent().unwrap()).unwrap();
             let device = null();
-            let (pipe, _held) = UnixStream::pair().unwrap();
+            let (socket, _held) = UnixStream::pair().unwrap();
+            let (_read, pipe) = std::io::pipe().unwrap();
             let create =
                 json!({"Create": {"id": "w_a_b_0_c", "image": Image::default(), "unit": plain(), "volumes": []}});
             let held =
@@ -5856,7 +5857,7 @@ mod tests {
                 (held.clone(), vec![file.as_fd(); 3], "has 0 mounts"),
                 (create.clone(), vec![dir.as_fd(), file.as_fd()], "not a file or a pipe"),
                 (exec.clone(), vec![file.as_fd(), device.as_fd()], "not a file or a pipe"),
-                (exec.clone(), vec![file.as_fd(), pipe.as_fd()], "not a file or a pipe"),
+                (exec.clone(), vec![file.as_fd(), socket.as_fd()], "not a file or a pipe"),
                 // A layer that is no regular file would be read for ever.
                 (
                     as_call(unpack_ask(&sha(b"x"), "{}")),
@@ -5875,7 +5876,7 @@ mod tests {
             raw_ask(&end, 10, &create, &[file.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();
             assert_eq!(back["said"]["Ok"]["Made"]["pid"], 0, "{back}");
-            // A pipe and a socket are a unit's output too.
+            // A pipe is a unit's output too.
             let exec = json!({"Exec": {"id": "w_a_b_0_y", "unit": plain()}});
             raw_ask(&end, 11, &exec, &[pipe.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();

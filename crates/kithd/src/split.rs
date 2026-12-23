@@ -447,10 +447,18 @@ pub fn let_go(path: &Path) -> std::io::Result<()> {
 /// of root's: a directory at that name beside it would keep the floor from rising, or a key that was handed
 /// over from being let go.
 pub fn write_own(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    match beside_others(path) {
+        true => write_by_roots(path, bytes),
+        false => crate::pki::write_whole(path, bytes),
+    }
+}
+
+/// [`write_own`], by way of `os`, whoever may make files beside `path`.
+fn write_by_roots(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let (Some(state), Some(name), true) = (path.parent(), path.file_name(), beside_others(path)) else {
-        return crate::pki::write_whole(path, bytes);
+    let (Some(state), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("no file of the state directory"));
     };
     let mut new = name.to_os_string();
     new.push(".new");
@@ -672,7 +680,8 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
         let path = state.join(name);
         let there = std::fs::symlink_metadata(&path).is_ok();
         if to.is_some() && !there {
-            write_own(&path, nothing.as_bytes()).map_err(top.failed(name))?;
+            // (What a serving part left beside it keeps nothing from being written, before it may too.)
+            write_by_roots(&path, nothing.as_bytes()).map_err(top.failed(name))?;
         }
         // (A kithd that is one process has the file, or none, as before.)
         if to.is_none() && std::fs::read_to_string(&path).is_ok_and(|text| text == nothing) {
