@@ -1063,7 +1063,7 @@ pub fn reported(old: Option<serde_json::Value>, node: &str, said: Option<serde_j
         (unit.get("replica").and_then(Value::as_u64), text("node"))
     };
     // Stable: the units of one replica stay in the order its node gave them.
-    containers.sort_by_key(place);
+    kith_sort::by_key(&mut containers, place);
     let mut status = said.unwrap_or_else(|| old.clone());
     // (`migrations` and `off` are there from format 11 on only ([`FIELDS`]), and no build that takes its mark drops
     // them: batches C3 and C5 are both on main before an image is built.)

@@ -252,7 +252,7 @@ fn sorted(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         .flatten()
         .map(|e| e.path())
         .collect();
-    all.sort();
+    kith_sort::all(&mut all);
     all
 }
 
@@ -357,7 +357,7 @@ pub fn name_from(mac: Option<&str>) -> String {
 
 fn first_mac() -> Option<String> {
     let mut cards: Vec<_> = std::fs::read_dir("/sys/class/net").ok()?.flatten().collect();
-    cards.sort_by_key(std::fs::DirEntry::file_name);
+    kith_sort::by_key(&mut cards, std::fs::DirEntry::file_name);
     let wired = |card: &std::fs::DirEntry| {
         // (1: Ethernet. The loopback is 772.)
         let kind = std::fs::read_to_string(card.path().join("type")).ok()?;
@@ -1207,7 +1207,7 @@ impl Held {
         let union = |standing: bool| {
             let mut cards: Vec<&(u32, Has, Vec<IpAddr>)> =
                 self.cards.iter().filter(|(_, has, _)| has.dns == standing).collect();
-            cards.sort_by_key(|(card, ..)| *card);
+            kith_sort::by_key(&mut cards, |(card, ..)| *card);
             let mut servers: Vec<IpAddr> = Vec::new();
             for server in cards.into_iter().flat_map(|(_, _, offered)| offered) {
                 if !servers.contains(server) {

@@ -171,8 +171,7 @@ fn resolve_one(store: &Store, namespace: &str, claim: &DeviceClaimSpec) -> Resul
                 "Device {name} is not given to namespace {namespace} (its {NAMESPACES} label)"
             ));
         }
-        let spec: DeviceSpec =
-            kith_yaml::from_json(&device.spec).map_err(|e| format!("Device {name}: {e}"))?;
+        let spec: DeviceSpec = kith_yaml::from_json(&device.spec).map_err(|e| format!("Device {name}: {e}"))?;
         on.push((spec.node, name.clone()));
     }
     // A selector over Devices on several nodes takes those of the lowest-named: one like them
@@ -187,7 +186,7 @@ fn resolve_one(store: &Store, namespace: &str, claim: &DeviceClaimSpec) -> Resul
         return Err(format!("{what} matches devices on nodes {}", list(&nodes)));
     }
     let mut devices: Vec<String> = on.iter().map(|(_, name)| name.clone()).collect();
-    devices.sort();
+    kith_sort::all(&mut devices);
     devices.dedup();
     let client = claim.access == Some(Access::Client);
     Ok(Held {
@@ -292,7 +291,7 @@ pub fn resolve(store: &Store) -> Claims {
     // resolve run again: at most one round per grant, so a few. Upgrade if claims number in the hundreds.
     let mut grants: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut ordered = wanting.clone();
-    ordered.sort();
+    kith_sort::all(&mut ordered);
     for (key, namespace, names) in &ordered {
         for name in names {
             let claim = format!("DeviceClaim/{namespace}/{name}");
@@ -320,7 +319,7 @@ pub fn resolve(store: &Store) -> Claims {
         let is = |known: &Known| matches!(&known.found, Ok(held) if matches!(held.seat, Some((_, true))));
         names.iter().filter_map(of).any(is)
     };
-    wanting.sort_by_key(|(key, namespace, names)| {
+    kith_sort::by_key(&mut wanting, |(key, namespace, names)| {
         (!recorded.contains(key.as_str()), client(namespace, names), key.clone())
     });
     let (mut claims, mut holders, asked) = 'rounds: loop {

@@ -1409,7 +1409,7 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     let voters: Vec<u64> = membership.voter_ids().collect();
     let by_name = |ids: Vec<u64>| {
         let mut names: Vec<String> = ids.into_iter().map(name).collect();
-        names.sort();
+        kith_sort::all(&mut names);
         names
     };
     let learners = membership.nodes().map(|(id, _)| *id).filter(|id| !voters.contains(id));

@@ -366,7 +366,7 @@ pub async fn osv(base: &str, found: &Found) -> Result<(Vec<Hit>, usize), String>
         // (Pages past the most: what was read is shown, and the package is counted, not called clean.)
         incomplete += pending.len();
         for (package, mut ids) in batch.iter().zip(ids) {
-            ids.sort();
+            kith_sort::all(&mut ids);
             ids.dedup();
             if !ids.is_empty() {
                 hits.push(Hit {

@@ -502,7 +502,7 @@ fn list(root: &File, path: &str) -> Result<Value, String> {
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
         found.push((!is_dir, name));
     }
-    found.sort();
+    kith_sort::all(&mut found);
     let truncated = found.len() > LISTED;
     let mut entries: Vec<Value> = Vec::new();
     for (_, name) in found.into_iter().take(LISTED) {

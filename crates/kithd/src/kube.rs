@@ -872,7 +872,7 @@ fn kept(store: &Store, key: &str) -> Vec<Kept> {
             }),
         }
     }
-    found.sort_by_key(|held| held.revision);
+    kith_sort::by_key(&mut found, |held| held.revision);
     found
 }
 
@@ -1709,7 +1709,7 @@ fn patched(live: &mut Value, patch: Value, strategic: bool, ssa: bool) {
             && let Some(by) = have.first().and_then(|first| merge_key(&list, first))
         {
             let place = |item: &Value| order.iter().position(|named| named[by] == item[by]);
-            have.sort_by_key(|item| place(item).unwrap_or(usize::MAX));
+            kith_sort::by_key(have, |item| place(item).unwrap_or(usize::MAX));
         }
     }
     if let Some(keep) = keep {
@@ -2459,7 +2459,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
             found.extend(theirs.map(|theirs| (other.name.clone(), other.version.clone(), theirs)));
         }
     }
-    found.sort();
+    kith_sort::all(&mut found);
     found.dedup();
     if !found.is_empty() && !force {
         return Err(conflicts(&found));
@@ -2484,7 +2484,7 @@ fn apply(live: Option<Value>, config: Value, who: &str, version: &str, force: bo
         .filter(|at| !others.iter().any(|other| held_under(&other.fields, at)))
         .filter(|at| !shielded(at, &others))
         .collect();
-    gone.sort_by_key(|at| std::cmp::Reverse(at.len()));
+    kith_sort::by_key(&mut gone, |at| std::cmp::Reverse(at.len()));
     let mut object = live.clone();
     patched(&mut object, config, true, true);
     // (An item that goes whole goes first: its key is found while it is whole, and no field of it

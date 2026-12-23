@@ -825,7 +825,7 @@ pub fn step_among(
         .filter(|node| node.up && !node.trial && node.failed.as_ref().is_none_or(|(version, _)| version != target))
         .copied()
         .collect();
-    waiting.sort_by_key(|node| (node.voter, node.leader, node.name.clone()));
+    kith_sort::by_key(&mut waiting, |node| (node.voter, node.leader, node.name.clone()));
     let voters_up = trial.is_none() && nodes.iter().filter(|node| node.voter).all(|node| node.up);
     // With `waitForIdleSeats` a node whose seat is busy is not picked, until `idleWaitSeconds` from
     // when it was first held back (a seat that says idle, or none, lets it go once it fits, and
@@ -1640,7 +1640,7 @@ impl Keys {
             );
         }
         let mut named: Vec<String> = named.iter().map(|key| key.to_ascii_lowercase()).collect();
-        named.sort();
+        kith_sort::all(&mut named);
         Ok(Some(format!("{SINCE}{version}\n{}\n", named.join("\n"))))
     }
 
@@ -1698,7 +1698,7 @@ const SINCE: &str = "# since ";
 /// other signed text of kith's begins with. `sh os/update.sh --handover` writes the same.
 fn handover_text(version: &str, header: &[u8], keys: &[String]) -> Vec<u8> {
     let mut keys: Vec<String> = keys.iter().map(|key| key.trim().to_ascii_lowercase()).collect();
-    keys.sort();
+    kith_sort::all(&mut keys);
     let sum = crate::pki::hex(ring::digest::digest(&ring::digest::SHA256, header).as_ref());
     format!("kith os-release keys v1\n{version}\n{sum}\n{}\n", keys.join("\n")).into_bytes()
 }

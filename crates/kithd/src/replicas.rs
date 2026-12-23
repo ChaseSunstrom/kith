@@ -198,14 +198,14 @@ pub fn writes(
             replicas.extend(crate::blobs::holders(&key, &free, short).into_iter().map(String::from));
         }
         replicas.truncate(copies as usize - 1);
-        replicas.sort();
+        kith_sort::all(&mut replicas);
         // (Said once, while the Volume asks for more copies than the nodes there can hold.)
         let held = 1 + replicas.len();
         let short = (held < copies as usize)
             .then(|| format!("{held} of {copies} copies: no other node for the rest"))
             .map_or(Value::Null, Value::from);
         let mut was = names(&status["replicas"]);
-        was.sort();
+        kith_sort::all(&mut was);
         // (When a node synced counts only while it is a replica: one picked again starts over.)
         let mut synced = status["synced"].as_object().cloned().unwrap_or_default();
         let before = synced.len();
@@ -322,7 +322,7 @@ pub fn handover_writes(
                     // its stop stays in the old node's `.PATH.was-TIME`; a freeze if that matters.
                     let mut replicas: Vec<String> = replicas.into_iter().filter(|r| r != to).collect();
                     replicas.push(dir.node.clone());
-                    replicas.sort();
+                    kith_sort::all(&mut replicas);
                     let mut fields = nulled(&["handover", "handover-done", "handover-error"]);
                     fields.insert("primary".into(), to.into());
                     fields.insert(EPOCH.into(), json!(epoch(to)));
@@ -1073,7 +1073,7 @@ pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Recei
             due
         };
         // (What a drain waits for goes before the rest: its wait is for one transfer.)
-        due.sort_by_key(|(.., ask)| ask.is_none());
+        kith_sort::by_key(&mut due, |(.., ask)| ask.is_none());
         for (key, dir, there, ask) in due {
             tried.insert(key.clone(), now);
             // (The node that has the Volume, and not another at its address: its files are its own.)

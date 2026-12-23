@@ -397,7 +397,7 @@ fn forget(state: &Path, id: &Id) -> io::Result<()> {
     for item in std::fs::read_dir(&dir)? {
         files.push(item?.path());
     }
-    files.sort_by_key(|path| path.file_name().is_some_and(|name| name == ERASING));
+    kith_sort::by_key(&mut files, |path| path.file_name().is_some_and(|name| name == ERASING));
     for path in files {
         let file = std::fs::OpenOptions::new().write(true).open(&path)?;
         file.write_all_at(&vec![0; file.metadata()?.len() as usize], 0)?;
@@ -631,7 +631,7 @@ fn entries_of(state: &Path, serial: &str, ready: bool) -> Vec<Id> {
             (entry.ready == ready && entry.serial == serial).then_some(id)
         })
         .collect();
-    found.sort();
+    kith_sort::all(&mut found);
     found
 }
 

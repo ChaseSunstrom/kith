@@ -1,0 +1,9 @@
+[package]
+name = "kith-sort"
+description = "Sorting short lists by one compiled sort, not one for each type and order"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

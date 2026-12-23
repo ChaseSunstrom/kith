@@ -217,7 +217,7 @@ where
     Fut: Future<Output = Result<String, Unmade>>,
 {
     let last = answered.lock().expect("nothing panics holding this").clone();
-    holders.sort_by_key(|holder| Some(&holder.name) != last.as_ref());
+    kith_sort::by_key(&mut holders, |holder| Some(&holder.name) != last.as_ref());
     let mut first = None;
     for holder in holders {
         let (name, address) = (holder.name.clone(), holder.address.clone());

@@ -552,7 +552,7 @@ impl ImageStore {
             }
             !used
         });
-        found.sort_by(|(a, at), (b, bt)| (at, a).cmp(&(bt, b)));
+        kith_sort::by(&mut found, |(a, at), (b, bt)| (at, a).cmp(&(bt, b)));
         Ok(found
             .into_iter()
             .map(|(hex, used)| (format!("sha256:{hex}"), used))

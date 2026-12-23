@@ -370,8 +370,8 @@ pub fn wanted(
         }
         out.people.push((one.person.clone(), one.peer.clone()));
     }
-    out.levels.sort_by(|a, b| a.0.cmp(&b.0));
-    out.people.sort_by_key(|(person, _)| person.offset);
+    kith_sort::by(&mut out.levels, |a, b| a.0.cmp(&b.0));
+    kith_sort::by_key(&mut out.people, |(person, _)| person.offset);
     out.notes = notes;
     out
 }

@@ -1871,7 +1871,7 @@ pub fn log_of(resource: &Resource, unit: Option<&str>, replica: u32) -> Result<(
         "NodeWorkload" if !numbered => (replica == 0, String::new()),
         "NodeWorkload" => {
             let mut numbers = bound(resource);
-            numbers.sort_unstable();
+            kith_sort::all(&mut numbers);
             let list: Vec<_> = numbers.iter().map(u32::to_string).collect();
             let said = match list.is_empty() {
                 true => ": it has no copies".to_string(),
@@ -4184,7 +4184,7 @@ fn hides_resolv(mounts: &[kith_runtime::Mount]) -> Option<String> {
 /// Puts `mounts` in the order the runtime binds them: parents first, so a mount over a directory
 /// never hides a mount made under it. Stable, so mounts at one depth keep the order they came in.
 fn bind_order(mounts: &mut [kith_runtime::Mount]) {
-    mounts.sort_by_key(|m| Path::new(&m.container).components().count());
+    kith_sort::by_key(mounts, |m| Path::new(&m.container).components().count());
 }
 
 /// What a unit of replica `replica` mounts, from the Volumes its workload's mounts come to: only a

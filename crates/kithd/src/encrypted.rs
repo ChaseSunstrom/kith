@@ -583,7 +583,7 @@ fn plan(exists: bool, said: &[Said]) -> Plan {
         _ => None,
     };
     let mut keys: Vec<_> = said.iter().filter_map(key).collect();
-    keys.sort_unstable_by(|a, b| a.as_slice().cmp(b.as_slice()));
+    kith_sort::by(&mut keys, |a, b| a.as_slice().cmp(b.as_slice()));
     keys.dedup();
     match (keys.is_empty(), exists, said.contains(&Said::None)) {
         (false, ..) => Plan::Open(keys),
@@ -1127,7 +1127,7 @@ fn files_held(state: &Path) -> Option<Vec<String>> {
             names.push(format!("{namespace}/{name}"));
         }
     }
-    names.sort_unstable();
+    kith_sort::all(&mut names);
     Some(names)
 }
 

@@ -353,7 +353,7 @@ fn merge(
     end: u64,
     mut locals: Vec<(String, Option<Local>)>,
 ) -> serde_json::Value {
-    locals.sort_by(|a, b| a.0.cmp(&b.0));
+    kith_sort::by(&mut locals, |a, b| a.0.cmp(&b.0));
     let (mut nodes, mut workloads) = (BTreeMap::new(), BTreeMap::new());
     for (name, local) in locals {
         let Some(Local { node, workloads: work }) = local else {

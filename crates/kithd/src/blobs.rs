@@ -163,7 +163,7 @@ impl Drop for Incoming {
 pub fn holders<'a>(name: &str, nodes: &[&'a str], copies: usize) -> Vec<&'a str> {
     let score = |node: &&str| *blake3::hash(format!("{name}/{node}").as_bytes()).as_bytes();
     let mut nodes = nodes.to_vec();
-    nodes.sort_by_key(score);
+    kith_sort::by_key(&mut nodes, score);
     nodes.truncate(copies.max(1));
     nodes
 }

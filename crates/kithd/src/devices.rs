@@ -167,7 +167,7 @@ fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = listed
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
-    names.sort();
+    kith_sort::all(&mut names);
     names
 }
 

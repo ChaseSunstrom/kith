@@ -25,6 +25,8 @@ confine-probe = []
 flate2 = "1"
 
 [dependencies]
+# Short lists sorted by one compiled sort.
+kith-sort = { path = "../kith-sort" }
 # The same decoder used by kith-runtime, for clients that need plain UI files.
 flate2 = "1"
 # The same as kith-runtime pulls images with.

@@ -254,7 +254,9 @@ impl Naps {
         // most recently met. (A Service left out is not said, so the control node may let it sleep early:
         // that is logged, once for each time it starts.)
         let mut met: Vec<(&String, &Service)> = inner.services.iter().collect();
-        met.sort_by_key(|(_, met)| (met.held == 0, met.open == 0, std::cmp::Reverse(met.seen)));
+        kith_sort::by_key(&mut met, |(_, met)| {
+            (met.held == 0, met.open == 0, std::cmp::Reverse(met.seen))
+        });
         let left = met.len().saturating_sub(SAID_MAX);
         if left > 0 {
             if !self.cut.swap(true, Ordering::Relaxed) {

@@ -511,7 +511,7 @@ fn agreed_by_voters(others: &[i64], voters: usize) -> Option<i64> {
     }
     // Every pair must agree. Two voters on opposite sides of a median
     // can each be within the tolerance of it yet twice that far apart.
-    far.sort_unstable();
+    kith_sort::all(&mut far);
     let mut start = 0;
     let mut best = &far[..0];
     for (end, &offset) in far.iter().enumerate() {

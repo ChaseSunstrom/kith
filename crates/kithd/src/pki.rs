@@ -378,7 +378,7 @@ impl Ca {
     /// again for them, with the same key.
     pub fn lan(&self, named: &[String]) -> Fallible<Arc<LanCa>> {
         let mut domains = kith_api::kinds::lan_domains(named);
-        domains.sort();
+        kith_sort::all(&mut domains);
         domains.dedup();
         let mut held = self.lan.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lan) = held.as_ref().filter(|lan| lan.domains == domains) {

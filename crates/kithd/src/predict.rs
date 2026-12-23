@@ -90,7 +90,7 @@ pub fn authenticode(pe: &[u8]) -> Result<Hash, String> {
         let at = table + 40 * i;
         raw.push((le32(pe, at + 20)?, le32(pe, at + 16)?));
     }
-    raw.sort();
+    kith_sort::all(&mut raw);
     for (start, size) in raw.into_iter().filter(|r| r.1 > 0) {
         hashed.update(take(pe, start, size)?);
         sum += size;

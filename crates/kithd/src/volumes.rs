@@ -230,7 +230,7 @@ fn bind(store: &Store, vols: &BTreeMap<String, Vol>) -> Bound {
 fn bind_with(store: &Store, vols: &BTreeMap<String, Vol>, labels: &dyn Fn(&str) -> Option<Labels>) -> Bound {
     let asked: RefCell<BTreeMap<String, Option<Labels>>> = RefCell::default();
     let mut claims: Vec<&Resource> = store.list(Some("VolumeClaim")).collect();
-    claims.sort_by_key(|claim| claim.key());
+    kith_sort::by_key(&mut claims, |claim| claim.key());
     let (mut bound, mut taken) = (BTreeMap::new(), BTreeMap::new());
     for claim in &claims {
         let key = claim.key();

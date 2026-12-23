@@ -1714,7 +1714,7 @@ impl Shared {
             });
             controls.collect::<Vec<_>>()
         };
-        peers.sort_unstable_by_key(|(id, _)| (Some(*id) != leader, *id));
+        kith_sort::by_key(&mut peers, |(id, _)| (Some(*id) != leader, *id));
         if !peers.is_empty() {
             let offset = round % peers.len();
             peers.rotate_left(offset);

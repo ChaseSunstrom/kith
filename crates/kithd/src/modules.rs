@@ -177,7 +177,9 @@ impl Tree {
             .map(|(_, module)| module)
             .collect();
         // (Stable: the rest stay in modules.alias order.)
-        matched.sort_by_key(|m| LOAD_FIRST.iter().position(|f| f == m).unwrap_or(LOAD_FIRST.len()));
+        kith_sort::by_key(&mut matched, |m| {
+            LOAD_FIRST.iter().position(|f| f == m).unwrap_or(LOAD_FIRST.len())
+        });
         for module in matched {
             let Some((_, needs)) = self
                 .deps

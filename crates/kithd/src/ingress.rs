@@ -231,7 +231,7 @@ fn exposed_in(
     let kept = crate::resource_index(kept);
     let mut services: Vec<&Resource> = store.list(Some("Service")).collect();
     // (Stable: of the same age, by key.)
-    services.sort_by_key(|service| born(service));
+    kith_sort::by_key(&mut services, |service| born(service));
     if view {
         // A view keeps no history (a Service in it is as old as its last change), so there the
         // store's own word goes first: a Service the leader's status says was refused is last.
@@ -239,7 +239,7 @@ fn exposed_in(
             let status = service.status.as_ref();
             status.is_some_and(|status| status["expose"]["state"] == "refused")
         };
-        services.sort_by_key(said_refused);
+        kith_sort::by_key(&mut services, said_refused);
         // And one it has not reported on yet (no `address`) is not served where another
         // claims its host: which came first is the leader's word, not this view's.
         let host = |service: &Resource| service.spec["expose"]["host"].as_str().map(str::to_ascii_lowercase);

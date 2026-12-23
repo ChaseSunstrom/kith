@@ -265,7 +265,7 @@ pub fn people_rules() -> Result<Vec<PeopleRule>> {
                 .map(|priority| (priority, v6, source, table)),
         );
     }
-    seen.sort();
+    kith_sort::all(&mut seen);
     Ok(seen)
 }
 

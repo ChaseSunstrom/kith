@@ -245,7 +245,7 @@ fn reaching(members: &[Member], shook: &BTreeMap<Key, Option<Duration>>) -> Vec<
         .filter(|member| shook_lately(shook, &member.key))
         .map(|member| member.name.clone())
         .collect();
-    names.sort();
+    kith_sort::all(&mut names);
     names
 }
 
@@ -322,7 +322,7 @@ fn members(
     // the later ones are left out, so every node agrees on one peer for the key. (A copier named
     // before the real node still takes the key from it, as both were left out before: it cannot
     // read what is sent to the key, and a node writes only its own status, T-0649.)
-    members.sort_by(|a, b| a.name.cmp(&b.name));
+    kith_sort::by(&mut members, |a, b| a.name.cmp(&b.name));
     let mut seen = BTreeSet::new();
     members.retain(|member| seen.insert(member.key));
     known.retain(|key, _| members.iter().any(|member| member.key == *key));

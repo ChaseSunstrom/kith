@@ -219,7 +219,7 @@ fn keeps(n: &Node, r: &Replica, grace: Duration) -> bool {
 /// whose `Debug` text sorts first wins, so the choice never depends on input order.
 fn unique<T: std::fmt::Debug>(items: &[T], name: fn(&T) -> &str) -> Vec<&T> {
     let mut v: Vec<(&str, String, &T)> = items.iter().map(|x| (name(x), format!("{x:?}"), x)).collect();
-    v.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    kith_sort::by(&mut v, |a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     v.dedup_by_key(|x| x.0);
     v.into_iter().map(|x| x.2).collect()
 }
@@ -377,7 +377,7 @@ pub fn node_workload(nodes: &[Node], selector: &Labels, grace: Duration) -> Vec<
         })
         .map(|n| n.name.clone())
         .collect();
-    names.sort();
+    kith_sort::all(&mut names);
     names.dedup();
     names
 }

@@ -99,7 +99,7 @@ pub fn missing(state: &Path, seen: &[Id]) -> Vec<Gone> {
             })
         })
         .collect();
-    gone.sort_by(|a, b| a.id.cmp(&b.id));
+    kith_sort::by(&mut gone, |a, b| a.id.cmp(&b.id));
     gone
 }
 

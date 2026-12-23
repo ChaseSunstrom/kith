@@ -197,7 +197,7 @@ pub fn list<D: Dev>(
             }
         })
         .collect();
-    seen.sort_by(|a, b| a.disk.cmp(&b.disk));
+    kith_sort::by(&mut seen, |a, b| a.disk.cmp(&b.disk));
     let ids: Vec<Id> = seen.iter().filter_map(|one| boot::id_of(&one.what).copied()).collect();
     boot::status(&seen, &boot::missing(state, &ids))
 }

@@ -434,7 +434,7 @@ fn report(plan: &Plan, listener: std::net::TcpListener, mut store: std::fs::File
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .collect();
-    names.sort();
+    kith_sort::all(&mut names);
     let on_disk = std::fs::File::open("/etc/passwd").is_ok() || std::fs::read_dir("/dev").is_ok();
     say(format!("root {names:?}"));
     say(format!("disk {}", word(!on_disk)));

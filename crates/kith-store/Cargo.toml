@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# Short lists sorted by one compiled sort.
+kith-sort = { path = "../kith-sort" }
 kith-api = { workspace = true, features = ["signing"] }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }

@@ -264,7 +264,7 @@ fn pack<W: std::io::Write>(
     let mut names = listed
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<Vec<_>, _>>()?;
-    names.sort();
+    kith_sort::all(&mut names);
     for name in names {
         // (One that is gone since it was listed is no part of the archive.)
         if let Ok(seen) = std::fs::symlink_metadata(within(dir, &name)) {

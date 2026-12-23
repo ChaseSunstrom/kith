@@ -92,7 +92,7 @@ pub fn disks(sys: &Path, booted: Option<&str>) -> Vec<Disk> {
             })
         })
         .collect();
-    found.sort_by(|a, b| a.name.cmp(&b.name));
+    kith_sort::by(&mut found, |a, b| a.name.cmp(&b.name));
     found
 }
 

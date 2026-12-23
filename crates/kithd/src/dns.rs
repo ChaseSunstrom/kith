@@ -216,7 +216,7 @@ fn compose_names(
             view.networks.insert(key, groups.keys().cloned().collect());
             for (network, mut aliases) in groups {
                 aliases.push(resource.metadata.name.clone());
-                aliases.sort_unstable();
+                kith_sort::all(&mut aliases);
                 aliases.dedup();
                 for alias in aliases {
                     view.names
