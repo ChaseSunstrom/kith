@@ -459,7 +459,39 @@ mod tests {
             let (code, said) = voters.send(n, "append", json!(beat)).await;
             assert!(code == 403 && said.contains("of a later term"), "{code} {said}");
         }
+        let past = end(&voters.nodes[0].0).await;
+        assert_eq!(past.leader_id.term, 1 << 62);
         assert!(voters.go_on("after").await);
+        // What was committed since is of an ordinary term again. The entry is still held, so it may be named: by the
+        // next leader too, as it looks for where the other's log ends. And a snapshot that ends with it is held.
+        let ends = voters.agreed().await;
+        assert!(ends.index > past.index && ends < past, "{ends:?}");
+        let vote = Vote::new_committed(voters.term(0).max(voters.term(1)) + 1, id);
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let mut beat = append(vote);
+            (beat.prev_log_id, beat.leader_commit) = (Some(past), Some(ends));
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            let mut old = whole(shared, vote).await;
+            old.meta.last_log_id = Some(past);
+            let (code, said) = voters.send(n, "snapshot", json!(old)).await;
+            assert!(code == 200 && said.contains("Ok"), "{code} {said}");
+            assert_eq!(
+                (applied(shared), end(shared).await),
+                (ends, ends),
+                "it does not go back"
+            );
+        }
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let since = Instant::now();
+            while shared.raft.metrics().borrow().current_leader != Some(shared.raft.metrics().borrow().id) {
+                assert!(since.elapsed() < Duration::from_secs(60), "{n} does not lead");
+                shared.raft.trigger().elect().await.unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(voters.go_on(&format!("led-{n}")).await);
+            voters.agreed().await;
+        }
     }
 
     /// Not held (docs/adr-taken-node.md): over the ceiling, two that are further apart than [`NEAR`] do not come

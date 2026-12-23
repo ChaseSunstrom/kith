@@ -162,29 +162,23 @@ impl Log {
         Ok(())
     }
 
-    /// One of `ids` that no log with `committed` in it has: there is one entry at each place, and none is of an
+    /// One of `ids` that is in no log with `committed` in it: there is one entry at each place, and none is of an
     /// earlier leader than the one before it. So one ahead of `committed` can be told too, and one purged into the
     /// snapshot where its leader is later than the last purged one's. None where this log cannot tell: a purged
     /// entry is not known by its id any more. (`committed` itself is in memory: a quiet heartbeat reads nothing.)
+    ///
+    /// What this log holds is asked first, and that very entry is let through: one that was taken with a later
+    /// term than its leader's, before that was refused, is out of order with all that came after it.
     pub fn contradicts(
         &self,
         committed: LogId<u64>,
         ids: impl IntoIterator<Item = LogId<u64>>,
     ) -> Result<Option<Contradiction>, String> {
         let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
-        let mut behind = Vec::new();
-        for id in ids {
-            if apart(&id, &committed) {
-                return Ok(Some(Contradiction {
-                    theirs: id,
-                    ours: committed,
-                }));
-            }
-            if id.index < committed.index {
-                behind.push(id);
-            }
-        }
-        if behind.is_empty() {
+        let ids = ids.into_iter().filter(|id| *id != committed);
+        let doubtful = |id: &LogId<u64>| id.index <= committed.index || apart(id, &committed);
+        let ids: Vec<_> = ids.filter(doubtful).collect();
+        if ids.is_empty() {
             return Ok(None);
         }
         // (In one transaction: a purge between the two would hide a place.)
@@ -194,11 +188,20 @@ impl Log {
         let purged = meta.get("purged").map_err(|e| read(&e))?;
         let purged = purged.map(|id| serde_json::from_slice::<LogId<u64>>(id.value()));
         let purged = purged.transpose().map_err(|e| read(&e))?;
-        for id in behind {
+        for id in ids {
             let entry = log.get(id.index).map_err(|e| read(&e))?;
             let entry = entry.map(|entry| serde_json::from_slice::<Entry<TypeConfig>>(entry.value()));
             let held = entry.transpose().map_err(|e| read(&e))?.map(|entry| entry.log_id);
-            if let Some(ours) = held.or(purged).filter(|ours| apart(&id, ours)) {
+            if held == Some(id) {
+                continue;
+            }
+            // (What is held ahead of `committed` is not committed: it says nothing against `id`.)
+            let held = held.filter(|held| held.index <= committed.index).or(purged);
+            let ours = [held, Some(committed)]
+                .into_iter()
+                .flatten()
+                .find(|ours| apart(&id, ours));
+            if let Some(ours) = ours {
                 return Ok(Some(Contradiction { theirs: id, ours }));
             }
         }

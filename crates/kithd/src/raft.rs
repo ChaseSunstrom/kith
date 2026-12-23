@@ -300,11 +300,12 @@ fn fits(
 /// ends: the leader would count this node's word for what it does not hold, and this node go back behind what it
 /// applied, and stop. (Of an older vote: as in [`fits`]. A replaced leader's log may end with what was never
 /// committed.) Asked with the turn held, which no commit from a leader passes, until openraft has the message.
+/// What is committed here, where it was compared.
 async fn agrees(
     shared: &Shared,
     vote: &Vote<NodeId>,
     positions: impl IntoIterator<Item = Option<LogId<NodeId>>>,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<Option<LogId<NodeId>>, (StatusCode, String)> {
     let failed = |e: String| (StatusCode::SERVICE_UNAVAILABLE, e);
     let held = shared
         .raft
@@ -312,11 +313,11 @@ async fn agrees(
         .await;
     let (held, committed) = held.map_err(|e| failed(e.to_string()))?;
     let Some(committed) = committed.filter(|_| *vote >= held) else {
-        return Ok(());
+        return Ok(None);
     };
     let positions = positions.into_iter().flatten();
     let told = shared.local_log.contradicts(committed, positions).map_err(failed)?;
-    let Some(told) = told else { return Ok(()) };
+    let Some(told) = told else { return Ok(Some(committed)) };
     let why = format!(
         "it names {}, and {} is committed here: a machine that led told the voters different things, or an old copy \
          of the store was put back beside a newer one. They cannot go on together, and a restart does not help: see \
@@ -571,7 +572,12 @@ async fn snapshot(
                 // No append commits anything between this and the install.
                 let appends = shared.append_turn.clone().lock_owned().await;
                 fits(&shared, &from, None, ends)?;
-                agrees(&shared, &from, [ends[0]]).await?;
+                // One that ends where this node is already is held. (openraft would go back to it, were its last
+                // entry of a later term than what came after it here.)
+                let committed = agrees(&shared, &from, [ends[0]]).await?;
+                if committed.is_some_and(|committed| ends[0].is_none_or(|end| end.index <= committed.index)) {
+                    return Ok(Json(Ok(InstallSnapshotResponse { vote })));
+                }
                 let installed = tokio::spawn(async move {
                     let _turn = turn;
                     let mut install = pin!(shared.raft.install_full_snapshot(from, snapshot));
