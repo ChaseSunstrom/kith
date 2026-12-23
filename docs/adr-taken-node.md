@@ -472,9 +472,10 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   going on. That was so before. It ends when the machine is shut out or switched off.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed
   past what the others take, for as long as their clocks are behind. Setting its clock right does not help: the
-  term it took stays. **On kith OS a taken leader can bring this about**: a node follows the time of a leader
-  that says a time server set its own clock, by any step, over the operator's server too (crates/kithd/src/clock.rs).
-  Limiting a leader's word on a clock that is set is T-1838.
+  term it took stays. On kith OS a taken leader could bring this about, as a node followed its time by any step.
+  Since T-1838 one leader's word, marked as a time server's or not, moves a set clock by ten seconds in all until
+  that node starts again (crates/kithd/src/clock.rs); more takes the operator's server or a strict majority of
+  the voters. Two taken voters of three are that majority. A clock that is not set yet takes the first answer.
 - A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
   near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
   the time. Set its clock or name a server (`kith.ntp`). One that starts in 1970 cannot join any cluster before
