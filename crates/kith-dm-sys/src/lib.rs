@@ -2239,7 +2239,6 @@ pub fn opened_beneath(dir: BorrowedFd, name: &std::ffi::CStr, flags: i32, mode: 
 }
 
 fn walk(dir: &Path, part: &str, xdev: bool, own: bool) -> Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt;
     let steps: Vec<&str> = part
         .split('/')
         .filter(|step| !step.is_empty() && *step != ".")
@@ -2247,12 +2246,7 @@ fn walk(dir: &Path, part: &str, xdev: bool, own: bool) -> Result<OwnedFd> {
     if part.starts_with('/') || steps.is_empty() || steps.contains(&"..") {
         return Err(Error::other(format!("`{part}` is not a path under the directory")));
     }
-    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let mut at: OwnedFd = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(dir)?
-        .into();
+    let mut at = open_path(dir, libc::O_DIRECTORY)?;
     for step in steps {
         let name = std::ffi::CString::new(step).map_err(Error::other)?;
         at = match one_step(&at, &name, xdev, false) {
@@ -2476,7 +2470,7 @@ mod tests {
                     .into_iter()
                     .any(|line| line.contains("O_PATH") || line.contains("0o10_000_000"));
                 // (`confine.rs` looks for such descriptors, and makes one on this machine to find.)
-                let own = file.ends_with("kithd/src/confine.rs") || file.ends_with("kith-dm-sys/src/lib.rs");
+                let own = file.ends_with("kithd/src/confine.rs");
                 assert!(
                     !path || own,
                     "{}:{}: use kith_dm_sys::open_path",
