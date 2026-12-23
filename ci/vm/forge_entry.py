@@ -19,6 +19,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 
 key, cluster, expires, nonce, signed_file = sys.argv[1:6]
 carried_file = sys.argv[6] if len(sys.argv) > 6 else signed_file
@@ -37,6 +38,9 @@ with tempfile.NamedTemporaryFile() as file:
 header = f"v1; who=local socket; target=*; expires={expires}; nonce={nonce}; sig={base64.b64encode(sig).decode()}"
 entry = {
     "Signed": {
+        # (The leader's time, which a store in format 5 or later refuses a signed entry without: a forged one
+        # has it too, so it is refused for what is wrong with it. This machine's; 300 s off is let pass.)
+        "proposed_at": int(time.time()),
         "header": header,
         "method": "POST",
         "path": "/v1/apply",

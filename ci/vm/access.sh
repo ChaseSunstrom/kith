@@ -443,7 +443,8 @@ for r in sorted(found, key=lambda r: r["metadata"]["name"]):
             forge changed
             grep -q '"applied":false' "$work/forged.json" || fail "a signed entry with its body changed was applied: $(cat "$work/forged.json")"
             # (3) a Signed entry with a replayed nonce: the first of the two ConfigMaps, which the second has since replaced.
-            cp "$work/first.entry" "$work/replayed.entry"
+            # (With the time of now, as a leader that replays one would give it: nothing signed says when it is proposed.)
+            entry replayed 2 1 first
             forge replayed
             grep -q '"applied":false' "$work/forged.json" || fail "a signed entry with a nonce taken was applied: $(cat "$work/forged.json")"
             # (4) the signature kept whole, and the body it signed, but a command that is not what they make:
