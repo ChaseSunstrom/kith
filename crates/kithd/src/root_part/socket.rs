@@ -25,7 +25,6 @@ use kith_dm_sys::{MOST_FDS, recv_fds, send_fds};
 use std::io::ErrorKind;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -1083,12 +1082,7 @@ fn source(state: &Path, hostpaths: bool, host: &Path) -> Result<OwnedFd, String>
         return refused("not a directory a unit's mounts are made from (hostPaths is off)");
     }
     // (An admin's path may have links of theirs on the way: opened once, wherever it leads.)
-    let held = File::options()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
-        .open(host)
-        .map(OwnedFd::from)
-        .map_err(failed)?;
+    let held = kith_dm_sys::open_path(host, 0).map_err(failed)?;
     let real = std::fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).map_err(failed)?;
     match bases.iter().any(|base| real.starts_with(base)) {
         true => refused("a link into kithd's own directories"),

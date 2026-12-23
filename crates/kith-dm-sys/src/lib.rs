@@ -779,6 +779,22 @@ pub fn open_entry(dir: std::os::fd::RawFd, name: &std::ffi::CStr) -> Result<Owne
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// What is at `path`, opened as a path (`O_PATH`, with `flags`): held, and not opened as what it is, so that a
+/// FIFO there blocks nobody, a device does nothing and a socket's file is no error. Not by `OpenOptions`: where
+/// kithd is built for musl, as a node's is, `std` takes `O_PATH` for a part of the access mode and drops it from
+/// `custom_flags`.
+pub fn open_path(path: &Path, flags: i32) -> Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open reads `name`, which lives through the call.
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: opened just now, and nobody else's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// `prctl(PR_CAPBSET_DROP, cap)`: takes capability number `cap` out of the bounding set of
 /// the calling thread (and so of what it starts afterwards). The set is per thread: a thread
 /// made before this keeps its own. Needs CAP_SETPCAP.
@@ -2400,6 +2416,77 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    /// Held and not opened: a FIFO with nobody at its other end does not wait, and a socket's file is no error.
+    #[test]
+    fn what_is_opened_as_a_path_is_not_opened_as_what_it_is() {
+        let dir = std::env::temp_dir().join(format!("kith-open-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _listens = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+        let name = std::ffi::CString::new(dir.join("f").to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads `name`, which lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        for (at, flags) in [("s", 0), ("f", 0), ("l", 0), ("l", libc::O_NOFOLLOW)] {
+            let held = open_path(&dir.join(at), flags).unwrap();
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.as_raw_fd())).unwrap();
+            let had = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+            let had = i32::from_str_radix(had.trim(), 8).unwrap();
+            assert_eq!(had & libc::O_PATH, libc::O_PATH, "{at}");
+            assert_eq!(had & libc::O_CLOEXEC, libc::O_CLOEXEC, "{at}");
+            let is = File::from(held).metadata().unwrap();
+            assert_eq!(is.file_type().is_symlink(), flags != 0, "{at}");
+        }
+        assert!(open_path(&dir.join("f"), libc::O_DIRECTORY).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `O_PATH` given to `custom_flags` is there on this machine and gone in the kithd a node runs, which is built
+    /// for musl ([`open_path`]). No test of this machine's shows that, so the source is read for it.
+    #[test]
+    fn nothing_is_opened_as_a_path_by_custom_flags() {
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => sources(&path, found),
+                    false if path.extension().is_some_and(|its| its == "rs") => found.push(path),
+                    false => {}
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for one in std::fs::read_dir(crates).unwrap() {
+            let src = one.unwrap().path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        let mut seen = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for at in (0..lines.len()).filter(|at| lines[*at].contains(".custom_flags(")) {
+                seen += 1;
+                let said = lines[at.saturating_sub(5)..=at]
+                    .iter()
+                    .filter(|line| !line.trim().starts_with("//"));
+                let path = said
+                    .into_iter()
+                    .any(|line| line.contains("O_PATH") || line.contains("0o10_000_000"));
+                // (`confine.rs` looks for such descriptors, and makes one on this machine to find.)
+                let own = file.ends_with("kithd/src/confine.rs") || file.ends_with("kith-dm-sys/src/lib.rs");
+                assert!(
+                    !path || own,
+                    "{}:{}: use kith_dm_sys::open_path",
+                    file.display(),
+                    at + 1
+                );
+            }
+        }
+        assert!(seen > 5, "the places were not found: {seen}");
+    }
 
     #[test]
     fn what_is_made_for_the_node_is_its_own_under_a_directory_of_everybodys() {

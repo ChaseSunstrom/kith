@@ -176,12 +176,8 @@ pub fn make_images(state: &Path, images: &[Image]) -> Result<(), String> {
         }
         // The file itself, never what a link there names (O_NOFOLLOW), and not opened (O_PATH: a
         // FIFO put there would block it): the descriptor is what is checked and what is linked.
-        let flags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_NOFOLLOW;
-        let found = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits())
-            .open(&at)
-            .map_err(|e| said(&e))?;
+        let found = kith_dm_sys::open_path(&at, nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        let found = std::fs::File::from(found.map_err(|e| said(&e))?);
         if !found.metadata().is_ok_and(|kind| kind.is_file()) {
             return Err(said(&"it is not a regular file"));
         }

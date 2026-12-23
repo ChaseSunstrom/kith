@@ -116,17 +116,12 @@ fn written() -> File {
 /// The output is given to the unit's user by root, so it is not whatever the peer could open to read.
 #[test]
 fn a_confined_peers_output_is_what_it_may_write_and_no_file_it_can_only_read() {
-    use std::os::unix::fs::OpenOptionsExt;
     let (book, state) = book("confined-output");
     stored(&state.canonicalize().unwrap(), DIGEST);
     let root = Direct::with(Fake::default(), &book).under(policy(""));
     let (read, write) = std::io::pipe().unwrap();
     let (read, write) = (File::from(OwnedFd::from(read)), File::from(OwnedFd::from(write)));
-    let path_only = File::options()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
-        .open("/etc/passwd")
-        .unwrap();
+    let path_only = File::from(kith_dm_sys::open_path(Path::new("/etc/passwd"), 0).unwrap());
     over_socket(&root, &confined(), |socket| {
         let image = lying(DIGEST);
         let ask = |id: &str, out: File, err: File| {

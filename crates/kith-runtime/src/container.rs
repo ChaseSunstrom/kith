@@ -2184,7 +2184,6 @@ impl Handle {
     /// the container put in its `/dev` leads nowhere else.
     fn in_dev(&self, path: &Path) -> Result<(fs::File, PathBuf)> {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt;
         let what = format!("{} in the container", path.display());
         let inside = path
             .strip_prefix("/")
@@ -2194,8 +2193,8 @@ impl Handle {
             return err(format!("{what}: not a node that is given to a running container"));
         };
         let dir = |path: String| {
-            let flags = nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_PATH;
-            fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
+            let flags = nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW;
+            kith_dm_sys::open_path(Path::new(&path), flags).map(fs::File::from)
         };
         // (The one link followed is the kernel's own, to the container's root.)
         let root = fs::File::open(format!("/proc/{}/root/.", self.pid)).ctx(&what)?;
@@ -3544,8 +3543,7 @@ fn give_path(dir: &Path, namespace: &str, uid: u32, gid: u32) -> io::Result<u32>
     use std::os::unix::fs::OpenOptionsExt;
     // (One file of a map, mounted alone.)
     if fs::symlink_metadata(dir)?.is_file() {
-        let flags = nix::libc::O_NOFOLLOW | nix::libc::O_PATH;
-        let file = fs::OpenOptions::new().read(true).custom_flags(flags).open(dir)?;
+        let file = kith_dm_sys::open_path(dir, nix::libc::O_NOFOLLOW)?;
         std::os::unix::fs::chown(format!("/proc/self/fd/{}", file.as_raw_fd()), Some(uid), Some(gid))?;
         return Ok(0);
     }
@@ -5558,17 +5556,14 @@ mod tests {
 
     /// A volume held open, as the controller makes one: `host` names it in a message only.
     fn held_mount(dir: &Path, at: &str, path_only: bool) -> Mount {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = if path_only { nix::libc::O_PATH } else { 0 };
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags | nix::libc::O_DIRECTORY)
-            .open(dir)
-            .unwrap();
+        let file = match path_only {
+            true => kith_dm_sys::open_path(dir, nix::libc::O_DIRECTORY).unwrap(),
+            false => fs::File::open(dir).unwrap().into(),
+        };
         Mount {
             give: true,
             private: false,
-            held: Some(Held::new(OwnedFd::from(file))),
+            held: Some(Held::new(file)),
             ..bind(dir.to_str().unwrap(), at, false)
         }
     }

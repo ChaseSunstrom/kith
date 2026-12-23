@@ -270,9 +270,7 @@ impl Opened {
 
 /// What `path` names, links followed, held and not read.
 pub fn open(path: &Path) -> std::io::Result<OwnedFd> {
-    let flags = nix::fcntl::OFlag::O_PATH.bits();
-    let opened = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
-    Ok(opened.into())
+    kith_dm_sys::open_path(path, 0)
 }
 
 /// The deepest part of `path` that is there, held, and what is left of it.
@@ -924,6 +922,18 @@ mod tests {
         for at in [dir.join("srv"), "/etc".into(), "/etc/passwd".into()] {
             assert_eq!(judged(&none, &at), None);
         }
+        // The admin's socket is kithd's too, and is looked at like the rest: opened as what it is it would be an
+        // error, and everything of the node's be refused for it.
+        let named = dir.join("run.sock");
+        let _listens = std::os::unix::net::UnixListener::bind(&named).unwrap();
+        let with = Own {
+            dirs: vec![state.clone(), named.clone()],
+            ..self::own(&state)
+        };
+        let judged_with = |at: &Path| with.refusal(&none, at, open(at).unwrap().as_fd());
+        assert_eq!(judged_with(&dir.join("srv")), None);
+        assert!(judged_with(&named).unwrap().contains(" is "));
+        assert!(judged_with(&state.join("pki")).is_some());
         // One that was opened and removed since is nowhere.
         let gone = open(&state.join("pki/ca.key")).unwrap();
         std::fs::remove_file(state.join("pki/ca.key")).unwrap();
