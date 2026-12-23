@@ -2219,6 +2219,112 @@ fn kith_apply_turns_signing_on_with_the_admins_passphrase() {
     assert!(done, "{said}");
 }
 
+/// A machine that was taken, gamma, says it leads and gives beta three entries as committed and alpha one of its own
+/// at the same place. The two cannot go on together. Beta says so in its log, by the name of the node that asks it,
+/// takes nothing back of what it committed, and stays up; so too once it is started again. Reads still work.
+#[test]
+fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
+    let (alpha, mut beta, mut gamma, _, _) = three_with_admin("told_apart");
+    wait_for("the logs to hold the newest mark", || {
+        let marked = |node: &Node| running_log_entries(node).is_some_and(|log| log.contains("MarkDrain"));
+        marked(&alpha) && marked(&beta)
+    });
+    let taken = gamma.dir.join("state/pki");
+    gamma.stop();
+    let id = kith_store::node_id("gamma");
+    let vote = |term: u64| serde_json::json!({ "leader_id": { "term": term, "node_id": id }, "committed": true });
+    let at =
+        |term: u64, index: u64| serde_json::json!({ "leader_id": { "term": term, "node_id": id }, "index": index });
+    let append = |node: &Node,
+                  term: u64,
+                  prev: &serde_json::Value,
+                  entries: Vec<serde_json::Value>,
+                  commit: serde_json::Value| {
+        let rpc =
+            serde_json::json!({ "vote": vote(term), "prev_log_id": prev, "entries": entries, "leader_commit": commit });
+        ask_as_node_with(
+            &node.address(),
+            &taken,
+            "POST",
+            "/v1/raft/append",
+            &[],
+            Some(&rpc.to_string()),
+        )
+    };
+    let last = |node: &Node| -> Option<serde_json::Value> {
+        let log = running_log_entries(node)?;
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&log).ok()?;
+        Some(entries.last()?["log_id"].clone())
+    };
+    // (While gamma says that it leads, at a term of its own each time, nobody else writes: the two logs stand still.)
+    let mut term = 1000;
+    let mut told = false;
+    wait_for("the two to stand at the same entry", || {
+        term += 10;
+        for node in [&alpha, &beta] {
+            let (code, said) = append(node, term, &serde_json::Value::Null, vec![], serde_json::Value::Null);
+            assert_eq!(code, "200", "{said}");
+        }
+        let (Some(a), Some(b)) = (last(&alpha), last(&beta)) else {
+            return false;
+        };
+        if a != b {
+            std::thread::sleep(Duration::from_secs(1));
+            return false;
+        }
+        let index = a["index"].as_u64().unwrap();
+        let blank = |term: u64, index: u64| serde_json::json!({ "log_id": at(term, index), "payload": "Blank" });
+        let three = (1..=3).map(|n| blank(term, index + n)).collect();
+        let (code, said) = append(&beta, term, &b, three, at(term, index + 3));
+        if code != "200" || !said.contains("Success") {
+            return false;
+        }
+        let (code, said) = append(
+            &alpha,
+            term + 1,
+            &a,
+            vec![blank(term + 1, index + 1)],
+            serde_json::Value::Null,
+        );
+        told = code == "200" && said.contains("Success");
+        assert!(told, "{code} {said}");
+        true
+    });
+    assert!(told);
+    let says = |node: &Node| {
+        let console = node.console();
+        let line = console
+            .lines()
+            .find(|line| line.contains("cannot go on together"))
+            .map(String::from);
+        line.is_some_and(|line| line.contains("from node alpha") && line.contains("docs/guide/cluster.md"))
+    };
+    wait_for("beta to say so", || says(&beta));
+    let committed = last(&beta).unwrap();
+    let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: {} }\n";
+    std::fs::write(alpha.dir.join("after.yaml"), config).unwrap();
+    let (code, _, _) = alpha.kith(&["--timeout", "8", "apply", "-f", "after.yaml"]);
+    assert_ne!(code, 0, "no change is taken: beta does not say that it holds it");
+    for again in [false, true] {
+        if again {
+            beta.stop();
+            std::fs::write(beta.dir.join("kithd.log"), "").unwrap();
+            beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+            wait_for("beta to answer again", || beta.kith(&["get", "node"]).0 == 0);
+            wait_for("beta to say so again", || says(&beta));
+        }
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(
+            beta.child.try_wait().unwrap().is_none(),
+            "beta stays up: {}",
+            beta.console()
+        );
+        assert!(!beta.console().contains("panicked"), "{}", beta.console());
+        assert_eq!(beta.kith(&["get", "node"]).0, 0, "reads still work");
+        assert_eq!(last(&beta).unwrap(), committed, "what beta committed stays");
+    }
+}
+
 /// Under the Cluster's `spec.signing: required` a node's word for who asked stands only with
 /// their signature, made for the node it reaches (docs/adr-taken-node.md). The test plays a
 /// taken beta with beta's certificate, and the admin with the key of seed [7; 32].
@@ -5167,11 +5273,33 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
     wait_for("all voters to confirm the access history", || {
         [&alpha, &beta, &gamma].iter().all(|n| pins(n).is_file() && current(n))
     });
+    // With exactly the same membership and endpoints, successful comparison
+    // must still repair a file that exists but could not be read on startup.
+    let repair = !relay && listed.is_some_and(|members| !members.is_empty());
+    if repair {
+        let saved = std::fs::read(pins(&beta)).unwrap();
+        beta.stop();
+        std::fs::write(pins(&beta), b"broken").unwrap();
+        beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+        wait_for("the restarted voter to confirm unchanged pins", || current(&beta));
+        assert_eq!(std::fs::read(pins(&beta)).unwrap(), saved);
+    }
+    let reported = |from: &Node, who: &str| {
+        let (rc, out, _) = from.kith(&["get", "node", "-o", "json"]);
+        if rc != 0 {
+            return None;
+        }
+        let nodes: serde_json::Value = serde_json::from_str(&out).ok()?;
+        nodes.as_array()?.iter().find(|n| n["metadata"]["name"] == who)?["status"]["accessUnconfirmed"].as_bool()
+    };
     gamma.stop();
     beta.stop();
     alpha.stop();
     // Reconstruct one replica's missing pins from the applied membership.
     std::fs::remove_file(pins(&alpha)).unwrap();
+    if repair {
+        std::fs::write(pins(&beta), b"broken").unwrap();
+    }
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
     beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
     wait_for("both survivors to elect a leader", || {
@@ -5202,6 +5330,16 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
             rc == 0 && why.contains("not current") && why.contains("gamma")
         })
     });
+    wait_for("both machines to see the other voter's warning", || {
+        reported(&alpha, "beta") == Some(true) && reported(&beta, "alpha") == Some(true)
+    });
+    if repair {
+        assert_eq!(
+            std::fs::read(pins(&beta)).unwrap(),
+            b"broken",
+            "no repair without agreement"
+        );
+    }
     let leader = if status(&alpha).1.contains("leader:    alpha") {
         &alpha
     } else {
@@ -5243,6 +5381,9 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
         [&alpha, &beta]
             .iter()
             .all(|node| current(node) && status(node).1.lines().any(|line| line == "voters:    alpha, beta"))
+    });
+    wait_for("each machine to see the other voter clear its warning", || {
+        reported(&alpha, "beta") == Some(false) && reported(&beta, "alpha") == Some(false)
     });
     let mut after = cluster(&["alpha", "beta"]);
     after[0]["metadata"]["annotations"] = serde_json::json!({"checked":"after"});
@@ -5383,4 +5524,143 @@ fn signed_drain_through_a_follower(test: &str, remote: bool) {
     assert_eq!(change(&drain, 5), "409");
     assert_eq!(change(&undrain, 6), "409");
     assert!([&alpha, &beta, &gamma].iter().all(|n| shows(n, false)));
+}
+
+/// The signing key never has to be sent to the voter, nor does the restore
+/// key. Exercise the same TLS route the admin uses on a shell-less machine.
+#[test]
+fn store_copy_three_voters_under_required_signing() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b, c, id, key) = three_with_admin("store_copy");
+    let voters = [("alpha", &a), ("beta", &b), ("gamma", &c)];
+    let laptop = a.dir.join("laptop");
+    std::fs::create_dir(&laptop).unwrap();
+    a.ok(&["identity", "cert", "alice", "--out", "laptop"]);
+    let daemon = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kithd"));
+        cmd.current_dir(&laptop).env("TMPDIR", &laptop);
+        cmd
+    };
+    let generated = daemon().args(["store-key", "private"]).output().unwrap();
+    assert!(generated.status.success());
+    let recipient = String::from_utf8(generated.stdout).unwrap().trim().to_owned();
+    let inspect = |name: &str, digest: &str| {
+        let out = daemon()
+            .args(["verify-store", name, "--key", "private", "--sha256", digest])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let summary = String::from_utf8(out.stdout).unwrap();
+        assert!(summary.contains("3 voters") && summary.contains("committed through"));
+    };
+    let body = serde_json::to_string(&recipient).unwrap();
+    let download = |node: &Node, path: &str, nonce: Option<u32>| {
+        let mut curl = Command::new("curl");
+        curl.current_dir(&laptop).args([
+            "--cert",
+            "alice.crt",
+            "--key",
+            "alice.key",
+            "--output",
+            "answer",
+            "--noproxy",
+            "*",
+        ]);
+        let header = nonce.map(|n| signed_by_admin(&id, "*", "POST", path, body.as_bytes(), n));
+        let headers = header.as_deref().map(|s| [("x-kith-signed", s)]);
+        ask(
+            curl,
+            "POST",
+            &format!("https://{}{path}", node.address()),
+            headers.as_ref().map_or(&[][..], |h| h.as_slice()),
+            Some(&body),
+        )
+        .0
+    };
+    // On an open cluster the local admin can ask unsigned. A laptop still needs both credentials.
+    assert_eq!(download(&a, "/v1/store/backup/alpha", None), "403");
+    assert_eq!(download(&a, "/v1/store/backup/alpha", Some(99)), "200");
+    let local = a.ok(&[
+        "store",
+        "backup",
+        "--node",
+        "alpha",
+        "--recipient",
+        &recipient,
+        "--output",
+        "local",
+    ]);
+    let local_path = a.dir.join("local");
+    assert_eq!(
+        std::fs::metadata(&local_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    inspect(local_path.to_str().unwrap(), local.trim());
+    assert_eq!(
+        a.kith(&[
+            "store",
+            "backup",
+            "--node",
+            "alpha",
+            "--recipient",
+            &recipient,
+            "--output",
+            "local"
+        ])
+        .0,
+        2
+    );
+    let cluster = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
+        "spec":{"adminKey":key,"signing":"required"}}])
+    .to_string();
+    assert_eq!(as_admin(&a, &id, "/v1/apply", 41, &cluster).0, "200");
+    wait_for("all voters require signatures and know the laptop", || {
+        voters.iter().all(|(_, node)| {
+            node.kith(&["get", "cluster/home", "-o", "json"]).1.contains("required")
+                && node
+                    .kith(&["get", "identity/alice", "-o", "json"])
+                    .1
+                    .contains("publicKey")
+        })
+    });
+    let public: Vec<_> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&recipient[i..i + 2], 16).unwrap())
+        .collect();
+    let fingerprint = ring::digest::digest(&ring::digest::SHA256, &public).as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    for (i, (name, node)) in voters.into_iter().enumerate() {
+        let path = format!("/v1/store/backup/{name}");
+        assert_eq!(download(node, &path, None), "403");
+        assert_eq!(download(node, &path, Some(100 + i as u32)), "200");
+        let response = std::fs::read(laptop.join("answer")).unwrap();
+        let (line, bytes) = response.split_at(65);
+        let digest = std::str::from_utf8(&line[..64]).unwrap();
+        assert_eq!(line[64], b'\n');
+        std::fs::write(laptop.join(name), bytes).unwrap();
+        inspect(name, digest);
+        let audit = std::fs::read_to_string(node.dir.join("state/audit.log")).unwrap();
+        let seen = |ok: bool| {
+            audit
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|v| {
+                    v["verb"] == "store-backup"
+                        && v["ok"] == ok
+                        && (!ok || (v["what"][2] == digest && v["what"][3] == fingerprint))
+                })
+        };
+        assert!(seen(false) && seen(true));
+        assert!(!audit.contains(&recipient));
+    }
+    assert_eq!(as_admin(&a, &id, "/v1/store/backup/beta", 105, &body).0, "403");
+    assert!(
+        !std::fs::read_dir(&laptop).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"kith-restore-"))
+    );
 }

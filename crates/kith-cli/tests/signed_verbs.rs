@@ -109,6 +109,7 @@ const VERBS: &[(&str, Does)] = &[
         AtSocket(&["bob", "--out", "DIR"], "on the node that holds the CA"),
     ),
     ("ca export", Reads),
+    ("store backup", Reads), // An encrypted read with a direct signature. Tested below.
     ("admin key", SignsRead(&[])),
     ("audit", Reads),
     // (What its pages ask goes as the browser sent it, unsigned.)
@@ -1239,4 +1240,37 @@ fn over_tls_a_rollback_of_the_cluster_says_what_it_does_to_who_signs() {
     assert!(said.contains(&told), "{said}");
     let (_, said, _) = kithd.kith(&["rollback", "cluster/home", "--to", "9"], &typed);
     assert!(said.contains("does not show what this rollback"), "{said}");
+}
+
+#[test]
+fn store_backup_signs_the_recipient_and_one_voter_without_relay() {
+    fn check(kithd: Kithd) {
+        let recipient = "ab".repeat(32);
+        let args = [
+            "store",
+            "backup",
+            "--node",
+            "elm",
+            "--recipient",
+            &recipient,
+            "--output",
+            "copy",
+        ];
+        let (done, _, changes) = kithd.kith(&args, &format!("{PASSPHRASE}\n"));
+        // A JSON resource reply from the stand-in is not a backup.
+        assert!(!done);
+        assert!(!kithd.dir.join("copy").exists());
+        let [one] = changes.as_slice() else {
+            panic!("expected one backup request");
+        };
+        assert_eq!(one.method, "POST");
+        assert_eq!(one.path, "/v1/store/backup/elm");
+        assert_eq!(serde_json::from_str::<String>(&one.body).unwrap(), recipient);
+        assert!(one.is_signed(&kithd.id));
+        assert!(!kith_api::passed_on(&one.method, &one.path));
+    }
+
+    check(Kithd::at_socket("store-copy"));
+    #[cfg(feature = "remote")]
+    check(Kithd::over_tls("store-copy-tls", false));
 }

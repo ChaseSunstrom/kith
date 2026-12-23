@@ -149,8 +149,8 @@ impl Lan {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        // A minute before, for a client's clock a little behind.
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        // For a client's clock that is behind.
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + super::begins(now, super::early(LEAF_LIFE));
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + LEAF_LIFE;
         let key = tls("making the key", KeyPair::generate())?;
         let issuer = Issuer::new(root_params(), &self.key);
@@ -486,8 +486,10 @@ mod tests {
         // A root with years left is as it was; a leaf may end only as the root does at most.
         let far = Lan::create().unwrap();
         let (leaf, _) = far.issue("web").unwrap();
-        let (_, leaf_ends) = crate::ingress::validity(&certs(&leaf).unwrap().remove(0)).unwrap();
+        let (leaf_begins, leaf_ends) = crate::ingress::validity(&certs(&leaf).unwrap().remove(0)).unwrap();
         assert!(leaf_ends <= far.until);
+        // (An hour before it is made.)
+        assert_eq!(leaf_ends - leaf_begins, LEAF_LIFE.as_secs() + 3600);
     }
 
     fn root_params_ending(at: SystemTime) -> CertificateParams {

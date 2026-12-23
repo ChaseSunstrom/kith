@@ -60,7 +60,9 @@ DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
   VM tools may still need network access.
 - **The cache.** The same Volume keeps the node's cargo registry, its target folder and the
   checkout, so only what changed builds on a second run. A node whose target folder is over
-  `KITH_REMOTE_CACHE_MB` (30000) drops it at the start of a run. The Volume stays; its folder
+  `KITH_REMOTE_CACHE_MB` (30000) drops it at the start of a run, and each other cache in the
+  Volume at the same size by itself: `os`, `src/target`, `cargo`, `apt` and `xdg`. The copy of the
+  image with the VM tests' tools (`vmroot`) has no limit. The Volume stays; its folder
   `volumes/ci/ci-NODE` in the node's state is what to remove to free the disk.
 - **The namespace.** CI runs in namespace `ci`, and /dev/kvm is granted only there: every
   Volume, Job and claim the script applies is in `ci`.
@@ -69,9 +71,11 @@ DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
   as a user who is not root, in a pod. Every node builds all of it, so a cold node takes as long
   as one alone; the run time is the longest share's.
 - **The result.** One merged report: each node's summary line (tests passed and failed, the
-  seconds, whether its cache was warm) and `FAILED: NODE: TEST` for each failure. The exit is 0,
-  101 when a test or a build failed, or 2 when a node's Job did not run to its end. A second run
-  of the same user waits for the first on each node (a lock in the Volume).
+  seconds of its build and of its tests, whether its cache was warm) and `FAILED: NODE: TEST`
+  for each failure. The exit is 0, 101 when a test or a build failed, or 2 when a node's Job did
+  not run to its end. A second run waits on each node for the first (a lock in the Volume), and
+  says so while it waits. While a run waits for its Jobs, each Job's state is printed as it
+  changes, with the seconds it took; a connection reset to the API is sent again.
 - **No cluster.** With `KITH_REMOTE` unset, or no node answering, `cargo test` runs here with
   the same arguments and exit status, on the working tree.
 - **Check it.** `sh ci/remote.sh --self-test` runs offline: the bundle of a commit GitHub lacks,
@@ -164,6 +168,10 @@ budget.
 | a status change reaching a second kithd | 4.7, 4.8, 4.8 ms | 25 ms |
 | one DNS answer from kithd | 2.9, 3.1, 3.5 ms | 15 ms |
 | boot to ready | 2.5 to 3.7 s to `kithd` answering, in a VM (see `boot` in [ci/compare.txt](../../ci/compare.txt)) | no VM runs in CI |
+
+Numbers to publish come from a machine that does nothing else. `python3 ci/quiet.py --list` names those runs
+(beside k3s, up to 3000 containers, the links between nodes); each starts only while the 1-minute load is
+under `--load` (4), after at most `--wait` minutes, or not at all (exit 75).
 
 Run `python3 ci/budgets.py --phases` to time 20 starts with the image already on the node.
 The script enables `KITH_TIMELINE` for each daemon. Each mark writes `kith-timeline NAME NANOS`
@@ -310,7 +318,7 @@ sh ci/vm.sh --test init                                 # and: it serves, then r
 sh ci/vm.sh --test image                                # kith OS's image: UEFI, verity root, DHCP, state, tampering
 sh ci/vm.sh --test update                               # and its two slots: an update, marked good; a broken one, gone back from
 sh ci/vm.sh --test chaos                                # three nodes: each cut off in turn, each reset in turn, all reset at once, while writes go on
-sh ci/vm.sh --test clockleader                          # three nodes, no time server: one leads 8 h ahead, the others keep their time
+sh ci/vm.sh --test clockleader                          # three nodes, no time server: one starts 8 h ahead, the others step it back
 sh ci/vm.sh --test access                               # three nodes: a RoleBinding deleted while one is cut off; no write after it is kept
 sh ci/vm.sh --test fido2                                # a test-build kithd's FIDO2 client against its software key (uhid, hidraw): the hmac-secret each seed says, a withheld touch timed out
 sh ci/vm.sh --test pods                                 # two nodes: pods with a network, an address and a root each

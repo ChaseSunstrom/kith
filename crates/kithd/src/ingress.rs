@@ -691,7 +691,7 @@ fn fresh(chain: &str, key: &str, host: &str, at: u64) -> bool {
 
 /// Is a certificate good from `from` until `until` due for another one at `at`? Not
 /// good yet, or in the last third of its time.
-fn due(from: u64, until: u64, at: u64) -> bool {
+pub(crate) fn due(from: u64, until: u64, at: u64) -> bool {
     at < from || at >= until.saturating_sub(until.saturating_sub(from) / 3)
 }
 

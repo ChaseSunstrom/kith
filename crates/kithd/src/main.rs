@@ -88,6 +88,7 @@ mod share;
 mod sources;
 mod spdy;
 mod split;
+mod store_copy;
 mod terms;
 mod tpm;
 mod udev;
@@ -514,6 +515,11 @@ fn main() -> ExitCode {
     // The same for the software security key (the VM test, T-0973, looks for the line).
     #[cfg(feature = "fido2-test")]
     let _ = std::io::Write::write_all(&mut std::io::stderr(), fido2_test::STARTUP_LINE);
+    if std::process::id() != 1
+        && let Some(exit) = store_copy::offline(&std::env::args().collect::<Vec<_>>())
+    {
+        return exit;
+    }
     // `kithd config-image IMAGE ANSWERS` (os/config.sh): the node's config written into a built
     // image on the build host, by the installer's own code. Nothing else of kithd starts.
     if let [_, verb, image, answers] = std::env::args().collect::<Vec<_>>().as_slice()

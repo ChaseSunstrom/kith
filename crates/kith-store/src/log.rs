@@ -6,10 +6,12 @@ use openraft::{AnyError, Entry, LogId, OptionalSend, RaftLogReader, StorageError
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::ops::RangeBounds;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 
 /// Entries by index, as JSON.
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
@@ -55,6 +57,30 @@ fn writing(e: impl std::fmt::Display) -> Failed {
 #[derive(Clone)]
 pub struct Log {
     db: Arc<Database>,
+    /// The first entry the snapshot file does not cover, where there is one ([`Log::until_saved`]).
+    saved: Option<Arc<AtomicU64>>,
+    /// Up to where entries are to be dropped once that covers them.
+    owed: Arc<Mutex<Option<LogId<u64>>>>,
+}
+
+/// Two entries that are not in one log: the one a message names, and one that is committed in this.
+pub struct Contradiction {
+    pub theirs: LogId<u64>,
+    pub ours: LogId<u64>,
+}
+
+/// May `id` be another than what a log with `committed` in it has? (One ahead of it, and in order, is not known yet.)
+fn doubtful(id: &LogId<u64>, committed: &LogId<u64>) -> bool {
+    id != committed && (id.index <= committed.index || apart(id, committed))
+}
+
+/// Can no log hold both? (See [`Log::contradicts`].)
+fn apart(a: &LogId<u64>, b: &LogId<u64>) -> bool {
+    let leaders = a.leader_id.cmp(&b.leader_id);
+    match a.index.cmp(&b.index) {
+        Ordering::Equal => leaders != Ordering::Equal,
+        places => leaders == places.reverse(),
+    }
 }
 
 impl Log {
@@ -90,7 +116,11 @@ impl Log {
             Ok(format)
         })();
         crate::known(stamped.map_err(|e: String| failed(&e))?, path)?;
-        Ok(Log { db: Arc::new(db) })
+        Ok(Log {
+            db: Arc::new(db),
+            saved: None,
+            owed: Arc::default(),
+        })
     }
 
     fn meta<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, Failed> {
@@ -117,6 +147,7 @@ impl Log {
             return Ok(());
         }
         let read = |e: &dyn std::fmt::Display| format!("reading the retained log: {e}");
+        self.pay().map_err(|e| read(&e))?;
         let txn = self.db.begin_read().map_err(|e| read(&e))?;
         let table = txn.open_table(LOG).map_err(|e| read(&e))?;
         for entry in entries {
@@ -146,9 +177,67 @@ impl Log {
         Ok(())
     }
 
+    /// One of `ids` that is in no log with `committed` in it: there is one entry at each place, and none is of an
+    /// earlier leader than the one before it. So one ahead of `committed` can be told too, and one purged into the
+    /// snapshot where its leader is later than the last purged one's. None where this log cannot tell: a purged
+    /// entry is not known by its id any more. (`committed` itself is in memory: a quiet heartbeat reads nothing.)
+    ///
+    /// What this log holds is asked first, and that very entry is let through: one that was taken with a later
+    /// term than its leader's, before that was refused, is out of order with all that came after it.
+    pub fn contradicts(
+        &self,
+        committed: LogId<u64>,
+        ids: impl IntoIterator<Item = LogId<u64>>,
+    ) -> Result<Option<Contradiction>, String> {
+        let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
+        let ids: Vec<_> = ids.into_iter().filter(|id| doubtful(id, &committed)).collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let owed = self.pay().map_err(|e| read(&e))?;
+        // (In one transaction: a purge between the two would hide a place.)
+        let txn = self.db.begin_read().map_err(|e| read(&e))?;
+        let (log, meta) = (txn.open_table(LOG), txn.open_table(META));
+        let (log, meta) = (log.map_err(|e| read(&e))?, meta.map_err(|e| read(&e))?);
+        let purged = meta.get("purged").map_err(|e| read(&e))?;
+        let purged = purged.map(|id| serde_json::from_slice::<LogId<u64>>(id.value()));
+        let purged = owed.or(purged.transpose().map_err(|e| read(&e))?);
+        for id in ids {
+            let entry = log.get(id.index).map_err(|e| read(&e))?;
+            let entry = entry.map(|entry| serde_json::from_slice::<Entry<TypeConfig>>(entry.value()));
+            let held = entry.transpose().map_err(|e| read(&e))?.map(|entry| entry.log_id);
+            let held = held.filter(|held| owed.is_none_or(|owed| held.index > owed.index));
+            let ours = Log::against(id, committed, held, purged);
+            if let Some(ours) = ours {
+                return Ok(Some(Contradiction { theirs: id, ours }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Log::contradicts`] for one: what is against `id` in a log that has `held` at its place, and ends its purged
+    /// part with `purged`.
+    pub fn against(
+        id: LogId<u64>,
+        committed: LogId<u64>,
+        held: Option<LogId<u64>>,
+        purged: Option<LogId<u64>>,
+    ) -> Option<LogId<u64>> {
+        if held == Some(id) || !doubtful(&id, &committed) {
+            return None;
+        }
+        // (What is held ahead of `committed` is not committed: it says nothing against `id`.)
+        let held = held.filter(|held| held.index <= committed.index).or(purged);
+        let mut ours = [held, Some(committed)].into_iter().flatten();
+        ours.find(|ours| apart(&id, ours))
+    }
+
     /// Does this log hold the entry `id`, or end its purged part with it? (A log that cannot be read holds none.)
     pub fn holds(&self, id: &LogId<u64>) -> bool {
         let held = || -> Option<bool> {
+            if let Some(owed) = self.pay().ok()?.filter(|owed| id.index <= owed.index) {
+                return Some(owed == *id);
+            }
             let txn = self.db.begin_read().ok()?;
             let table = txn.open_table(LOG).ok()?;
             let entry = table.get(id.index).ok()??;
@@ -167,6 +256,7 @@ impl Log {
         mut visit: impl FnMut(Entry<TypeConfig>) -> Result<(), String>,
     ) -> Result<bool, PreviewError> {
         let read = |e: &dyn std::fmt::Display| format!("reading the membership prefix: {e}");
+        self.pay().map_err(|e| read(&e))?;
         let txn = self.db.begin_read().map_err(|e| read(&e))?;
         let table = txn.open_table(LOG).map_err(|e| read(&e))?;
         let Some(end) = table.get(last.index).map_err(|e| read(&e))? else {
@@ -275,6 +365,7 @@ impl RaftLogStorage<TypeConfig> for Log {
     type LogReader = Log;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, Failed> {
+        self.pay()?;
         let last_purged_log_id: Option<LogId<u64>> = self.meta("purged")?;
         let txn = self.db.begin_read().map_err(reading)?;
         let table = txn.open_table(LOG).map_err(reading)?;
@@ -304,6 +395,7 @@ impl RaftLogStorage<TypeConfig> for Log {
     }
 
     async fn save_committed(&mut self, committed: Option<LogId<u64>>) -> Result<(), Failed> {
+        self.settled()?;
         self.set_meta("committed", &committed)
     }
 
@@ -316,6 +408,7 @@ impl RaftLogStorage<TypeConfig> for Log {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        self.settled()?;
         self.put(entries)?;
         // The commit in there is the flush.
         callback.log_io_completed(Ok(()));
@@ -323,13 +416,64 @@ impl RaftLogStorage<TypeConfig> for Log {
     }
 
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), Failed> {
+        self.settled()?;
         self.write(|txn| {
             let mut table = txn.open_table(LOG).map_err(writing)?;
             table.retain_in(log_id.index.., |_, _| false).map_err(writing)
         })
     }
 
+    /// openraft asks for this as soon as it has begun to install a snapshot. A node that stopped before that was
+    /// saved had neither the snapshot nor the entries, and never started again. So what the file does not cover yet
+    /// is owed, and dropped with the next write to the log, or by who reads it. (Not waited for: openraft's one
+    /// loop asks this, and hears no leader until it has the answer. It writes nothing before the install is done.)
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), Failed> {
+        self.settled()?;
+        *self.owed.lock().expect("nothing panics holding what is owed") = Some(log_id);
+        self.pay().map(|_| ())
+    }
+}
+
+impl Log {
+    /// From now on no entry is dropped before `machine` has saved a snapshot that covers it.
+    pub fn until_saved(&mut self, machine: &crate::Machine) {
+        self.saved = Some(machine.reaches.clone());
+    }
+
+    /// Drops what is owed, if it is covered by now; else up to where it still is. (Those entries are there no more
+    /// for who reads the log: a snapshot has taken their place, and they may be of another leader.)
+    fn pay(&self) -> Result<Option<LogId<u64>>, Failed> {
+        let mut owed = self.owed.lock().expect("nothing panics holding what is owed");
+        if let Some(upto) = *owed {
+            if self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.load(SeqCst) <= upto.index)
+            {
+                return Ok(Some(upto));
+            }
+            self.drop_upto(upto)?;
+            *owed = None;
+        }
+        Ok(None)
+    }
+
+    /// Before a write: with entries still owed, it would come after a gap, and a gap is not started from.
+    fn settled(&self) -> Result<(), Failed> {
+        match self.pay()? {
+            Some(upto) => Err(writing(format!(
+                "the snapshot that covers the log up to {upto} is not saved"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The last entry that was dropped.
+    pub(crate) fn last_purged(&self) -> Result<Option<LogId<u64>>, Failed> {
+        self.meta("purged")
+    }
+
+    pub(crate) fn drop_upto(&self, log_id: LogId<u64>) -> Result<(), Failed> {
         let purged = serde_json::to_vec(&log_id).map_err(writing)?;
         self.write(|txn| {
             // In one transaction: a crash never leaves entries gone that `purged` does not cover.
@@ -338,5 +482,56 @@ impl RaftLogStorage<TypeConfig> for Log {
             let mut table = txn.open_table(LOG).map_err(writing)?;
             table.retain_in(..=log_id.index, |_, _| false).map_err(writing)
         })
+    }
+}
+
+impl Log {
+    /// Read the high-water mark and the records it covers in one transaction.
+    /// The state machine may have advanced since its clone. Compaction past
+    /// that clone or a missing entry means the caller needs a new cut.
+    pub(crate) fn committed_suffix(
+        &self,
+        applied: LogId<u64>,
+        mut append: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let bad = "committed log unavailable or changed during backup";
+        let txn = self.db.begin_read().map_err(|_| bad)?;
+        let meta = txn.open_table(META).map_err(|_| bad)?;
+        let id = |key: &str| -> Result<Option<LogId<u64>>, String> {
+            match meta.get(key).map_err(|_| bad)? {
+                Some(raw) => serde_json::from_slice(raw.value()).map_err(|_| bad.into()),
+                None => Ok(None),
+            }
+        };
+        let end = id("committed")?.ok_or(bad)?;
+        if end.index < applied.index || end.index - applied.index > crate::backup::MAX_TAIL {
+            return Err(bad.into());
+        }
+        let table = txn.open_table(LOG).map_err(|_| bad)?;
+        let entry = |index| -> Result<_, String> {
+            let bytes = table.get(index).map_err(|_| bad)?.ok_or(bad)?;
+            let record: Entry<TypeConfig> = serde_json::from_slice(bytes.value()).map_err(|_| bad)?;
+            if record.log_id.index != index {
+                return Err(bad.into());
+            }
+            Ok((record.log_id, bytes))
+        };
+        if id("purged")? != Some(applied) && entry(applied.index)?.0 != applied {
+            return Err(bad.into());
+        }
+        append(&serde_json::to_vec(&end).map_err(|_| bad)?)?;
+        let mut last = applied;
+        while last.index < end.index {
+            let (next, bytes) = entry(last.index + 1)?;
+            if next.leader_id < last.leader_id {
+                return Err(bad.into());
+            }
+            append(bytes.value())?;
+            last = next;
+        }
+        if last != end {
+            return Err(bad.into());
+        }
+        Ok(end.index)
     }
 }

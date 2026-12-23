@@ -59,19 +59,38 @@ join token": update the joiner first.)
   taken, or this node's clock is far behind. The name is that of the certificate the
   message came with. Check the clocks first (`kith get node/NAME -o yaml` shows its
   `clock`). If they are right, switch that machine off and see that the others elect a leader.
+  Where the line says that they cannot go on together, see that entry below first.
 - **If a node says at its start that its stored Raft term is higher than others take**, look
   at the logs of the other voters. If they do not say it and go on without this node, delete
   its Node and join it again with an empty state. If they say it too, do not: a new node
   cannot join them, and one that is away for some minutes may not come back.
+- **If a node says that its log begins after its store ends**, it stopped, by a power cut say, while it
+  took over a snapshot, with a kithd of before the log was kept until that is saved. It does not
+  start again, and what is missing is not on it. With a majority of the others up, delete its Node
+  and join the machine again with an empty state. That takes the machine's volumes with it: save
+  what is only there first. **Not on the node that holds the CA key**, usually the first one: the key
+  would go with the state, and no node could join after that. Keep its state as it is. So too if it is the
+  only control node, or if no majority is left: only a copy of the store from before helps then.
 - **When the voters cannot go on together**: a leader is there and no change is ever taken, or
-  none is elected, for minutes, with a majority of them on. A machine that was taken can do
-  this while it leads, by telling two voters different things. Raft trusts its leader and has
-  no defence against that, and no restart helps. Keep that machine off. Reads still work: save
-  what each remaining control node shows (`kith get KIND -o yaml`), as they may differ. Then:
+  none is elected, for minutes, with a majority of them on. The log of one voter then says that
+  another node `names` an entry and that another `is committed here`. No restart helps. There are
+  two causes:
+  - *An old copy of the store was put back beside a newer one.* No machine was taken. With a
+    majority of the voters on the old copy, give each other node an empty state and rejoin it,
+    one at a time: step 5 of
+    [Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store).
+  - *A machine that was taken led*, and told two voters different things. Raft trusts its leader
+    and has no defence against that. Keep that machine off.
+
+  In the second case reads still work: save what each remaining control node shows
+  (`kith get KIND -o yaml`), as they may differ. Then:
   - where you can log in to the machines and saved each voter's `raft/` before, put it back on
     a majority of them ([Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store));
   - **on kith OS there is no way to put a store back yet.** Set the machines up anew and
     apply the resources you saved. Their revisions and history are lost.
+- **If the node that holds the CA key is lost**, usually the first one, the others run on while a
+  majority of the voters is up, but no node can join and no node's certificate is renewed. What it means
+  for a recovery is in the OS guide, under backups.
 - **If the admin key is lost**, running workloads, status reports and the current
   voters can continue. Changes to access or voters need another trusted admin key
   or the original passphrase. A node certificate cannot replace it. Without either,
@@ -105,13 +124,29 @@ with its other voters after restart or a long loss of contact. This check gives
 a warning. Requests, replication, snapshot installation, leader work and worker
 views continue. Two healthy voters can still serve while the third is under repair.
 
+Check `kith get node` or the Node list in the web UI. A machine that
+reports `status.accessUnconfirmed: true` is still checking access or has
+found a difference. This is the machine's own report. A disconnected
+machine may leave a stale report, and older versions omit it. Neither
+a missing warning nor a cleared one proves agreement.
+
 Run `kith node status` on the returning host. A message saying **not current**
 names any voter that has yet to answer or explains what differed. The daemon
 also logs the warning. A laptop asking for signing status gets `current: false`
 while confirmation is pending. A brief delay can mean another voter is still
-applying the log. An older voter can also lack the comparison route. Update
-one voter at a time. Keep `continuity.json` with the matching state during a
-restore. The first copy of a store still needs a trusted source.
+applying the log. A voter serves at most two comparisons at a time, one
+per requesting control node. Two busy callers can delay everyone else.
+The caller waits up to three seconds. If the server is still sending
+the comparison after ten seconds, it closes that connection to free the
+place. The check retries automatically. Older voters can lack the
+comparison route. Update one voter at a time.
+
+Keep `continuity.json` with the matching state during a restore. If that
+file is missing or damaged, the node loses its record of earlier peer keys.
+It must rely on the voter list in its local store. In a two-voter cluster
+only one other machine confirms that list, so a compromised peer could
+confirm a false record. Check it against trusted independent records.
+The first copy of a store still needs a trusted source.
 
 If a warning persists, compare live Nodes and access rules with independent
 records on a trusted machine. Check names, certificates, trust settings and
@@ -761,34 +796,52 @@ naming `spec.ntp`; where two Clusters name different servers, the one with the l
 taken. Like `kith.ntp`, it is the only server asked: a mistyped address leaves the nodes with no
 network server to fall back on (the leader still answers).
 
-The leader's time outweighs a server's only while the operator's time server (`kith.ntp` or
-`spec.ntp`) set the leader's own clock: its answer to `/v1/clock` says `kith-clock: server` then.
-A server the network names (DHCP's, the gateway) gives time but never that mark: anyone on the
-wire can answer for it. A leader that does not say it (one that started hours off, with no
-server in reach) is held to ten seconds of steps, like any one source, by a node the operator's
-server set and by a voter that most voters that answered agree with: each following voter asks
-the other voters too, and when itself and those within two seconds of it are over half of
-those that answered (the leader counted, three at least), the leader's step is not taken and
-the status says why ("no time server set its clock: 2 of 3 voters that answered agree with this
-node's"). Otherwise the leader is followed, so a cluster with no server still keeps one time.
+Two things move a clock that is set by any step:
 
-If no time server answers and none has vouched for the leader's clock, the leader checks
-the other voters. In a cluster of at least three voters, a strict majority of **all** voters
-must agree within a single two-second window. Each must differ from the leader by more
-than two seconds. The leader uses the median of the largest such group.
+- **the time server you name**, `kith.ntp` or `spec.ntp`. It is followed alone, and nothing
+  outweighs it. While it is silent, the voters do not move a node that it set;
+- **a strict majority of all voters**, three at least, whose clocks are set and agree with each
+  other within two seconds: their median. Each voter asks the others at each check, the leader too.
 
-This can correct a clock that booted in 1970. Once the clock has been set, the ten-second
-budget applies. If the clock is hours off, the leader reports the difference and leaves the
-clock alone. Set `spec.ntp` to a reachable time server or correct the clock by hand.
-A correction from voters never counts as a time server's endorsement.
+Anything else moves it by **ten seconds in all**: the leader, a server the network names (DHCP's,
+the gateway), or the two together. The ten seconds come back at 8.6 s a day, more than a clock without
+a battery drifts, and there are ten new ones each time a machine boots. So a control node that was taken
+moves the others' clocks by some seconds a day at the most, about 80 minutes in a year, also when it says
+that a time server set its own (`kith-clock: server` in its answer to `/v1/clock`). A worker trusts its
+control node for more than that: it reads the Cluster, `spec.ntp` with it, from that node.
 
-With two voters, or three with one down, a follower has no majority without the leader: it
-follows a leader no server set unless the operator's server set its own clock, so name one in
-`spec.ntp`. A worker follows the control node it uses, as before (it asks no one else).
+A clock that is not set yet, which reads before 2026, takes the first answer. That is all it is: the
+leader corrects one that the network gave, the node is no voice in the others' majority until most
+voters or your time server say the same, and the hardware clock is left alone. No time before 2026
+is taken from anyone. **Where most of the voters have no clock battery, name a time server**: after a power
+cut none of them is set, so there is no majority until your server answers.
 
-- Tested: `sh ci/vm.sh --test clockleader` stops three nodes with no time server, starts one
-  eight hours ahead, and lets it lead: the other two keep their time within five seconds and
-  say why, and the leader's own check of its voters is refused by the budget.
+**Your time server is asked by SNTP, which is not signed.** A machine on the same network that answers in
+its place, one of your nodes that was taken for example, moves every node that asks it by any step. Name one
+on a network that you trust, best the node's own router or a server beside it.
+
+**When a node says that its clock is not set**, in its log and in its status
+(`kith get node/NAME -o yaml`), it has found another time and not taken it: by how much, whose,
+and why. See which is right. If it is the node that is wrong, name a time server that the nodes
+reach: put `ntp: ADDRESS` in the Cluster's `spec` (`kith get cluster -o yaml` shows it now) and
+`kith apply -f` it. Each node then follows that server within a minute, whatever the step.
+
+**Name it before you set `signing: required`.** A signed change is good for five minutes: a node whose
+clock is further than that from your computer's refuses it, and this change too. Then, where the nodes agree
+with each other and are all wrong, set your computer's clock to theirs, sign the change, and set it back. A
+node that is wrong alone is given its own server, `ntp:`, by installing it anew: its boot line is signed, and
+takes nothing by hand.
+
+Do so at the start in a cluster of one or two voters and wherever there are workers: two voters are no
+majority, and a worker asks the control node it uses and no one else. Without a server such a
+node follows its leader within the ten seconds and what comes back of them, and past that keeps its own
+time and says so. A step that was not taken is asked about again after a minute, then less often, to an hour.
+
+A step that the voters made is not a time server's word: it does not confirm the clock, and is not
+written to the hardware clock.
+
+- To test: `sh ci/vm.sh --test clockleader` stops three nodes with no time server and starts one
+  eight hours ahead: the other two keep their time within five seconds, and step it back.
 
 ### Usage over time
 

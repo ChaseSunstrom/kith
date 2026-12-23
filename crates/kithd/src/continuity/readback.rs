@@ -110,20 +110,32 @@ pub(crate) async fn check(
     let wanted = digest(&expected).map_err(|_| ApiError::Refused("could not compare access records".into()))?;
     let keys = Arc::new(keys);
     let mut tasks = tokio::task::JoinSet::new();
+    const PARALLEL: usize = 4;
     let mut open = targets.into_iter();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        while tasks.len() < 4 {
+        while tasks.len() < PARALLEL {
             let Some(to) = open.next() else {
                 break;
             };
             let Ok(client) = cluster.to(&to) else {
                 continue;
             };
+            // Reserve time for queued peers. When everyone fits, allow the
+            // rest of the round for a slow connection, headers and payload.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let timeout = if tasks.len() + open.len() < PARALLEL {
+                left
+            } else {
+                left.min(Duration::from_millis(650))
+            };
             let keys = keys.clone();
             tasks.spawn(async move {
                 let url = format!("https://{}{PATH}", to.address);
-                let reply = client.post(url).json(&*keys).send().await.ok()?;
+                let reply = client.post(url).json(&*keys).timeout(timeout).send().await.ok()?;
                 if reply.status() != StatusCode::OK || reply.content_length() != Some(32) {
                     return None;
                 }
@@ -140,4 +152,56 @@ pub(crate) async fn check(
         }
     }
     Ok(Json(missing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{
+        self,
+        pinned_peer::{at, node, shared_with},
+    };
+    use crate::pki;
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn four_stalled_readbacks_leave_time_for_an_answering_peer() {
+        let ca = pki::Ca::create().unwrap();
+        let (a, z) = (node(&ca, "a"), node(&ca, "z"));
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = tcp.local_addr().unwrap().to_string();
+        let listener = cluster::listen(tcp, pki::server_config(&z).unwrap()).unwrap();
+        let who = at("a", "", Some(pki::print_of(&a.cert).unwrap()));
+        let server = at("z", &addr, Some(pki::print_of(&z.cert).unwrap()));
+        let remote = shared_with("readback-remote", z, &[who]).await;
+        // The last peer is healthy but needs more than one queue slice.
+        let app = cluster::node_router(remote.clone())
+            .layer(axum::middleware::from_fn(
+                async |request: axum::extract::Request, next: axum::middleware::Next| {
+                    tokio::time::sleep(Duration::from_millis(850)).await;
+                    next.run(request).await
+                },
+            ))
+            .into_make_service_with_connect_info::<Peer>();
+        let serving = tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+        // A local listener with no accept loop holds connections until their timeouts.
+        let slow = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let waiting = slow.local_addr().unwrap().to_string();
+        let mut peers: Vec<_> = ["b", "c", "d", "e"]
+            .into_iter()
+            .map(|name| at(name, &waiting, Some(pki::print_of(&node(&ca, name).cert).unwrap())))
+            .collect();
+        peers.push(server);
+        let shared = shared_with("readback-local", a, &peers).await;
+        let requested = Records::from([("Identity/removed".into(), None)]);
+        let result = check(State(shared.clone()), Extension(Caller::Admin), Json(requested)).await;
+        serving.abort();
+        shared.raft.shutdown().await.unwrap();
+        remote.raft.shutdown().await.unwrap();
+        let Ok(Json(missing)) = result else {
+            panic!("confirmation failed")
+        };
+        assert_eq!(missing.into_iter().collect::<Vec<_>>(), ["b", "c", "d", "e"]);
+    }
 }

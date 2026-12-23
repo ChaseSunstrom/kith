@@ -99,6 +99,7 @@ mod tests {
     use crate::cluster::{Cluster, Peer, listen, node_router};
     use crate::pki::Identity;
     use crate::{Shared, pki};
+    use kith_store::openraft::RaftLogReader;
     use kith_store::openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
     use kith_store::openraft::raft::{AppendEntriesRequest, InstallSnapshotRequest, VoteRequest};
     use kith_store::openraft::storage::RaftLogStorage;
@@ -234,6 +235,20 @@ mod tests {
         false
     }
 
+    fn holds(shared: &Shared, name: &str) -> bool {
+        let key = format!("ConfigMap/default/{name}");
+        shared.store.lock().unwrap().store.get(&key).is_some()
+    }
+
+    /// Does `shared` get what was written as `name`, soon?
+    async fn gets(shared: &Shared, name: &str) -> bool {
+        let since = Instant::now();
+        while !holds(shared, name) && since.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        holds(shared, name)
+    }
+
     impl Voters {
         async fn go_on(&self, name: &str) -> bool {
             let (since, done) = (Instant::now(), write(&self.nodes, name).await);
@@ -338,7 +353,8 @@ mod tests {
         let added = leader.0.raft.add_learner(id, BasicNode::new(address), true);
         let added = tokio::time::timeout(Duration::from_secs(30), added).await;
         assert!(matches!(added, Ok(Ok(_))), "a new node is brought up to date");
-        assert!(z.store.lock().unwrap().store.get("ConfigMap/default/both").is_some());
+        // (Added is one that is not far behind: what it lacks is still on its way.)
+        assert!(gets(z, "both").await);
     }
 
     /// One voter pushed far ahead of the other, each step no wider than an honest cluster might see: a bound
@@ -406,6 +422,164 @@ mod tests {
         assert!(voters.go_on("after").await);
     }
 
+    /// Two that hold an entry of a much later term than its leader's, not committed, as they could take it before that
+    /// was refused.
+    async fn holding(tag: &str) -> (Voters, LogId<NodeId>) {
+        let voters = voters(tag).await;
+        let prev = voters.agreed().await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let past = LogId::new(CommittedLeaderId::new(1 << 62, id), prev.index + 1);
+        for (shared, _) in &voters.nodes {
+            let mut told = append(Vote::new_committed(term, id));
+            told.prev_log_id = Some(prev);
+            told.entries = vec![Entry {
+                log_id: past,
+                payload: EntryPayload::Blank,
+            }];
+            shared.raft.append_entries(told).await.unwrap();
+        }
+        (voters, past)
+    }
+
+    /// Has `shared` lead, however many elections that takes.
+    async fn lead(shared: &Arc<Shared>) {
+        let since = Instant::now();
+        loop {
+            let metrics = shared.raft.metrics().borrow().clone();
+            if metrics.current_leader == Some(metrics.id) {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(60),
+                "it does not lead: {metrics:?}"
+            );
+            shared.raft.trigger().elect().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn committed(shared: &Arc<Shared>) -> LogId<NodeId> {
+        shared
+            .raft
+            .with_raft_state(|raft| raft.committed)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// It is let through as a position, but it never moves what is committed: a leader of a later term yet may say
+    /// that it is, and openraft would go back to it.
+    #[tokio::test]
+    async fn such_an_entry_does_not_take_back_what_is_committed_after_it() {
+        // (As above: a build with debug assertions stops at such an entry.)
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let (voters, past) = holding("term-back").await;
+        assert!(voters.go_on("after").await);
+        let ends = voters.agreed().await;
+        let (term, id) = ((1 << 62) + 1, voters.id());
+        let at = |term: u64, index: u64| LogId::new(CommittedLeaderId::new(term, id), index);
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            for (what, prev, commit, taken) in [
+                ("it is committed", past, past, true),
+                ("a later one is", past, at(term, ends.index + 5), true),
+                ("one ahead of an earlier leader is", ends, at(1, ends.index + 5), false),
+            ] {
+                let mut beat = append(Vote::new_committed(term, id));
+                (beat.prev_log_id, beat.leader_commit) = (Some(prev), Some(commit));
+                let (code, said) = voters.send(n, "append", json!(beat)).await;
+                assert_eq!(code, if taken { 200 } else { 409 }, "{what}: {said}");
+                assert_eq!((committed(shared).await, applied(shared)), (ends, ends), "{what}");
+                assert_eq!(end(shared).await, ends, "{what}");
+            }
+            // It is before the entries sent, and they are of an earlier term: what openraft accepted is the entry then.
+            let mut log = shared.local_log.clone();
+            let mut entries = log.try_get_log_entries(past.index + 1..=ends.index).await.unwrap();
+            entries.extend((1..=4).map(|more| Entry {
+                log_id: LogId::new(ends.leader_id, ends.index + more),
+                payload: EntryPayload::Blank,
+            }));
+            let mut more = append(Vote::new_committed(term, id));
+            (more.prev_log_id, more.leader_commit) = (Some(past), Some(at(term, ends.index + 2)));
+            more.entries = entries;
+            let (code, said) = voters.send(n, "append", json!(more)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            assert_eq!((committed(shared).await, applied(shared)), (ends, ends));
+            assert_eq!(end(shared).await.index, ends.index + 4);
+        }
+        assert!(voters.go_on("later").await);
+    }
+
+    /// Nor does it commit more than the leader says: that it is committed, in a message that ends after it.
+    #[tokio::test]
+    async fn such_an_entry_does_not_commit_what_comes_after_it() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let (voters, past) = holding("term-ahead").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let before = committed(shared).await;
+            assert!(before.index < past.index);
+            let at = |index: u64| LogId::new(CommittedLeaderId::new(term, id), index);
+            let last = at(past.index + 3);
+            let mut told = append(Vote::new_committed(term, id));
+            told.prev_log_id = Some(past);
+            let blank = |index: u64| Entry {
+                log_id: at(index),
+                payload: EntryPayload::Blank,
+            };
+            told.entries = (past.index + 1..=last.index).map(blank).collect();
+            let (code, said) = voters.send(n, "append", json!(told)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            let mut beat = append(Vote::new_committed((1 << 62) + 1, id));
+            (beat.prev_log_id, beat.leader_commit) = (Some(last), Some(past));
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            assert_eq!((committed(shared).await, end(shared).await), (before, last));
+        }
+        assert!(voters.go_on("after").await);
+    }
+
+    /// One voter was told that the entry is committed, and the other went on after it. The first may lead next: its
+    /// own commit still stands at the entry then. Or the other does, whose commit is out of order for the first.
+    #[tokio::test]
+    async fn a_leader_whose_commit_stands_at_such_an_entry_gets_going() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        for leads in [0, 1] {
+            let (voters, past) = holding(&format!("term-stands-{leads}")).await;
+            let term = voters.term(0).max(voters.term(1)) + 1;
+            let id = voters.id();
+            let after = LogId::new(CommittedLeaderId::new(term, id), past.index + 1);
+            for (n, commit) in [(0, past), (1, after)] {
+                let shared = &voters.nodes[n].0;
+                let mut told = append(Vote::new_committed(term, id));
+                told.prev_log_id = Some(past);
+                // (`y` is not told so before it has what comes after: openraft would commit past its log's end.)
+                told.leader_commit = (commit == past).then_some(past);
+                shared.raft.append_entries(told.clone()).await.unwrap();
+                told.leader_commit = Some(commit);
+                told.entries = vec![Entry {
+                    log_id: after,
+                    payload: EntryPayload::Blank,
+                }];
+                shared.raft.append_entries(told).await.unwrap();
+                assert_eq!((committed(shared).await, end(shared).await), (commit, after));
+            }
+            for n in [0, 1] {
+                let (code, said) = voters.leads(n, (1 << 62) + 5).await;
+                assert_eq!(code, 200, "{said}");
+            }
+            let shared = &voters.nodes[leads].0;
+            lead(shared).await;
+            assert!(voters.go_on(&format!("led-{leads}")).await);
+            assert!(voters.agreed().await > past);
+        }
+    }
+
     /// Both logs hold an entry of a later term than their leader's, not committed, from before this was asked: the
     /// one that leads names it, and is followed.
     #[tokio::test]
@@ -414,19 +588,62 @@ mod tests {
         if cfg!(debug_assertions) {
             return;
         }
-        let voters = voters("term-held").await;
-        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
-        for (shared, _) in &voters.nodes {
-            let prev = shared.local_log.clone().get_log_state().await.unwrap().last_log_id;
-            let mut told = append(Vote::new_committed(term, id));
-            told.prev_log_id = prev;
-            told.entries = vec![Entry {
-                log_id: LogId::new(CommittedLeaderId::new(1 << 62, id), prev.unwrap().index + 1),
-                payload: EntryPayload::Blank,
-            }];
-            shared.raft.append_entries(told).await.unwrap();
+        let (voters, _) = holding("term-held").await;
+        let (term, id) = (voters.term(0).max(voters.term(1)), voters.id());
+        // Named again it is let through, but for as what is committed: nothing would be after it.
+        for n in [0, 1] {
+            let last = voters.nodes[n]
+                .0
+                .local_log
+                .clone()
+                .get_log_state()
+                .await
+                .unwrap()
+                .last_log_id;
+            let mut beat = append(Vote::new_committed(term, id));
+            beat.prev_log_id = last;
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            beat.leader_commit = last;
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 403 && said.contains("of a later term"), "{code} {said}");
+            // Nor as the end of a snapshot, which would be committed with it.
+            let shared = &voters.nodes[n].0;
+            let before = committed(shared).await;
+            let mut ends = whole(shared, Vote::new_committed(term, id)).await;
+            ends.meta.last_log_id = last;
+            let (code, said) = voters.send(n, "snapshot", json!(ends)).await;
+            assert!(code == 403 && said.contains("of a later term"), "{code} {said}");
+            assert_eq!(committed(shared).await, before);
         }
+        let past = end(&voters.nodes[0].0).await;
+        assert_eq!(past.leader_id.term, 1 << 62);
         assert!(voters.go_on("after").await);
+        // What was committed since is of an ordinary term again. The entry is still held, so it may be named: by the
+        // next leader too, as it looks for where the other's log ends. And a snapshot that ends with it is held.
+        let ends = voters.agreed().await;
+        assert!(ends.index > past.index && ends < past, "{ends:?}");
+        let vote = Vote::new_committed(voters.term(0).max(voters.term(1)) + 1, id);
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            let mut beat = append(vote);
+            (beat.prev_log_id, beat.leader_commit) = (Some(past), Some(ends));
+            let (code, said) = voters.send(n, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            let mut old = whole(shared, vote).await;
+            old.meta.last_log_id = Some(past);
+            let (code, said) = voters.send(n, "snapshot", json!(old)).await;
+            assert!(code == 200 && said.contains("Ok"), "{code} {said}");
+            assert_eq!(
+                (applied(shared), end(shared).await),
+                (ends, ends),
+                "it does not go back"
+            );
+        }
+        for (n, (shared, _)) in voters.nodes.iter().enumerate() {
+            lead(shared).await;
+            assert!(voters.go_on(&format!("led-{n}")).await);
+            voters.agreed().await;
+        }
     }
 
     /// Not held (docs/adr-taken-node.md): over the ceiling, two that are further apart than [`NEAR`] do not come
@@ -505,6 +722,296 @@ mod tests {
             assert_eq!(failed.is_none(), taken, "{what} {said}: {failed:?}");
             let why = failed.unwrap_or_else(|| "its answer is not taken".into());
             assert!(why.contains("its answer is not taken"), "{what} {said}: {why}");
+        }
+    }
+
+    async fn end(shared: &Arc<Shared>) -> LogId<NodeId> {
+        shared
+            .local_log
+            .clone()
+            .get_log_state()
+            .await
+            .unwrap()
+            .last_log_id
+            .unwrap()
+    }
+
+    fn applied(shared: &Arc<Shared>) -> LogId<NodeId> {
+        shared.raft.metrics().borrow().last_applied.unwrap()
+    }
+
+    impl Voters {
+        /// Where the log of `x` and of `y` ends, once it is the same and applied.
+        async fn agreed(&self) -> LogId<NodeId> {
+            let since = Instant::now();
+            loop {
+                let ends = [end(&self.nodes[0].0).await, end(&self.nodes[1].0).await];
+                if ends[0] == ends[1] && self.nodes.iter().all(|(n, _)| applied(n) == ends[0]) {
+                    return ends[0];
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(20),
+                    "the two do not agree: {ends:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// `m`, as the leader of `term`, gives voter `n` `count` blank entries of its own after `prev`, and says that
+        /// they are committed or not. Where they end.
+        async fn gives(&self, n: usize, term: u64, prev: LogId<NodeId>, count: u64, committed: bool) -> LogId<NodeId> {
+            let at = |index: u64| LogId::new(CommittedLeaderId::new(term, self.id()), index);
+            let last = at(prev.index + count);
+            let rpc = AppendEntriesRequest::<TypeConfig> {
+                vote: Vote::new_committed(term, self.id()),
+                prev_log_id: Some(prev),
+                leader_commit: committed.then_some(last),
+                entries: (prev.index + 1..=last.index)
+                    .map(|index| Entry {
+                        log_id: at(index),
+                        payload: EntryPayload::Blank,
+                    })
+                    .collect(),
+            };
+            let (code, said) = self.send(n, "append", json!(rpc)).await;
+            assert!(code == 200 && said.contains("Success"), "{code} {said}");
+            last
+        }
+    }
+
+    /// A taken leader brings `y` ahead, committed, and leaves `x` behind with one later entry of its own, which it
+    /// says is committed or not. The two cannot go on together, and nothing here heals them. But `y` does not say
+    /// that it holds what it does not, so `x` commits nothing on its word, and neither stops.
+    async fn told_apart(tag: &str, committed: bool) {
+        let voters = voters(tag).await;
+        let prev = voters.agreed().await;
+        let term = voters.term(0).max(voters.term(1)) + 1;
+        let ys = voters.gives(1, term, prev, 3, true).await;
+        let xs = voters.gives(0, term + 1, prev, 1, committed).await;
+        let xs_applied = if committed { xs } else { prev };
+        assert!(
+            !write_within(&voters.nodes, "after", Duration::from_secs(15)).await,
+            "they are told apart"
+        );
+        let (x, y) = (&voters.nodes[0].0, &voters.nodes[1].0);
+        assert_eq!(applied(y), ys, "what was committed at y stays");
+        assert_eq!(end(y).await, ys, "and nothing of the other's is behind it");
+        assert_eq!(applied(x), xs_applied, "x commits nothing on y's word");
+        for (shared, _) in &voters.nodes {
+            assert!(shared.raft.metrics().borrow().running_state.is_ok(), "neither stopped");
+        }
+        // The leader of the two is told why, at a heartbeat as at an entry.
+        let mut beat = append(Vote::new_committed(voters.term(1) + 1, voters.id()));
+        beat.prev_log_id = Some(LogId::new(CommittedLeaderId::new(term + 1, voters.id()), ys.index));
+        let (code, said) = voters.send(1, "append", json!(beat)).await;
+        assert!(code == 409 && said.contains("cannot go on together"), "{code} {said}");
+        let mut beat = snapshot(Vote::new_committed(voters.term(1) + 1, voters.id()));
+        beat.meta.last_log_id = Some(LogId::new(CommittedLeaderId::new(term + 1, voters.id()), ys.index));
+        let (code, said) = voters.send(1, "snapshot", json!(beat)).await;
+        assert!(code == 409 && said.contains("cannot go on together"), "{code} {said}");
+    }
+
+    #[tokio::test]
+    async fn a_voter_left_behind_with_a_later_entry_gets_no_false_word() {
+        told_apart("append-behind", false).await;
+    }
+
+    #[tokio::test]
+    async fn two_told_apart_give_each_other_no_false_word() {
+        told_apart("append-split", true).await;
+    }
+
+    /// The control: `x` is behind, and that is all. It is brought up, a snapshot's length behind too, where the
+    /// entries it asks for are purged.
+    #[tokio::test]
+    async fn a_voter_that_is_only_behind_is_brought_up() {
+        let voters = voters("append-lag").await;
+        let prev = voters.agreed().await;
+        let term = voters.term(0).max(voters.term(1)) + 1;
+        voters.gives(1, term, prev, 3, true).await;
+        assert!(voters.go_on("lag").await);
+        let ahead = voters.agreed().await;
+        // `z` has nothing: it gets the store as a snapshot, once the leader has purged what came before.
+        let leads = |n: &&(Arc<Shared>, String)| {
+            let m = n.0.raft.metrics().borrow().clone();
+            m.current_leader == Some(m.id)
+        };
+        let leader = &voters.nodes.iter().find(leads).expect("one that leads").0;
+        leader.raft.trigger().snapshot().await.unwrap();
+        let long = Some(Duration::from_secs(20));
+        leader
+            .raft
+            .wait(long)
+            .metrics(|m| m.snapshot >= Some(ahead), "a snapshot")
+            .await
+            .unwrap();
+        leader.raft.trigger().purge_log(ahead.index).await.unwrap();
+        leader
+            .raft
+            .wait(long)
+            .metrics(|m| m.purged >= Some(ahead), "purged")
+            .await
+            .unwrap();
+        let (z, address) = &voters.z;
+        let id = kith_store::node_id(z.members.me());
+        let added = leader.raft.add_learner(id, BasicNode::new(address), true);
+        let added = tokio::time::timeout(Duration::from_secs(30), added).await;
+        assert!(matches!(added, Ok(Ok(_))), "a snapshot is taken");
+        // And what comes after it is taken, where its log begins with the purged end.
+        assert!(voters.go_on("later").await);
+        assert!(gets(z, "later").await, "z follows");
+        assert!(holds(z, "lag"));
+        // (It came as one: the log begins behind it, where entries sent one by one would all be there.)
+        let begins = z.local_log.clone().get_log_state().await.unwrap().last_purged_log_id;
+        assert!(begins >= Some(ahead), "{begins:?} is before {ahead:?}");
+    }
+
+    /// A leader that was just replaced sends what it had begun: at its older vote, a place where another entry is
+    /// committed by now, and one of the next leader's, whose term is later than its own. Nothing is wrong with it,
+    /// and it is told of the higher vote, as before, so that it steps down.
+    #[tokio::test]
+    async fn a_replaced_leaders_late_message_is_told_of_the_higher_vote() {
+        let voters = voters("append-late").await;
+        let prev = voters.agreed().await;
+        let old = voters.term(0).max(voters.term(1)) + 1;
+        let new = voters.gives(1, old + 5, prev, 2, true).await;
+        let unfinished = LogId::new(CommittedLeaderId::new(old, voters.id()), new.index);
+        for (prev, commit) in [(unfinished, Some(prev)), (new, Some(new))] {
+            let mut late = append(Vote::new_committed(old, voters.id()));
+            (late.prev_log_id, late.leader_commit) = (Some(prev), commit);
+            let (code, said) = voters.send(1, "append", json!(late)).await;
+            assert!(code == 200 && said.contains("HigherVote"), "{code} {said}");
+        }
+        assert_eq!(end(&voters.nodes[1].0).await, new);
+        assert!(voters.go_on("after").await);
+    }
+
+    /// `shared`'s store as a snapshot, as its leader would send it at `vote`, in one piece.
+    async fn whole(shared: &Arc<Shared>, vote: Vote<NodeId>) -> InstallSnapshotRequest<TypeConfig> {
+        let ends = applied(shared);
+        shared.raft.trigger().snapshot().await.unwrap();
+        let wait = shared.raft.wait(Some(Duration::from_secs(20)));
+        wait.metrics(|m| m.snapshot >= Some(ends), "a snapshot").await.unwrap();
+        let taken = shared.raft.get_snapshot().await.unwrap().unwrap();
+        InstallSnapshotRequest {
+            vote,
+            meta: taken.meta,
+            offset: 0,
+            data: taken.snapshot.into_inner(),
+            done: true,
+        }
+    }
+
+    /// Entries are in one order, by place and by leader. So a position out of it is told where nothing is held at
+    /// its place: ahead of what is committed, or purged. openraft would take such a snapshot for newer and go back
+    /// to it. One that is only old it leaves alone, and that is no fault of its sender's.
+    #[tokio::test]
+    async fn a_position_out_of_order_with_what_is_committed_is_refused() {
+        let voters = voters("append-order").await;
+        let y = &voters.nodes[1].0;
+        let start = voters.agreed().await;
+        let term = voters.term(0).max(voters.term(1)) + 1;
+        let first = voters.gives(1, term, start, 3, true).await;
+        let old = whole(y, Vote::new_committed(term + 3, voters.id())).await;
+        assert_eq!(old.meta.last_log_id, Some(first));
+        let last = voters.gives(1, term + 2, first, 3, true).await;
+        whole(y, old.vote).await;
+        let purged = last.index - 1;
+        y.raft.trigger().purge_log(purged).await.unwrap();
+        let wait = y.raft.wait(Some(Duration::from_secs(20)));
+        let done = wait.metrics(|m| m.purged.is_some_and(|id| id.index == purged), "purged");
+        done.await.unwrap();
+        let at = |term: u64, index: u64| Some(LogId::new(CommittedLeaderId::new(term, voters.id()), index));
+        let refused = [
+            ("ahead, of an earlier leader", at(term, last.index + 5)),
+            ("the last, of another", at(term + 3, last.index)),
+            ("the last purged, of another", at(term, purged)),
+            ("purged, of a later leader", at(term + 3, first.index)),
+        ];
+        for (what, id) in refused {
+            let mut beat = append(old.vote);
+            beat.prev_log_id = id;
+            let (code, said) = voters.send(1, "append", json!(beat)).await;
+            assert!(
+                code == 409 && said.contains("cannot go on together"),
+                "{what}: {code} {said}"
+            );
+            let mut other = old.clone();
+            other.meta.last_log_id = id;
+            let (code, said) = voters.send(1, "snapshot", json!(other)).await;
+            assert!(
+                code == 409 && said.contains("cannot go on together"),
+                "{what}: {code} {said}"
+            );
+            assert_eq!(applied(y), last, "{what}");
+        }
+        let fine = [
+            ("the last", Some(last)),
+            ("purged, in order", at(term, first.index - 1)),
+            ("nothing", None),
+        ];
+        for (what, id) in fine {
+            let mut beat = append(old.vote);
+            (beat.prev_log_id, beat.leader_commit) = (id, id);
+            let (code, said) = voters.send(1, "append", json!(beat)).await;
+            assert!(code == 200 && said.contains("Success"), "{what}: {code} {said}");
+        }
+        let (code, said) = voters.send(1, "snapshot", json!(old)).await;
+        assert!(code == 200 && said.contains("Ok"), "{code} {said}");
+        assert_eq!(applied(y), last, "an old snapshot is not gone back to");
+        assert_eq!(end(y).await, last);
+        assert!(voters.go_on("after").await);
+    }
+
+    /// What is committed while a message waits for its turn counts for it too: a heartbeat, and a snapshot that is
+    /// received already, of another story than the one `y` is told meanwhile.
+    #[tokio::test]
+    async fn what_is_committed_while_a_message_waits_counts() {
+        for what in ["append", "snapshot"] {
+            let voters = voters(&format!("append-turn-{what}")).await;
+            let (x, y) = (&voters.nodes[0].0, &voters.nodes[1].0);
+            let start = voters.agreed().await;
+            let term = voters.term(0).max(voters.term(1)) + 1;
+            let theirs = voters.gives(0, term + 1, start, 1, true).await;
+            let vote = Vote::new_committed(term + 1, voters.id());
+            let rpc = if what == "append" {
+                let mut beat = append(vote);
+                beat.prev_log_id = Some(theirs);
+                json!(beat)
+            } else {
+                json!(whole(x, vote).await)
+            };
+            let held = (
+                y.replication.clone().lock_owned().await,
+                y.append_turn.clone().lock_owned().await,
+            );
+            let meanwhile = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let at = |index: u64| LogId::new(CommittedLeaderId::new(term, voters.id()), index);
+                let last = at(start.index + 3);
+                let mut told = append(Vote::new_committed(term, voters.id()));
+                (told.prev_log_id, told.leader_commit) = (Some(start), Some(last));
+                let blank = |index: u64| Entry {
+                    log_id: at(index),
+                    payload: EntryPayload::Blank,
+                };
+                told.entries = (start.index + 1..=last.index).map(blank).collect();
+                y.raft.append_entries(told).await.unwrap();
+                let since = Instant::now();
+                while applied(y) != last && since.elapsed() < Duration::from_secs(20) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                drop(held);
+                last
+            };
+            let ((code, said), last) = tokio::join!(voters.send(1, what, rpc), meanwhile);
+            assert!(
+                code == 409 && said.contains("cannot go on together"),
+                "{what}: {code} {said}"
+            );
+            assert_eq!(applied(y), last, "{what}: what was committed at y stays");
+            assert_eq!(end(y).await, last);
+            assert!(y.raft.metrics().borrow().running_state.is_ok(), "{what}: y goes on");
         }
     }
 }

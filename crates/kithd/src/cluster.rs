@@ -214,25 +214,58 @@ pub struct Peer {
     pub addr: SocketAddr,
     /// Whose certificate it showed; `None` when it showed none.
     pub subject: Option<pki::Subject>,
+    pub(crate) comparison: Option<Arc<ComparisonDeadline>>,
+}
+
+type Timer = Pin<Box<tokio::time::Sleep>>;
+
+/// Shared by the connection and its peer. Only a comparison needs a
+/// timer. Ordinary node traffic need not lock or poll one.
+#[derive(Debug, Default)]
+pub(crate) struct ComparisonDeadline {
+    timer: std::sync::OnceLock<std::sync::Mutex<Option<Timer>>>,
+}
+
+impl ComparisonDeadline {
+    pub(crate) fn set(&self, duration: Option<Duration>) {
+        *self
+            .timer
+            .get_or_init(Default::default)
+            .lock()
+            .expect("comparison deadline") = duration.map(|d| Box::pin(tokio::time::sleep(d)));
+    }
+
+    fn expired(&self, cx: &mut Context<'_>) -> bool {
+        self.timer.get().is_some_and(|timer| {
+            timer
+                .lock()
+                .expect("comparison deadline")
+                .as_mut()
+                .is_some_and(|t| t.as_mut().poll(cx).is_ready())
+        })
+    }
 }
 
 /// A TLS connection. One from a caller without a certificate (a guest) keeps one of the
 /// few guest slots and is cut off after `GUEST_TIME`: a join is two short requests.
 pub struct Connection {
     stream: TlsStream<TcpStream>,
-    guest: Option<(Slot, Pin<Box<tokio::time::Sleep>>)>,
+    guest: Option<(Slot, Timer)>,
     /// A node's: when the certificate it began with ends, or is as old as one may be; [`LATE_LINK`] where it
     /// was so from the start. It calls again, with its next one, or as one that is out of its time
     /// ([`late`]): held open, a connection (a stream on it) would outlast it.
-    until: Option<Pin<Box<tokio::time::Sleep>>>,
+    until: Option<Timer>,
+    comparison: Option<Arc<ComparisonDeadline>>,
 }
 
 impl Connection {
-    /// An error once a guest has outstayed its time, or a node's certificate has ended.
+    /// An error once a guest has outstayed its time, or a node's certificate has ended. And a node has
+    /// a time limit while the transport holds a comparison, even if it is still making slow progress.
     fn check(&mut self, cx: &mut Context<'_>) -> std::io::Result<()> {
         let guest = self.guest.as_mut().map(|(_, deadline)| deadline);
         let mut deadlines = guest.into_iter().chain(self.until.as_mut());
-        if deadlines.any(|deadline| deadline.as_mut().poll(cx).is_ready()) {
+        let late = deadlines.any(|deadline| deadline.as_mut().poll(cx).is_ready());
+        if late || self.comparison.as_ref().is_some_and(|timer| timer.expired(cx)) {
             Err(std::io::ErrorKind::TimedOut.into())
         } else {
             Ok(())
@@ -253,7 +286,23 @@ impl AsyncWrite for Connection {
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
+    // Let HTTP keep the original buffers queued until TLS consumes them.
+    // Flattening a comparison would release its reservation on the copy.
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        self.check(cx)?;
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.check(cx)?;
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
@@ -556,8 +605,24 @@ fn listen_pools(
                     let cert = stream.get_ref().1.peer_certificates().and_then(|certs| certs.first());
                     let until = lasts(subject.as_ref(), cert, kith_api::store::now(), late);
                     let until = until.map(|left| Box::pin(tokio::time::sleep(left)));
+                    // (A voter's whose certificate is out of its time compares too.)
+                    let comparison = matches!(&subject, Some(pki::Subject::Node(..) | pki::Subject::Late { .. }))
+                        .then(|| Arc::new(ComparisonDeadline::default()));
+                    let connection = Connection {
+                        stream,
+                        guest,
+                        until,
+                        comparison: comparison.clone(),
+                    };
                     let _ = tx
-                        .send((Connection { stream, guest, until }, Peer { addr, subject }))
+                        .send((
+                            connection,
+                            Peer {
+                                addr,
+                                subject,
+                                comparison,
+                            },
+                        ))
                         .await;
                 }
             });
@@ -590,6 +655,7 @@ impl axum::serve::Listener for TlsListener {
 
     fn local_addr(&self) -> std::io::Result<Peer> {
         Ok(Peer {
+            comparison: None,
             addr: self.local,
             subject: None,
         })
@@ -3479,6 +3545,7 @@ pub(crate) mod pinned_peer {
             .set_status("Node/other", Some(status));
         set.unwrap();
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };
@@ -3545,6 +3612,7 @@ pub(crate) mod pinned_peer {
         .unwrap();
         shared.store.lock().unwrap().store.apply(device).unwrap();
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };
@@ -3592,6 +3660,7 @@ pub(crate) mod pinned_peer {
             .await
             .unwrap();
         let peer = Peer {
+            comparison: None,
             addr: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7123)),
             subject: None,
         };
@@ -3648,6 +3717,7 @@ pub(crate) mod pinned_peer {
                 body["format"] = version.into();
             }
             let peer = Peer {
+                comparison: None,
                 addr: SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7123)),
                 subject: None,
             };
@@ -3686,7 +3756,11 @@ pub(crate) mod pinned_peer {
                 .await
                 .unwrap();
             let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
-            let peer = Peer { addr, subject: None };
+            let peer = Peer {
+                addr,
+                subject: None,
+                comparison: None,
+            };
             let original =
                 kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
                     .unwrap()
@@ -3829,7 +3903,11 @@ pub(crate) mod pinned_peer {
                 .await
                 .unwrap();
             let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
-            let peer = Peer { addr, subject: None };
+            let peer = Peer {
+                addr,
+                subject: None,
+                comparison: None,
+            };
             let original =
                 kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
                     .unwrap()
@@ -3917,7 +3995,11 @@ pub(crate) mod pinned_peer {
                 .await
                 .unwrap();
             let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 7000));
-            let peer = Peer { addr, subject: None };
+            let peer = Peer {
+                addr,
+                subject: None,
+                comparison: None,
+            };
             let original =
                 kith_api::Resource::from_source("apiVersion: kith.dev/v1\nkind: Node\nmetadata: {name: a}\nspec: {}\n")
                     .unwrap()
@@ -3994,6 +4076,7 @@ pub(crate) mod pinned_peer {
         let (token, other) = (mint(pki::Lets::Control), mint(pki::Lets::Control));
         let shared = shared_of("join-cut-off", cluster, &[]).await;
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };
@@ -4069,6 +4152,7 @@ pub(crate) mod pinned_peer {
             shared.store.lock().unwrap().store.apply(resource).unwrap();
         }
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };
@@ -4107,6 +4191,7 @@ pub(crate) mod pinned_peer {
         let cluster = Cluster::new(node(&ca, "a"), Some(ca)).unwrap();
         let shared = shared_of("join-token-first", cluster, &[]).await;
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };
@@ -4156,6 +4241,7 @@ pub(crate) mod pinned_peer {
             .unwrap();
         let shared = shared_of("join-mapped", cluster, &[]).await;
         let peer = Peer {
+            comparison: None,
             addr: "[::ffff:192.0.2.7]:40000".parse().unwrap(),
             subject: None,
         };
@@ -4186,6 +4272,7 @@ pub(crate) mod pinned_peer {
         let (edge, plain) = (mint(pki::Lets::WorkerIngress), mint(pki::Lets::Worker));
         let shared = shared_of("join-ingress", cluster, &[]).await;
         let peer = Peer {
+            comparison: None,
             addr: "127.0.0.1:2".parse().unwrap(),
             subject: None,
         };

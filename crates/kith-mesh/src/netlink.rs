@@ -13,7 +13,7 @@ use netlink_packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, L
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_packet_wireguard::{
     WireguardAddressFamily, WireguardAllowedIp, WireguardAllowedIpAttr, WireguardAttribute, WireguardCmd,
-    WireguardMessage, WireguardPeer, WireguardPeerAttribute, WireguardPeerFlags,
+    WireguardMessage, WireguardPeer, WireguardPeerAttribute, WireguardPeerFlags, WireguardTimeSpec,
 };
 use netlink_sys::{Socket, SocketAddr, protocols};
 use std::collections::{BTreeMap, BTreeSet};
@@ -141,6 +141,14 @@ pub(crate) fn link(index: u32, name: Option<&str>) -> LinkMessage {
     link.attributes
         .extend(name.map(|name| LinkAttribute::IfName(name.into())));
     link
+}
+
+/// How long before `now` (since 1970) a peer shook hands `at`; none if it never did. To the nanosecond, as the
+/// kernel says it: by the second alone one that followed a new key at once would look older than that key.
+fn ago(now: Duration, at: WireguardTimeSpec) -> Option<Duration> {
+    let seconds = u64::try_from(at.seconds).ok().filter(|seconds| *seconds > 0)?;
+    let nanos = at.nano_seconds.clamp(0, 999_999_999) as u32;
+    Some(now.saturating_sub(Duration::new(seconds, nanos)))
 }
 
 impl Device {
@@ -387,10 +395,7 @@ impl Device {
                     match attribute {
                         WireguardPeerAttribute::PublicKey(k) => key = Some(k),
                         WireguardPeerAttribute::Endpoint(e) => endpoint = Some(e),
-                        WireguardPeerAttribute::LastHandshake(at) if at.seconds > 0 => {
-                            let at = Duration::from_secs(at.seconds as u64);
-                            handshake = Some(now.saturating_sub(at));
-                        }
+                        WireguardPeerAttribute::LastHandshake(at) => handshake = ago(now, at),
                         _ => {}
                     }
                 }
@@ -796,6 +801,26 @@ pub fn drop_address4(index: u32, address: std::net::Ipv4Addr, bits: u8) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key switched half a second into a second: whether the handshake is of the new key is told from one a
+    /// millisecond after the switch and one a millisecond before it.
+    #[test]
+    fn a_handshake_is_as_old_as_the_kernel_says_to_the_millisecond() {
+        let ms = Duration::from_millis;
+        let (switched, now) = (ms(1_700_000_000_500), ms(1_700_000_000_600));
+        let shook = |at: Duration| {
+            let at = WireguardTimeSpec {
+                seconds: at.as_secs() as i64,
+                nano_seconds: at.subsec_nanos().into(),
+            };
+            ago(now, at).unwrap()
+        };
+        assert_eq!(shook(switched + ms(1)), ms(99));
+        assert_eq!(shook(switched - ms(1)), ms(101));
+        // (One after the clock was read is as old as nothing; and a peer that never shook hands has none.)
+        assert_eq!(shook(now + ms(5)), ms(0));
+        assert_eq!(ago(now, WireguardTimeSpec::default()), None);
+    }
 
     /// How to run the tests that need a network namespace of their own (CI runs them so, see ci.yml).
     const LO_ONLY_HOW: &str =

@@ -305,7 +305,7 @@ fn write_ran(state: &Path, serving: Option<u32>) -> Result<(), String> {
 }
 
 /// This run of the machine: a process id written in another is nobody's.
-fn boot() -> String {
+pub(crate) fn boot() -> String {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_else(|_| "-".into());
     id.trim().to_string()
 }
@@ -378,6 +378,7 @@ fn serving_owns(name: &str) -> bool {
         "published.",
         "published-lease.",
         "continuity.",
+        "clock.json",
     ];
     whole.contains(&name) || begins.iter().any(|begin| name.starts_with(begin))
 }
@@ -565,8 +566,13 @@ fn settle_with(state: &Path, to: Option<u32>, owners: &dyn Owners) -> Result<(),
                 by_fd::mode(&dir, 0o700).map_err(top.failed(name))?;
             }
         }
-        for name in ["pki", "raft", "logs", "blobs"] {
+        for name in ["pki", "logs", "blobs"] {
             directory(&top, &top, name, owners, &|_| true)?;
+        }
+        // (Not made where there is none: one that is there, empty too, says that this node had a store, and
+        // it is not let into a cluster as a new one. The serving part makes its own.)
+        if top.at("raft")?.is_some() {
+            directory(&top, &top, "raft", owners, &|_| true)?;
         }
     }
     for name in by_fd::names(&top.dir).map_err(top.failed(""))? {
@@ -2363,6 +2369,29 @@ mod tests {
         // The same told once more, as the answer to a question tells it, is no change.
         heard_leases(vec![lease(8)]);
         assert!(!serving.has_changed().unwrap());
+    }
+
+    /// A new node is still one once it is split, and may join a cluster: that is refused where there is a `raft`,
+    /// for a voter that lost its files must not come back as one that never voted.
+    #[test]
+    fn a_new_node_is_made_no_store_and_one_that_is_there_stays() {
+        let dir = crate::scratch::Scratch::new("kithd-split-fresh");
+        let owners = Kept::default();
+        begins(&dir).unwrap();
+        for _ in 0..2 {
+            settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+            assert!(!dir.join("raft").exists(), "it looks like a node that had a store");
+            assert!(["pki", "logs", "blobs"].iter().all(|name| dir.join(name).is_dir()));
+            write_ran(&dir, Some(i32::MAX as u32)).unwrap();
+        }
+        // (Its own to make: a directory of the state's group may.)
+        assert_eq!((mode(&dir), owners.group(&dir)), (0o1770, Some(SERVING_ID)));
+        // One that lost what was in it: there, and the serving part's, at every start and back.
+        std::fs::create_dir(dir.join("raft")).unwrap();
+        settle_with(&dir, Some(SERVING_ID), &owners).unwrap();
+        assert_eq!(owners.whose(&dir.join("raft")).unwrap().0, SERVING_ID);
+        settle_with(&dir, None, &owners).unwrap();
+        assert!(dir.join("raft").is_dir());
     }
 
     /// Told twice while it stops, the machine's first process goes on stopping: its end unmounts the disks.

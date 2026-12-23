@@ -261,7 +261,7 @@ fn module_piece(from: &mut impl Read, piece: &Piece, to: &Path) -> Result<(), St
 }
 
 /// Write an update into slot `into` (the one this node does not run from) and hand the
-/// next start to it. Says the version written, or nothing when `running` (this node's
+/// next start to it. Says the version and boot generation, or nothing when `running` (this node's
 /// kernel command line) shows it is what runs already.
 ///
 /// The slot's old kernel image goes first and its new one comes last, by a rename: stopped
@@ -276,7 +276,7 @@ pub fn install(
     into: char,
     places: &Places,
     vouched: impl FnOnce(&[u8]) -> Result<(), String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, u64)>, String> {
     let mut block = [0; HEADER];
     from.read_exact(&mut block)
         .map_err(|e| format!("this is not a kith OS update: {e}"))?;
@@ -386,7 +386,19 @@ pub fn install(
     std::fs::rename(&new, places.esp.join(&name))
         .and_then(|()| settled(&places.esp))
         .map_err(|e| format!("adding {name} to the ESP: {e}"))?;
-    Ok(Some(header.version))
+    Ok(Some((header.version, next)))
+}
+
+/// Withdraw only the entry this attempt armed. A later install will have
+/// another generation, and a boot or acceptance changes the counter suffix.
+pub fn disarm(esp: &Path, running: char, generation: u64) -> Result<(), String> {
+    if !good(running, esp) {
+        return Err(TOO_EARLY.into());
+    }
+    let name = format!("kith-{generation}-{}+{TRIES}.efi", other(running));
+    std::fs::remove_file(esp.join(&name))
+        .and_then(|()| std::fs::File::open(esp)?.sync_all())
+        .map_err(|e| format!("withdrawing {name} from the ESP: {e}"))
 }
 
 /// Counts one more failed start in a row on the ESP, and says how many there now are. The
@@ -467,6 +479,11 @@ pub fn settle_until_good(every: std::time::Duration, mut attempt: impl FnMut() -
 /// tries), and say what became of a slot that did not come up. What to say is returned.
 /// The count of failed starts is cleared too: this start came up.
 pub fn settle(slot: char, esp: &Path) -> Vec<String> {
+    settle_with(slot, esp, || std::fs::File::open(esp)?.sync_all())
+}
+
+fn settle_with(slot: char, esp: &Path, sync: impl FnOnce() -> std::io::Result<()>) -> Vec<String> {
+    let mut renamed = false;
     let mut said = Vec::new();
     match std::fs::remove_file(esp.join(FAILED)) {
         Ok(()) => {}
@@ -477,10 +494,10 @@ pub fn settle(slot: char, esp: &Path) -> Vec<String> {
         match tries {
             Some(_) if its == slot => {
                 let good = format!("kith-{generation}-{slot}.efi");
-                said.push(match std::fs::rename(esp.join(&name), esp.join(&good)) {
-                    Ok(()) => format!("slot {slot} is good"),
-                    Err(e) => format!("marking slot {slot} good: {e}"),
-                });
+                match std::fs::rename(esp.join(&name), esp.join(&good)) {
+                    Ok(()) => renamed = true,
+                    Err(e) => said.push(format!("marking slot {slot} good: {e}")),
+                }
             }
             // (Said at every start until an update replaces that slot: it is still there.)
             Some(0) => said.push(format!(
@@ -489,7 +506,19 @@ pub fn settle(slot: char, esp: &Path) -> Vec<String> {
             _ => {}
         }
     }
-    GOOD.fetch_or(good(slot, esp), std::sync::atomic::Ordering::Relaxed);
+    // A previous pass may have renamed the entry and then failed to
+    // sync it. Retry the sync even if there is no counter left to remove.
+    if good(slot, esp) {
+        match sync() {
+            Ok(()) => {
+                GOOD.store(true, std::sync::atomic::Ordering::Relaxed);
+                if renamed {
+                    said.push(format!("slot {slot} is good"));
+                }
+            }
+            Err(e) => said.push(format!("syncing the boot entry for slot {slot}: {e}")),
+        }
+    }
     said
 }
 
@@ -634,7 +663,9 @@ pub fn into_other_slot(
     running: &str,
     vouched: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<Option<String>, String> {
-    Ok(into_slot(from, slot, running, vouched, false)?.0)
+    Ok(into_slot(from, slot, running, vouched, false)?
+        .0
+        .map(|(version, _)| version))
 }
 
 /// The two boot files a key is sealed ahead from (docs/adr-unlock.md): what the node
@@ -644,9 +675,9 @@ pub struct Boots {
     pub new: Vec<u8>,
 }
 
-/// What [`into_slot`] says: the version written (`None`: what runs already) and, when asked
+/// What [`into_slot`] says: the version and boot generation written (`None`: what runs already) and, when asked
 /// and something was written, the boot files (or why they could not be had).
-pub type Written = (Option<String>, Option<Result<Boots, String>>);
+pub type Written = (Option<(String, u64)>, Option<Result<Boots, String>>);
 
 /// [`into_other_slot`], and with `ahead`, when something was written, the boot files too
 /// (read back from the ESP, and the new one proven to be the piece the header promised);
@@ -671,12 +702,12 @@ pub fn into_slot(
             _guard: None,
         };
         let mut block = Vec::new();
-        let version = install(from, running, into, &places, |header| {
+        let written = install(from, running, into, &places, |header| {
             block = header.to_vec();
             vouched(header)
         })?;
-        let boots = (ahead && version.is_some()).then(|| boots(esp, slot, into, &block));
-        Ok((version, boots))
+        let boots = (ahead && written.is_some()).then(|| boots(esp, slot, into, &block));
+        Ok((written, boots))
     })?
 }
 
@@ -965,7 +996,7 @@ mod tests {
         std::fs::write(places.esp.join("kith-0-b+0-3.efi"), "a b that failed").unwrap();
         let update = packed(&PIECES, HASH);
         let wrote = install(&mut update.as_slice(), "kith.slot=a", 'b', &places, |_| Ok(())).unwrap();
-        assert_eq!(wrote.as_deref(), Some("9.9"));
+        assert_eq!(wrote, Some(("9.9".into(), 2)));
         assert!(std::fs::read(&places.root).unwrap().starts_with(b"a root"));
         assert!(std::fs::read(&places.verity).unwrap().starts_with(b"its tree"));
         // One above every other, so first for the boot loader; the old b is gone.
@@ -1132,9 +1163,9 @@ mod tests {
         };
         assert_eq!(
             run(&update, Some(&signature), Some(&public), "signed"),
-            Ok(Some("9.9".into()))
+            Ok(Some(("9.9".into(), 2)))
         );
-        let not = |done: Result<Option<String>, String>, why: &str| assert!(done.unwrap_err().contains(why));
+        let not = |done: Result<Option<(String, u64)>, String>, why: &str| assert!(done.unwrap_err().contains(why));
         not(run(&update, None, Some(&public), "unsigned"), "not signed");
         not(run(&update, Some(&signature), None, "keyless"), "not signed");
         not(
@@ -1180,6 +1211,7 @@ mod tests {
             stick_trailer(from)?
         };
         install(from, "kith.slot=a", 'b', &places(test), vouch.vouches(&signature))
+            .map(|written| written.map(|(version, _)| version))
     }
 
     #[test]
@@ -1359,6 +1391,44 @@ mod tests {
         });
         assert_eq!(tries, 2);
         assert!(good('b', &renamed.esp) && GOOD.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn slot_trial_only_disarms_the_untouched_entry_of_this_attempt() {
+        let places = places("cancel");
+        let esp = &places.esp;
+        install(
+            &mut packed(&PIECES, HASH).as_slice(),
+            "kith.slot=a",
+            'b',
+            &places,
+            |_| Ok(()),
+        )
+        .unwrap();
+        std::fs::write(esp.join("kith-3-b+3.efi"), "another update").unwrap();
+        disarm(esp, 'a', 2).unwrap();
+        assert_eq!(names(esp), ["kith-1-a.efi", "kith-3-b+3.efi"]);
+        std::fs::rename(esp.join("kith-3-b+3.efi"), esp.join("kith-3-b+2-1.efi")).unwrap();
+        assert!(disarm(esp, 'a', 3).is_err());
+        assert_eq!(names(esp), ["kith-1-a.efi", "kith-3-b+2-1.efi"]);
+        assert!(disarm(esp, 'b', 1).is_err());
+        assert!(good('a', esp));
+    }
+
+    #[test]
+    fn slot_trial_continues_after_a_rename_until_the_esp_is_synced() {
+        let held = test_slot::hold();
+        held.set(true, false);
+        let places = places("settle-sync");
+        std::fs::write(places.esp.join("kith-2-b+2-1.efi"), "b").unwrap();
+        for _ in 0..2 {
+            let said = settle_with('b', &places.esp, || Err(std::io::Error::other("sync failed")));
+            assert!(good('b', &places.esp));
+            assert!(on_trial());
+            assert_eq!(said, ["syncing the boot entry for slot b: sync failed"]);
+        }
+        settle('b', &places.esp);
+        assert!(!on_trial());
     }
 
     #[test]

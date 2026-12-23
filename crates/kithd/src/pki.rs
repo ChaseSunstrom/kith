@@ -69,6 +69,23 @@ pub const SERVES_LIFE: Duration = Duration::from_secs(398 * 24 * 3600);
 /// With more life left than this, a certificate is one of ten years (a clock may be a day off). And no node's
 /// counts as in its time that began longer ago, whatever its end says ([`shown_at`]).
 const NODE_LIFE_MOST: u64 = NODE_LIFE.as_secs() + 24 * 3600;
+
+/// How long before it is made a certificate begins, for a clock that is behind the signer's: a leader that was taken
+/// can pull two nodes' clocks apart by 17 s a day (`clock.rs`), and what the one makes has to be good at the other.
+/// Its end is counted from when it is made.
+const EARLY: Duration = Duration::from_secs(3600);
+
+/// [`EARLY`] for a certificate that is made again by its dates, reckoned from its beginning to its end
+/// (`renewal_due`: a third of that is over, `ingress::due`: it is in the last third). At most a tenth of its life, or a short one would be due as soon as it is made.
+pub(crate) fn early(life: Duration) -> Duration {
+    EARLY.min(life / 10)
+}
+
+/// The time `early` before `now`, since 1970 as that is.
+pub(crate) fn begins(now: u64, early: Duration) -> Duration {
+    Duration::from_secs(now.saturating_sub(early.as_secs()))
+}
+
 /// A P-256 public key's SubjectPublicKeyInfo (DER) up to its point, as `KeyPair::generate`
 /// makes them: the one kind of key a node may send for a Workload's certificate.
 pub(crate) const P256_SPKI: [u8; 26] = [
@@ -251,8 +268,8 @@ impl LanCa {
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
-        // A minute before, for a clock behind the CA holder's.
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        // For a clock that is behind the CA holder's.
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(now, early(life));
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + life;
         let key = tls("making the key", KeyPair::generate())?;
         let issuer = Issuer::new(lan_ca_params(&self.domains), &self.key);
@@ -299,8 +316,8 @@ impl Ca {
         let mut params = self.params(name, names, both)?;
         // (It says when it was made, as every other does: its age is what ends it, [`shown_at`]. A day early:
         // the clock of who is shown it may be some hours behind.)
-        let begins = kith_api::store::now().saturating_sub(24 * 3600);
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(begins);
+        let day = Duration::from_secs(24 * 3600);
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(kith_api::store::now(), day);
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(key, &issuer))?.pem())
     }
@@ -357,8 +374,8 @@ impl Ca {
             format!("{node}{ON_SUFFIX}"),
         ];
         let mut params = self.params(identity, names, vec![ExtendedKeyUsagePurpose::ClientAuth])?;
-        // A minute before, for a clock behind the CA holder's.
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now.saturating_sub(60));
+        // For a clock that is behind the CA holder's. (Whole: it is made again by its file's age, not by its dates.)
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(now, EARLY);
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + WORKLOAD_LIFE;
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(&NodeKey(point), &issuer))?.pem())
@@ -468,8 +485,7 @@ impl Ca {
         let mut names = vec![format!("{name}{NODE_SUFFIX}"), ANY_NODE.into()];
         names.extend(born.map(|born| format!("{born}{BORN_SUFFIX}")));
         let mut params = self.params(name, names, usages)?;
-        let begins = now.saturating_sub(early(life).as_secs());
-        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(begins);
+        params.not_before = rcgen::date_time_ymd(1970, 1, 1) + begins(now, early(life));
         params.not_after = rcgen::date_time_ymd(1970, 1, 1) + Duration::from_secs(now) + life;
         let issuer = Issuer::new(ca_params(), &self.key);
         Ok(tls("signing the certificate", params.signed_by(&NodeKey(point), &issuer))?.pem())
@@ -935,13 +951,6 @@ pub fn validity(cert: &[u8]) -> Option<(u64, u64)> {
 pub fn renewal_due(from: u64, to: u64, now: u64) -> bool {
     let life = to.saturating_sub(from).min(NODE_LIFE.as_secs());
     long(to, now) || to.saturating_sub(now) * 3 < life * 2
-}
-
-/// How long before it is made a certificate that is to last `life` begins: an hour, as the clock of who is shown
-/// it may be behind the signer's (a taken leader can part two nodes' clocks by some seconds a day); and at most
-/// a tenth of its life, so that a short one is not due as soon as it is made.
-pub fn early(life: Duration) -> Duration {
-    Duration::from_secs(3600).min(life / 10)
 }
 
 /// How long a node may be taken for itself by one shown at `now` that is good from `from` to `to`
@@ -2058,6 +2067,57 @@ mod tests {
             modified
         );
         assert!(!dir.join("lan-ca.new").exists());
+    }
+
+    /// A certificate is good at a node whose clock is most of an hour behind the one that made it, and ends when it
+    /// did. One that is made again by its dates is not due from the start, however short it is.
+    #[test]
+    fn a_certificate_begins_an_hour_before_it_is_made() {
+        let ca = Ca::create().unwrap();
+        let (now, day) = (1_900_000_000, 86_400);
+        let dates = |pem: &str| validity(&certs(pem).unwrap()[0]).unwrap();
+        let (cert, _) = ca.issue("b").unwrap();
+        let Some(Subject::Node(_, public, _)) = subject_of(&certs(&cert).unwrap()[0]) else {
+            panic!("a node's certificate");
+        };
+        let workload = ca
+            .issue_workload("reader", ("web", "proxy"), "b", &public, now)
+            .unwrap();
+        assert_eq!(dates(&workload), (now - 3600, now + 7200));
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots(&ca.cert).unwrap(), provider());
+        let verifier = verifier.build().unwrap();
+        let good = |at| {
+            let at = UnixTime::since_unix_epoch(Duration::from_secs(at));
+            verifier
+                .verify_client_cert(&certs(&workload).unwrap()[0], &[], at)
+                .is_ok()
+        };
+        assert!(good(now - 3500) && good(now + 7100) && !good(now - 3700) && !good(now + 7300));
+        let lan = ca.lan(&[]).unwrap();
+        for (life, before) in [
+            (30 * day, 3600),
+            (90 * day, 3600),
+            (day / 2, 3600),
+            (3600, 360),
+            (600, 60),
+        ] {
+            let (host, _) = lan.issue_host("nas.home.arpa", now, Duration::from_secs(life)).unwrap();
+            let (from, to) = dates(&host);
+            assert_eq!((from, to), (now - before, now + life));
+            let due = crate::ingress::due;
+            assert!(!due(from, to, now) && !due(from, to, now + life / 2), "{life}");
+        }
+        for (life, before) in [(15 * day, 3600), (day / 2, 3600), (3600, 360), (600, 60)] {
+            let node = ca
+                .renew_node("b", None, &public, now, Duration::from_secs(life))
+                .unwrap();
+            let (from, to) = dates(&node);
+            assert_eq!((from, to), (now - before, now + life));
+            assert!(
+                !renewal_due(from, to, now) && !renewal_due(from, to, now + life / 5),
+                "{life}"
+            );
+        }
     }
 
     /// The LAN CA vouches for no address (name constraints do not hold an IP SAN to a DNS

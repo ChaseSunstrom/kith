@@ -2849,3 +2849,26 @@ fn identity_cert_writes_its_key_for_the_owner_alone_over_what_is_there() {
         .collect();
     assert_eq!(left.len(), 3, "a draft was left: {left:?}");
 }
+
+#[test]
+fn store_backup_requires_a_live_voter_and_never_replaces_a_file() {
+    let sb = Sandbox::new("store-backup");
+    std::fs::write(sb.path().join("archive"), "kept").unwrap();
+    let out = kith_command(sb.path())
+        .env("KITH_STORE", sb.path().join("local"))
+        .args([
+            "store",
+            "backup",
+            "--node",
+            "elm",
+            "--recipient",
+            &"ab".repeat(32),
+            "--output",
+            "archive",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("voter"));
+    assert_eq!(std::fs::read(sb.path().join("archive")).unwrap(), b"kept");
+}

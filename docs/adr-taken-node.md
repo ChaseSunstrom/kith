@@ -420,8 +420,10 @@ What was looked at and left:
 position before them, the commit) or a snapshot (its last entry, its membership's). No leader's log has one.
 Log positions are ordered by term first: an entry of the last term, sent at an ordinary one and said to be
 committed, is ahead of all that later leaders write, and nothing is committed again. An entry this node's
-log holds already is let through, so that a cluster that took one before, not committed, goes on. A voter
-that is behind there and does not hold it is refused it until a snapshot is past it. A cluster that has
+log holds already is let through, so that a cluster that took one before, not committed, goes on; but not
+as what is committed. A voter there that does not hold it, as it is behind or has purged past it, is refused
+it. It is brought up once a snapshot is past the entry, and with the third voter gone that may be never: the
+one that leads commits nothing without it, so it makes no such snapshot. A cluster that has
 committed one does not go on, with this or without.
 
 **A cluster that is above the ceiling already**, from before there was one, goes on only while its voters are
@@ -452,15 +454,40 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
 - **A taken voter that says it leads can still stop the cluster for good.** It tells two honest voters that
   different entries are committed at the same place, or leaves one behind and gives it a later entry of its
   own. The two then hold different logs that both count, and neither can follow the other: no write in 60 s,
-  3 of 3, for each. One of them may also take a write for committed that the other does not hold. No bound on
-  a number stops this. Raft trusts who leads and has no defence against it.
+  3 of 3, for each. No bound on a number stops this. Raft trusts who leads and has no defence against it.
+  What a node does (T-1837) is to refuse a message that names an entry which is in no log with what it has
+  committed, a heartbeat's too, before openraft answers: that takes such a place for held without comparing, and
+  a snapshot of a later leader for newer wherever it ends. Entries are in one order, by place and by leader, so
+  one ahead of what is committed, or purged, is told as well where it is out of that order. The very entry this
+  node's log holds is let through before that: it may be one of a later term from before the update. How far a
+  message commits is worked out by place, and only forward, so such an entry takes nothing back. So no
+  leader commits a write on the word of a voter that does not hold it, no voter goes back behind what it
+  applied, which stopped it, and the log says why nothing goes on. It cannot take back what the taken leader
+  itself told both was committed. Where the entry is purged into the snapshot already, is not the last one
+  purged and its leader is no later than that one's, a node cannot compare, and takes the place for held; the
+  next one it still has tells. A snapshot that ends past everything this node has committed, of a leader no
+  earlier, cannot be compared either and is taken: the node then has the leader's store, and what it had
+  committed otherwise is gone.
 - A taken voter that is still connected can call one election after the other, and so keep the others from
   going on. That was so before. It ends when the machine is shut out or switched off.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed
   past what the others take, for as long as their clocks are behind. Setting its clock right does not help: the
-  term it took stays. **On kith OS a taken leader can bring this about**: a node follows the time of a leader
-  that says a time server set its own clock, by any step, over the operator's server too (crates/kithd/src/clock.rs).
-  Limiting a leader's word on a clock that is set is T-1838.
+  term it took stays. On kith OS a taken leader could bring this about, as a node followed its time by any step.
+  Since T-1838 one leader's word, marked as a time server's or not, moves a set clock by ten seconds in all, which
+  come back at 8.6 s a day (crates/kithd/src/clock.rs), so that ordinary drift is followed: 53 minutes in a year for
+  one node, and about 80 for three voters, as the leader and the one ahead are two of three and bring the other to a
+  second past it for nothing. Each boot gives ten new seconds.
+  That is below what a certificate lives (a workload's 2 hours, a host's 30 days and more, a node's 15 days), so none
+  ends early or lasts longer by much. The other end is the start: a new certificate has to be
+  good at a node whose clock is behind. A taken leader can pull two nodes apart, by 20 s at once and 17 s a day after
+  that. So a workload's, a host's, a local name's and a node's begin an hour before they are made, and not a minute: that is
+  reached in about 200 days. The end is counted from when they are made. A signed request is the tighter margin: it is
+  good for five minutes, so nodes that a taken leader has moved for some weeks (three at the least) refuse the
+  owner's changes, `spec.ntp` among them where signing is required. The guide says to name the server before that,
+  and what to do after. A worker reads the Cluster from its control node, and so has no such bound. More takes the operator's server or a
+  strict majority of the voters that are set. Two taken voters of three are that majority. A clock that is not set
+  yet takes the first answer, and is no voice for the others then. The operator's server is asked by plain SNTP: a taken
+  node on its network that answers in its place moves every node that asks, by any step.
 - A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
   near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
   the time. Set its clock or name a server (`kith.ntp`). The dates of the leader's certificate do not keep it
@@ -574,6 +601,12 @@ text above, the safe way was taken, and each is said here:
   (`access_sign::direct`): the request is then the admin's, relayed and logged as one from a
   socket is, so format 7 can check its access changes in a snapshot. The audit log names the
   Identity it came under, and has a line for one that does not hold too.
+  - **A store backup goes directly to the named voter.** Even in open mode,
+    TLS requires a personal certificate and the admin signature. The signed
+    path includes the voter name and the signed body names the recipient.
+    No node relays it. The response contains only the digest and encrypted
+    copy. A copy from an untrusted voter can misrepresent its own state.
+    Compare independently verified copies from the other voters.
   - **Only these operations and restore accept a signature.** The signature is for every node, and on a route
     whose nonce no log entry keeps a taken node could send it again to another: a `kith run`,
     and hold what it runs. Any other route refuses it over an Identity's connection, before
@@ -883,10 +916,10 @@ off and never hears of the delete. The first two points still hold; the third is
   with each short one: a person's client knows no Node to ask, and would be locked out with the days. (Not
   ten years: a deleted node could pose as itself to a person for as long. Not more than 825 days: Apple's
   clients refuse those of a private CA too.)
-- A clock that is ahead sees every certificate as ended, and stays in the cluster by the same rules. The
-  node with the CA key signs for itself, by its own clock: where the new one would be over already by the newest
-  change in its store (its clock says 1970), and before the one it has, it keeps that. Everyone looks at the dates of what it is sent, and keeps what it has where
-  the new one has not begun or is over.
+- A clock that is ahead sees every certificate as ended, and stays in the cluster by the same rules. The node
+  with the CA key signs for itself, by its own clock: where the new one would be over already by the newest
+  change in its store (its clock says 1970), and before the one it has, it keeps that. Everyone looks at the
+  dates of what it is sent, and keeps what it has where the new one has not begun or is over.
 - A certificate begins an hour before it is made, for a peer whose clock is behind the signer's.
 
 **Kithds of two ages.** One from before refuses an ended certificate in the handshake. So a short one is

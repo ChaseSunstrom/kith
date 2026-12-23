@@ -279,8 +279,8 @@ EOF
                 # shellcheck disable=SC2086 # (a list)
                 wait $vms || true
                 cp "$work/n1.log" "$work/n1-before-$2.log"
-                vms='' more=$1
-                node 1 --claim
+                vms=''
+                more=$1 node 1 --claim
                 waited=0
                 until api 1 GET /v1/resources >/dev/null 2>&1; do
                     waited=$((waited + 1))
@@ -315,6 +315,7 @@ for r in found:
             }
             # A node that is where its lease says, then with another one: the cards are the root part's, and
             # what the cluster has of the node is the serving part's to say.
+            # (One card: with a second that has a link and no DHCP server the node keeps naming its old address, a finding of its own.)
             for leased in 10.0.2.50 10.0.2.51; do
                 again '--mesh --split' "$leased"
                 said_in "$work/n1.log" "$two" || fail "kithd is not two processes with an address by DHCP"

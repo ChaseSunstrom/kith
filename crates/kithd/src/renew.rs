@@ -569,6 +569,7 @@ mod tests {
                 pki::subject_of(&rustls::pki_types::CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
             });
             let peer = Peer {
+                comparison: None,
                 addr: "127.0.0.1:9".parse().unwrap(),
                 subject,
             };
