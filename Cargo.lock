@@ -1466,6 +1466,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kith-axum"
+version = "1.0.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tokio",
+]
+
+[[package]]
 name = "kith-cli"
 version = "1.0.0"
 dependencies = [
@@ -1644,7 +1655,6 @@ version = "1.0.0"
 dependencies = [
  "aes",
  "argon2",
- "axum",
  "base64 0.22.1",
  "blake3",
  "clap",
@@ -1655,6 +1665,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kith-api",
+ "kith-axum",
  "kith-dm-sys",
  "kith-dns",
  "kith-kube",

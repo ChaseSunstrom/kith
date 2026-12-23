@@ -1,0 +1,19 @@
+[package]
+name = "kith-axum"
+description = "axum, with a Json that reads a body by the reader the rest of kithd uses: each type once in the binary, not once more with its path followed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# (In the tree through axum: the paths it says are what ours are held to.)
+serde_path_to_error = "0.1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

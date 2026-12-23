@@ -47,7 +47,7 @@ nix = { version = "0.29", features = ["mount", "reboot", "hostname", "fs", "dir"
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { package = "kith-axum", path = "../kith-axum" }
 tokio = { package = "kith-tokio", path = "../kith-tokio", features = ["rt", "net", "signal", "sync", "time", "macros", "io-util", "process"] }
 # Cluster identity (Phase 2): rustls, tokio-rustls, webpki, reqwest and ring are already
 # linked through kith-runtime's registry client; rcgen writes the certificates.
