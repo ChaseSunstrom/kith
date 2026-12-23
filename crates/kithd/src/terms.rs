@@ -800,12 +800,13 @@ mod tests {
         for (shared, _) in &voters.nodes {
             assert!(shared.raft.metrics().borrow().running_state.is_ok(), "neither stopped");
         }
-        // The leader of the two is told why, at a heartbeat as at an entry.
-        let mut beat = append(Vote::new_committed(voters.term(1) + 1, voters.id()));
+        // The leader of the two is told why, at a heartbeat as at an entry. (Of a term far on: `y` goes on
+        // calling elections, and one begun since its term was read is at the next, and answers with that.)
+        let mut beat = append(Vote::new_committed(voters.term(1) + 100, voters.id()));
         beat.prev_log_id = Some(LogId::new(CommittedLeaderId::new(term + 1, voters.id()), ys.index));
         let (code, said) = voters.send(1, "append", json!(beat)).await;
         assert!(code == 409 && said.contains("cannot go on together"), "{code} {said}");
-        let mut beat = snapshot(Vote::new_committed(voters.term(1) + 1, voters.id()));
+        let mut beat = snapshot(Vote::new_committed(voters.term(1) + 100, voters.id()));
         beat.meta.last_log_id = Some(LogId::new(CommittedLeaderId::new(term + 1, voters.id()), ys.index));
         let (code, said) = voters.send(1, "snapshot", json!(beat)).await;
         assert!(code == 409 && said.contains("cannot go on together"), "{code} {said}");
