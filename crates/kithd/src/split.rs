@@ -379,6 +379,7 @@ fn serving_owns(name: &str) -> bool {
         "view.json",
         "published.",
         "published-lease.",
+        "policy.",
         "continuity.",
         "clock.json",
     ];

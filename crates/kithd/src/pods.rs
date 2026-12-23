@@ -11,6 +11,7 @@
 // removes what an earlier one left), so with no pods.
 
 use crate::Shared;
+use kith_api::kinds::NodePort;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -1275,49 +1276,51 @@ fn chosen(
     wanted
 }
 
-/// The ports (UDP, and the number) a Workload's or Job's pods publish.
-fn ports_of(resource: &kith_api::Resource) -> Vec<(bool, u16)> {
+/// The ports of a node that a Workload's or Job's pods publish, or that its machines have (a
+/// NodeWorkload's machines too).
+fn ports_of(resource: &kith_api::Resource) -> Vec<NodePort> {
     let Ok((template, _)) = crate::controller::template_of(resource) else {
         return Vec::new();
     };
-    let ports = template.containers().flat_map(|c| &c.ports);
-    let udp = |p: &kith_api::kinds::Port| p.protocol == Some(kith_api::kinds::Protocol::Udp);
+    let mut ports = template.node_ports();
+    ports.retain(|port| port.vm || resource.kind != "NodeWorkload");
     ports
-        .filter(|p| p.publish == Some(true))
-        .map(|p| (udp(p), p.port))
-        .collect()
 }
 
-/// Refuse a Workload or Job of `resources` that publishes a port another namespace's does:
-/// on whichever node they meet, one namespace never has another's port. (Within one, the
-/// node's pod that has it keeps it.)
+/// Refuse a Workload, Job or NodeWorkload of `resources` that asks for a port of the node another
+/// namespace's does: on whichever node they meet, one namespace never has another's port. (Within
+/// one, the node's pod that has it keeps it, and the scheduler keeps machines apart: refused is
+/// what meets on every node.)
 pub fn unshared(store: &kith_api::store::Store, resources: &[kith_api::Resource]) -> Result<(), String> {
-    let namespace = |resource: &kith_api::Resource| resource.metadata.namespace.clone().unwrap_or_default();
-    let publishing = |resource: &kith_api::Resource| ["Workload", "Job"].contains(&resource.kind.as_str());
-    let asking: Vec<_> = resources
-        .iter()
-        .filter(|r| publishing(r))
-        .map(|r| (r, ports_of(r)))
-        .collect();
-    if asking.iter().all(|(_, ports)| ports.is_empty()) {
+    const KINDS: [&str; 3] = ["Workload", "Job", "NodeWorkload"];
+    let asking = |r: &&kith_api::Resource| KINDS.contains(&r.kind.as_str());
+    let asked: Vec<_> = resources.iter().filter(asking).map(|r| (r, ports_of(r))).collect();
+    if asked.iter().all(|(_, ports)| ports.is_empty()) {
         return Ok(());
     }
     let keys: Vec<String> = resources.iter().map(kith_api::Resource::key).collect();
-    let stored = ["Workload", "Job"].into_iter().flat_map(|kind| store.list(Some(kind)));
+    let stored = KINDS.into_iter().flat_map(|kind| store.list(Some(kind)));
     let others: Vec<_> = stored
         .filter(|other| !keys.contains(&other.key()))
-        .chain(resources.iter().filter(|r| publishing(r)))
-        .map(|other| (namespace(other), ports_of(other)))
+        .chain(resources.iter().filter(asking))
+        .map(|other| (other, ports_of(other)))
         .collect();
-    for (resource, ports) in asking {
-        for (udp, port) in ports {
-            // (Not said whose: a namespace learns nothing of another's by it.)
-            let taken = others
-                .iter()
-                .any(|(of, theirs)| *of != namespace(resource) && theirs.contains(&(udp, port)));
-            if taken {
-                let protocol = if udp { "UDP" } else { "TCP" };
-                return Err(format!("{}: {protocol} port {port} is not available", resource.key()));
+    let everywhere = |r: &kith_api::Resource| {
+        r.kind == "NodeWorkload" && r.spec["selector"].as_object().is_none_or(|labels| labels.is_empty())
+    };
+    for (resource, ports) in &asked {
+        for (other, theirs) in &others {
+            if other.metadata.namespace != resource.metadata.namespace {
+                // (Not said whose: a namespace learns nothing of another's by it.)
+                let same = |port: &&NodePort| theirs.iter().any(|had| (had.udp, had.port) == (port.udp, port.port));
+                if let Some(port) = ports.iter().find(same) {
+                    return Err(format!("{}: {port} is not available", resource.key()));
+                }
+            } else if other.key() != resource.key()
+                && (everywhere(resource) || everywhere(other))
+                && let Some(port) = NodePort::clash(ports, theirs)
+            {
+                return Err(format!("{}: {port} is {}'s on every node", resource.key(), other.key()));
             }
         }
     }
@@ -1337,16 +1340,19 @@ fn published(shared: &Shared) -> (Asking, PortAskers, LivePods) {
             .into_iter()
             .flat_map(|kind| state.store.list(Some(kind)))
         {
-            let Ok((template, replicas)) = crate::controller::template_of(resource) else {
-                continue;
-            };
-            let ports = template
-                .containers()
-                .flat_map(|c| &c.ports)
-                .filter(|p| p.publish == Some(true));
-            let udp = |p: &kith_api::kinds::Port| p.protocol == Some(kith_api::kinds::Protocol::Udp);
-            let ports: Vec<(bool, u16)> = ports.map(|p| (udp(p), p.port)).collect();
-            if template.pod == Some(true) && !ports.is_empty() {
+            // (Read as it is stored: a field of a newer kithd elsewhere in a template takes no port
+            // from a pod that runs. One in the port itself does: it may narrow who reaches it.)
+            let template = &resource.spec["template"];
+            let ports: Vec<(bool, u16)> = ["initContainers", "containers"]
+                .into_iter()
+                .flat_map(|list| template[list].as_array().into_iter().flatten())
+                .flat_map(|container| container["ports"].as_array().into_iter().flatten())
+                .filter_map(|port| serde_json::from_value::<kith_api::kinds::Port>(port.clone()).ok())
+                .filter(|port| port.publish == Some(true))
+                .map(|port| (port.protocol == Some(kith_api::kinds::Protocol::Udp), port.port))
+                .collect();
+            let replicas = crate::controller::count_of(resource);
+            if template["pod"] == true && !ports.is_empty() {
                 let key = resource.key();
                 let namespace = resource.metadata.namespace.clone().unwrap_or_default();
                 asking.extend(ports.iter().map(|port| (*port, namespace.clone())));
@@ -2151,6 +2157,33 @@ mod tests {
         }
     }
 
+    /// A template with a field this kithd does not know keeps the ports its pods publish, by name to a
+    /// Service too: they run on. A port that itself has one is not opened: it may say who for.
+    #[tokio::test]
+    async fn an_unread_template_keeps_the_ports_it_publishes() {
+        let dir = crate::scratch::Scratch::new("kith-published-unread");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300)).await;
+        let shared = shared.unwrap();
+        let mut state = shared.store.lock().unwrap();
+        let web = "apiVersion: kith.dev/v1\nkind: Workload\nmetadata: { name: web }\n\
+                   spec: { template: { pod: true, containers: [{ name: app, image: example.org/app, ports: [\
+                   { name: http, port: 8080, publish: true }, { port: 5353, protocol: udp, publish: true }, { port: 9000, publish: true }] }] } }";
+        let web = kith_api::Resource::from_source(web).unwrap().remove(0).unwrap();
+        state.store.apply(web).unwrap();
+        let mut raw = serde_json::to_value(&state.store).unwrap();
+        let template = &mut raw["resources"]["Workload/default/web"][0]["resource"]["spec"]["template"];
+        template["graceful"] = 1.into();
+        template["containers"][0]["ports"][2]["only"] = "10.0.0.0/8".into();
+        state.store = serde_json::from_value(raw).unwrap();
+        let web = state.store.get("Workload/default/web").unwrap();
+        assert!(crate::controller::template_of(web).is_err());
+        assert_eq!(crate::services::port_named(web, "http"), Some(8080));
+        assert_eq!(crate::services::port_named(web, "metrics"), None);
+        drop(state);
+        let ports: Vec<_> = published(&shared).0.into_iter().map(|(port, _)| port).collect();
+        assert_eq!(ports, [(false, 8080), (true, 5353)]);
+    }
+
     /// With no record (a first start, or a file that cannot be read) it is as before: a port
     /// pods of two namespaces ask for goes to neither. A record of a namespace that asks for
     /// the port no more gives it nothing, and the port goes to who asks.
@@ -2216,6 +2249,67 @@ mod tests {
             &[workload("media", "web", moved), workload("other", "web", tcp)],
         )
         .unwrap();
+    }
+
+    /// A machine's port is its node's, published or not: another namespace's is refused as a pod's is, and one
+    /// that a NodeWorkload has on every node is refused to all beside it. Within a namespace the rest is the
+    /// scheduler's to keep apart; a template that has one twice runs nowhere.
+    #[test]
+    fn a_machines_port_is_refused_where_it_is_certain_to_be_had() {
+        let of = |kind: &str, namespace: &str, name: &str, spec: serde_json::Value| -> kith_api::Resource {
+            let head = serde_json::json!({ "name": name, "namespace": namespace });
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "kith.dev/v1", "kind": kind, "metadata": head, "spec": spec,
+            }))
+            .unwrap()
+        };
+        let vm = |name: &str| {
+            serde_json::json!({ "name": name, "memory": "1Gi", "disks": [{ "path": "/d.img" }],
+                                "ports": [{ "port": 8080, "guest": 80 }] })
+        };
+        let machine = |kind: &str, namespace: &str, name: &str| {
+            of(
+                kind,
+                namespace,
+                name,
+                serde_json::json!({ "template": { "vms": [vm("m")] } }),
+            )
+        };
+        let container = serde_json::json!({ "name": "c", "image": "x", "ports": [{ "port": 8080, "publish": true }] });
+        let pod = |namespace: &str| {
+            let template = serde_json::json!({ "pod": true, "containers": [container] });
+            of(
+                "Workload",
+                namespace,
+                "pod",
+                serde_json::json!({ "template": template }),
+            )
+        };
+        let mut store = kith_api::store::Store::default();
+        store.apply(machine("Workload", "media", "vm")).unwrap();
+        for theirs in [
+            pod("other"),
+            machine("Job", "other", "vm"),
+            machine("NodeWorkload", "other", "vm"),
+        ] {
+            let refused = unshared(&store, &[theirs]).unwrap_err();
+            assert!(refused.ends_with("TCP port 8080 is not available"), "{refused}");
+        }
+        unshared(&store, &[pod("media"), machine("Workload", "media", "second")]).unwrap();
+        let refused = unshared(&store, &[machine("NodeWorkload", "media", "each")]).unwrap_err();
+        assert!(
+            refused.ends_with("TCP port 8080 is Workload/media/vm's on every node"),
+            "{refused}"
+        );
+        let mut some = machine("NodeWorkload", "media", "each");
+        some.spec["selector"] = serde_json::json!({ "disk": "ssd" });
+        unshared(&store, &[some]).unwrap();
+        let both = serde_json::json!({ "template": { "vms": [vm("a"), vm("b")] } });
+        let twice = store
+            .apply(of("Workload", "media", "two", both))
+            .unwrap_err()
+            .to_string();
+        assert!(twice.contains("TCP port 8080 of the node is there twice"), "{twice}");
     }
 
     /// A node's room of its own for its tests' relays, of `room` connections or senders.

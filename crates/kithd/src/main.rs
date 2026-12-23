@@ -1973,11 +1973,21 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
                 apart(renewing)
             )
         };
-        let says = vec![
-            ("serves", serves(args.dns, args.ingress)),
-            ("policy", policy::get().status()),
-        ];
+        // (Asked once: a QEMU put in later is said from the next start. The program is run off this thread. A
+        // serving part runs no program, and its node no machine: it says that it has none to be moved to.)
+        let vms = tokio::task::spawn_blocking(|| {
+            if split::serving() {
+                return serde_json::json!({});
+            }
+            let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            vm::says(std::path::Path::new("/sys"), &cpuinfo, vm::qemu_version())
+        });
         let saying = async {
+            let says = vec![
+                ("serves", serves(args.dns, args.ingress)),
+                ("policy", policy::get().status()),
+                ("vms", vms.await.unwrap_or_else(|_| serde_json::json!({}))),
+            ];
             let format = raft::tend_format(shared.clone(), stopping.clone());
             let state = shared.logs.parent().unwrap_or(&shared.logs).to_path_buf();
             let sampler = metrics::run(state, stopping.clone());
@@ -2086,6 +2096,10 @@ async fn say_serves(
         // (Not known until the store has this node: asked again when the store changes.)
         let says = {
             let state = shared.store.lock().expect("nothing panics holding the store");
+            // (What machines it runs: said once every member takes it, with format 11.)
+            if !state.store.fields() {
+                mine.retain(|(field, _)| *field != "vms");
+            }
             let said = |own: &kith_api::Resource, field: &str| {
                 own.status
                     .as_ref()

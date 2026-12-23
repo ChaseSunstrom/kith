@@ -261,6 +261,27 @@ impl Policy {
         }
     }
 
+    /// The policy as the next kithd reads it: what it takes back was started under this one.
+    pub fn record(&self) -> serde_json::Value {
+        serde_json::json!({ "off": self.off, "devices": self.devices, "low": self.low_ports })
+    }
+
+    /// Does it refuse anything that the policy with the record `was` allowed? (Of a kithd that left none,
+    /// all of it was allowed for what is known here.)
+    pub fn stricter_than(&self, was: &serde_json::Value) -> bool {
+        let has = |list: &str, one: serde_json::Value| was[list].as_array().is_some_and(|list| list.contains(&one));
+        let devices = self.devices.as_ref().is_some_and(|now| {
+            let known = CLASSES.iter().map(|(name, _)| *name);
+            let could = |name: &&str| !was["devices"].is_array() || has("devices", (*name).into());
+            known.filter(could).any(|name| !now.contains(name))
+        });
+        let low = was["low"].as_array().into_iter().flatten();
+        let mut low = low.filter_map(|port| u16::try_from(port.as_u64()?).ok());
+        self.off.iter().any(|key| !has("off", (*key).into()))
+            || devices
+            || low.any(|port| !self.low_ports.contains(&port))
+    }
+
     /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
     pub fn low_ports(&self) -> &BTreeSet<u16> {
         &self.low_ports
@@ -374,7 +395,9 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
         ("hostUsers", node_workload && template.containers().next().is_some()),
         (
             "nodeNetwork",
-            template.containers().next().is_some() && template.pod != Some(true),
+            // (A machine's ports are ports of the node.)
+            (template.containers().next().is_some() && template.pod != Some(true))
+                || template.vms.iter().any(|vm| !vm.ports.is_empty()),
         ),
         ("vms", vms),
         ("vmPaths", vms && template.vms.iter().any(paths)),
@@ -568,6 +591,31 @@ mod tests {
         }
         // (Another thread's, here the test's, is as it was.)
         assert_eq!(status("self").0, before);
+    }
+
+    /// A policy that allows all the one before it did, and more, is not stricter; one that takes any of it away is.
+    #[test]
+    fn a_policy_is_stricter_where_it_refuses_what_the_one_before_allowed() {
+        let policy = |text: &str| text.parse::<Policy>().unwrap();
+        for (was, now, stricter) in [
+            ("", "", false),
+            ("hardened", "hardened", false),
+            ("hardened", "", false),
+            ("", "hardened", true),
+            ("devices=gpu", "devices=gpu+usb", false),
+            ("devices=gpu", "", false),
+            ("devices=gpu+usb", "devices=gpu", true),
+            ("", "devices=gpu", true),
+            ("low-ports=53", "low-ports=53+443", false),
+            ("low-ports=53+443", "low-ports=53", true),
+        ] {
+            let said = serde_json::from_str(&policy(was).record().to_string()).unwrap();
+            assert_eq!(policy(now).stricter_than(&said), stricter, "{was:?}, then {now:?}");
+        }
+        // Nothing is known of the one before: what this one refuses may have been allowed.
+        let none = serde_json::Value::Null;
+        assert!(!policy("low-ports=53").stricter_than(&none));
+        assert!(policy("devices=gpu").stricter_than(&none) && policy("hardened").stricter_than(&none));
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub const NEW: &[Field] = &[
     field(11, &["Source"], "git.signers"),
     field(11, &["KindDefinition"], "statusSchema"),
     field(11, &["KindDefinition"], "versions"),
+    field(11, &["Workload", "NodeWorkload", "Job"], "template.vms[].ports"),
+    field(11, &["CronJob"], "job.template.vms[].ports"),
     field(11, &["Backup"], "incremental"),
     field(11, &["Backup"], "encryptedWith"),
     field(11, &["Image"], "from"),

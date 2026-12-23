@@ -240,6 +240,13 @@ fn reported_keeps_the_scheduler_and_the_leaders_fields_pinned() {
         json!({ "state": "running", "containers": [] }),
         "reported() changed: gate it behind a format first (T-1373)"
     );
+    // From format 11 on: how far each move is, and what is off, are no node's report's to say or to take away.
+    let old = json!({ "nodes": { "0": "a" }, "migrations": { "0": { "phase": "streaming" } }, "off": { "1/vm": 7 } });
+    let said = json!({ "containers": [], "migrations": {}, "off": {}, "replicas": 2 });
+    for said in [Some(said), None] {
+        let now = reported(Some(old.clone()), "a", said);
+        assert_eq!((&now["migrations"], &now["off"]), (&old["migrations"], &old["off"]));
+    }
 }
 
 #[test]

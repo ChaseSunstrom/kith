@@ -4605,6 +4605,56 @@
       },
       "description": "Exactly one of `path` or `volume`."
     },
+    "VmPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What a Service's `targetPort` calls it."
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The port on the node: one machine of the node has it."
+        },
+        "guest": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "The guest's own port [default: `port`]."
+        },
+        "protocol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Protocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "publish": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Reached at every address of the node, by whoever reaches the node: no\nNetworkPolicy is asked. Without it, on the node itself and through a Service. A port\nbelow 1024 is published only on a node whose policy lists it (`low-ports=`)."
+        }
+      },
+      "required": [
+        "port"
+      ]
+    },
     "VmUnit": {
       "type": "object",
       "additionalProperties": false,
@@ -4679,6 +4729,13 @@
             }
           ],
           "description": "What the hypervisor's process is held to on the node."
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VmPort"
+          },
+          "description": "The guest's ports that are reached from outside it: by a Service, and with `publish` at\nthe node's own addresses. QEMU only."
         }
       },
       "required": [

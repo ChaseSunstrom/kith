@@ -350,7 +350,7 @@ fn still_its_turn(shared: &Shared, name: &str, of: &str) -> Turn {
     let membership = metrics.membership_config.membership();
     let labels = store
         .get(&format!("Node/{name}"))
-        .map(|node| node.metadata.labels.clone())
+        .map(|node| crate::sched::labels_of(store, node))
         .unwrap_or_default();
     if !store.list(Some("UpdatePlan")).any(|plan| {
         let updating = plan
@@ -1163,7 +1163,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     } else {
                         Vec::new()
                     },
-                    labels: node.metadata.labels.clone(),
+                    labels: crate::sched::labels_of(store, node),
                     version: text(os.filter(|_| !trial).map(|os| &os["version"])),
                     trial,
                     failed: text(os.map(|os| &os["failed"]))

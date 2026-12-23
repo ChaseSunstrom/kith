@@ -42,9 +42,7 @@ use crate::ingress::{Idle, Limits, Place, Ports};
 use crate::levels::Reach;
 use futures_util::FutureExt;
 use kith_api::Resource;
-use kith_api::kinds::{
-    NetworkPolicySpec, Peer, PolicyAction, PolicyRule, PortRef, Protocol, ServiceSpec, WorkloadSpec, parse_cidr,
-};
+use kith_api::kinds::{NetworkPolicySpec, Peer, PolicyAction, PolicyRule, PortRef, Protocol, ServiceSpec, parse_cidr};
 use kith_api::store::Store;
 use kith_mesh::pod::{Egress, Range};
 use serde_json::{Value, json};
@@ -291,15 +289,17 @@ fn target_of(port: &kith_api::kinds::ServicePort, workload: &Resource) -> Option
         None => Some(port.port),
         Some(PortRef::Number(number)) => Some(*number),
         // A port by name: the container port of that name.
-        Some(PortRef::Name(name)) => {
-            let spec = serde_json::from_value::<WorkloadSpec>(workload.spec.clone()).ok();
-            let containers = spec.into_iter().flat_map(|spec| spec.template.containers);
-            let mut ports = containers.flat_map(|container| container.ports);
-            ports
-                .find(|port| port.name.as_ref() == Some(name))
-                .map(|port| port.port)
-        }
+        Some(PortRef::Name(name)) => port_named(workload, name),
     }
+}
+
+/// The port of `workload`'s containers, or machines, called `name`. (Read as it is stored: a field of a
+/// newer kithd elsewhere in its template takes no port from what runs.)
+pub(crate) fn port_named(workload: &Resource, name: &str) -> Option<u16> {
+    let units = ["containers", "vms"].map(|list| workload.spec["template"][list].as_array());
+    let units = units.into_iter().flatten().flatten();
+    let mut ports = units.flat_map(|unit| unit["ports"].as_array().into_iter().flatten());
+    u16::try_from(ports.find(|port| port["name"] == name)?["port"].as_u64()?).ok()
 }
 
 /// What every Service listens on, and where its connections go: on its IPv6 address, and on its

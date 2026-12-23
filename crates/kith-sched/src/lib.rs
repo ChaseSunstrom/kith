@@ -6,7 +6,7 @@
 //! is until its node is lost past the grace period, gets a `NoExecute` taint or
 //! no longer matches the replica's `require` labels.
 
-use kith_api::kinds::{NodeSpec, Placement, Resources, TaintEffect, Template};
+use kith_api::kinds::{NodePort, NodeSpec, Placement, Resources, TaintEffect, Template};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -83,6 +83,8 @@ pub struct Replica {
     pub bound: Option<String>,
     /// The one node it may run on, where the hardware it claims is.
     pub node: Option<String>,
+    /// The ports of its node that it has there.
+    pub ports: Vec<NodePort>,
     /// A Job that is running now: a drain leaves it where it runs.
     pub running: bool,
 }
@@ -151,8 +153,11 @@ fn free(n: &Node, used: Amount) -> Amount {
     }
 }
 
-/// Why `n` cannot take `r` given what is already `used` on it.
-fn reject(n: &Node, r: &Replica, used: Amount) -> Option<&'static str> {
+/// What a node that has a port of the replica already is told by: whose is for the caller to say.
+pub const PORT_TAKEN: &str = "with a port it needs taken";
+
+/// Why `n` cannot take `r` given what is already `used` on it, and the `ports` had there (None: it can).
+pub fn reject(n: &Node, r: &Replica, used: Amount, ports: &[NodePort]) -> Option<&'static str> {
     let left = free(n, used);
     let require = r.placement.as_ref().map(|p| &p.require);
     Some(if n.lost_for.is_some() {
@@ -169,6 +174,8 @@ fn reject(n: &Node, r: &Replica, used: Amount) -> Option<&'static str> {
         "not enough cpu"
     } else if !fits(r.requests.memory, left.memory) {
         "not enough memory"
+    } else if NodePort::clash(&r.ports, ports).is_some() {
+        PORT_TAKEN
     } else {
         return None;
     })
@@ -241,6 +248,7 @@ pub fn schedule(nodes: &[Node], replicas: &[Replica], grace: Duration) -> Plan {
     let mut state = State {
         used: BTreeMap::new(),
         spread: BTreeMap::new(),
+        ports: BTreeMap::new(),
     };
     for r in &replicas {
         if !valid(r.requests) {
@@ -265,7 +273,7 @@ pub fn schedule(nodes: &[Node], replicas: &[Replica], grace: Duration) -> Plan {
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         let mut best: Option<(_, &Node)> = None;
         for n in &nodes {
-            match reject(n, r, state.used(n)) {
+            match reject(n, r, state.used(n), state.ports(n)) {
                 Some(reason) => *why.entry(reason).or_default() += 1,
                 None => {
                     let score = state.score(n, r);
@@ -307,6 +315,7 @@ pub fn schedule(nodes: &[Node], replicas: &[Replica], grace: Duration) -> Plan {
 struct State<'a> {
     used: BTreeMap<&'a str, Amount>,
     spread: BTreeMap<(&'a str, &'a str), usize>,
+    ports: BTreeMap<&'a str, Vec<NodePort>>,
 }
 
 impl<'a> State<'a> {
@@ -314,11 +323,16 @@ impl<'a> State<'a> {
         self.used.get(n.name.as_str()).copied().unwrap_or_default()
     }
 
+    fn ports(&self, n: &Node) -> &[NodePort] {
+        self.ports.get(n.name.as_str()).map_or(&[], Vec::as_slice)
+    }
+
     fn put(&mut self, plan: &mut Plan, n: &'a Node, r: &'a Replica) {
         let u = self.used.entry(&n.name).or_default();
         u.cpu += r.requests.cpu;
         u.memory += r.requests.memory;
         *self.spread.entry((&n.name, &r.workload)).or_default() += 1;
+        self.ports.entry(&n.name).or_default().extend(&r.ports);
         plan.bind.insert(r.id.clone(), n.name.clone());
     }
 

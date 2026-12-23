@@ -184,6 +184,10 @@ A compromised daemon can omit a machine or give a false account of the replies.
   add `metadata.labels`, `kith apply`; copies follow the match. `-o yaml` says which copy number
   runs where, `kith get` shows ready over nodes, and `kith logs nodeworkload/NAME --replica N`
   reads one. With no cluster: one copy if the selector is empty, else none.
+- `placement`, a `selector` and an UpdatePlan also see `kith.dev/gpu` (`nvidia`, `amd` or `intel`),
+  from the GPUs the node found, without a label on the Node. With cards of several makers it is the
+  first of those three, and each has its own, as `kith.dev/gpu-amd: "true"`. A label you put on the
+  Node under the same name wins.
 - A replica stays put. After its node is unreachable for five minutes (`--lost-after SECONDS`)
   it is started elsewhere and stays there; a Job starts over. A restarted node runs nothing
   until it has caught up with the store, so not while there is no leader, unless its Node says
@@ -404,6 +408,15 @@ control node before an ingress worker joins). A worker that meets only pre-view 
 says `this control node is older than workers: update it` and takes the whole store; one that
 served ingress before views keeps getting the store, with a warning, until rejoined or given
 `ingress: true`.
+
+A Workload, Job or NodeWorkload that uses a field a node's kithd does not know (written for a newer
+one, or the node was taken back to its earlier version) goes on running there as it was started, and
+each of its units says which field it is. That node starts and changes nothing of it until it is
+updated: a replica that ends there after a kithd restart stays down. On kith OS such units also run on
+over a restart of kithd, unless its node policy (`--node-policy`) now refuses something it allowed
+before: kithd cannot tell whether they use it, and stops them. Elsewhere a restart of kithd stops
+every unit, and these are not started again until the node can read them. The status of each says
+which it is before you restart, and why afterwards.
 
 ### Services across nodes
 
@@ -930,7 +943,9 @@ taint (`NoExecute`): movable replicas start elsewhere, and so do those pinned on
 over to that copy, once it is current, and the plan says it moves); ones pinned by a Volume with
 no other copy (or a `shared` or `kith-system` one), a Device or placement stay, as does a running
 Job (a drain never stops one), and the plan says why, before anything changes. A copy that
-cannot be brought up to date leaves the Volume and what mounts it where they are.
+cannot be brought up to date leaves the Volume and what mounts it where they are. A virtual machine
+that can [move as it runs](hardware.md#virtual-machines) does; any other replica is stopped and
+started on the other node.
 
 ```sh
 kith node drain n1 --dry-run

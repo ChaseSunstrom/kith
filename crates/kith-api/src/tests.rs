@@ -1814,6 +1814,8 @@ fn a_vm_unit_names_what_it_starts_by_absolute_paths_and_its_memory() {
     };
     job("{ name: vm, kernel: /boot/vmlinuz, cmdline: 'console=ttyS0', memory: 256Mi }").unwrap();
     job("{ name: vm, hypervisor: cloudHypervisor, disks: [{ path: /var/lib/vm/disk.raw, readOnly: true }], cpus: 4, memory: 2Gi }").unwrap();
+    job("{ name: vm, kernel: /k, memory: 1Gi, ports: [{ name: ssh, port: 8022, guest: 22, publish: true }, { port: 8022, protocol: udp }] }")
+        .unwrap();
     for (bad, why) in [
         ("{ name: vm, memory: 256Mi }", "nothing to start"),
         (
@@ -1829,6 +1831,22 @@ fn a_vm_unit_names_what_it_starts_by_absolute_paths_and_its_memory() {
         (
             "{ name: vm, kernel: /k, cmdline: \"a\\nb\", memory: 256Mi }",
             "one line",
+        ),
+        (
+            "{ name: vm, kernel: /k, memory: 256Mi, ports: [{ port: 0 }] }",
+            "1 to 65535",
+        ),
+        (
+            "{ name: vm, kernel: /k, memory: 256Mi, ports: [{ port: 22, guest: 0 }] }",
+            "1 to 65535",
+        ),
+        (
+            "{ name: vm, kernel: /k, memory: 256Mi, ports: [{ port: 22 }, { port: 22, guest: 23 }] }",
+            "there twice",
+        ),
+        (
+            "{ name: vm, kernel: /k, hypervisor: cloudHypervisor, memory: 256Mi, ports: [{ port: 22 }] }",
+            "under QEMU only",
         ),
         ("{ name: vm, kernel: /k, cpus: 0, memory: 256Mi }", "cpus:"),
         ("{ name: vm, kernel: /k, memory: 8Mi }", "at least 16Mi"),

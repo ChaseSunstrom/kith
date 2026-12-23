@@ -263,8 +263,8 @@ of paths there (`amdgpu/*`) is those files, and in both cases the files each mod
 
 A cluster runs plain and GPU nodes side by side: sign each image's update as its own
 `OSRelease` and roll each with its own `UpdatePlan`, the GPU one with a `selector` on a label
-those nodes carry (`gpu: amd`, put on the Node as [any label is](cluster.md#where-work-runs): kithd does not
-set it from the GPU it finds yet; see [Rolling a release through the
+those nodes carry (`kith.dev/gpu: amd`, which kith knows from the [card the node
+found](cluster.md#where-work-runs); see [Rolling a release through the
 cluster](#rolling-a-release-through-the-cluster)). A plain release given to a GPU node takes its
 driver away until the next GPU one.
 
@@ -624,10 +624,14 @@ upgrade. After the mark, use a build that reads format 10. Only service
 hosts can restore stopped directories from before the upgrade.
 
 **Format 11** starts at `MarkFields`. A pushed Package can keep
-[large files as blobs](packages.md) outside the store. Every node
-refuses the following new fields until the mark.
+[large files as blobs](packages.md) outside the store. Until the mark,
+a drain stops and restarts virtual machines. After the mark, a node
+reports the progress of a [live move](hardware.md#virtual-machines)
+in the Workload's `status.migrations`. The leader records which
+machines shut themselves down in `status.off`.
 
-A Source can specify `credentials` and `git.signers`. A KindDefinition
+Every node refuses the following new fields until the mark.
+A `vms` unit can specify `ports`. A Source can specify `credentials` and `git.signers`. A KindDefinition
 can specify `statusSchema` and `versions`. A Backup can specify
 `incremental` and `encryptedWith`, an Image can set `from` and a Service
 can choose `expose.link`.

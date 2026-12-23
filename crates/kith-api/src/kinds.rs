@@ -603,9 +603,31 @@ spec! {
         /// What the hypervisor's process is held to on the node.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub resources: Option<Resources>,
+        /// The guest's ports that are reached from outside it: by a Service, and with `publish` at
+        /// the node's own addresses. QEMU only.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub ports: Vec<VmPort>,
     }
 
     pub enum Hypervisor { Qemu, CloudHypervisor }
+
+    pub struct VmPort {
+        /// What a Service's `targetPort` calls it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        /// The port on the node: one machine of the node has it.
+        pub port: u16,
+        /// The guest's own port [default: `port`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub guest: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub protocol: Option<Protocol>,
+        /// Reached at every address of the node, by whoever reaches the node: no
+        /// NetworkPolicy is asked. Without it, on the node itself and through a Service. A port
+        /// below 1024 is published only on a node whose policy lists it (`low-ports=`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub publish: Option<bool>,
+    }
 
     /// Exactly one of `path` or `volume`.
     pub struct VmDisk {
@@ -2426,6 +2448,14 @@ impl VmUnit {
         {
             return Err("cmdline: one line".into());
         }
+        if !self.ports.is_empty() && matches!(self.hypervisor, Some(Hypervisor::CloudHypervisor)) {
+            return Err("ports: a machine has a network under QEMU only".into());
+        }
+        for port in &self.ports {
+            if port.port == 0 || port.guest == Some(0) {
+                return Err("ports: a port is 1 to 65535".into());
+            }
+        }
         if !(1..=512).contains(&self.cpus.unwrap_or(1)) {
             return Err("cpus: 1 to 512".into());
         }
@@ -2538,6 +2568,52 @@ impl VolumeMount {
     }
 }
 
+/// A port of the node that a replica of a template has while it runs there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodePort {
+    /// A machine's: its hypervisor has the port to itself. (A pod's is relayed: of several pods of a
+    /// namespace that publish one port, one answers.)
+    pub vm: bool,
+    pub udp: bool,
+    pub port: u16,
+}
+
+impl NodePort {
+    /// The first port of `mine` that cannot be had where `theirs` are.
+    pub fn clash(mine: &[NodePort], theirs: &[NodePort]) -> Option<NodePort> {
+        let same = |a: &NodePort, b: &NodePort| (a.udp, a.port) == (b.udp, b.port) && (a.vm || b.vm);
+        mine.iter()
+            .copied()
+            .find(|port| theirs.iter().any(|other| same(port, other)))
+    }
+}
+
+impl std::fmt::Display for NodePort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} port {}", if self.udp { "UDP" } else { "TCP" }, self.port)
+    }
+}
+
+impl Template {
+    /// The ports of its node a replica has: its machines', and what its pod publishes.
+    pub fn node_ports(&self) -> Vec<NodePort> {
+        let port = |vm, protocol: &Option<Protocol>, port| NodePort {
+            vm,
+            udp: *protocol == Some(Protocol::Udp),
+            port,
+        };
+        let machines = self.vms.iter().flat_map(|vm| &vm.ports);
+        let pods = self
+            .containers()
+            .flat_map(|c| &c.ports)
+            .filter(|p| p.publish == Some(true));
+        machines
+            .map(|p| port(true, &p.protocol, p.port))
+            .chain(pods.map(|p| port(false, &p.protocol, p.port)))
+            .collect()
+    }
+}
+
 impl Template {
     /// Its containers, those that run first among them.
     pub fn containers(&self) -> impl Iterator<Item = &Container> {
@@ -2585,6 +2661,11 @@ impl Template {
         }
         for vm in &self.vms {
             vm.check().map_err(|e| format!("{at}, vm `{}`: {e}", vm.name))?;
+        }
+        let ports = self.node_ports();
+        let twice = |at: usize| NodePort::clash(&ports[at..=at], &ports[..at]);
+        if let Some(port) = (0..ports.len()).find_map(twice) {
+            return Err(format!("{at}: ports: {port} of the node is there twice"));
         }
         let stored = |r: &Option<Resources>| r.as_ref().is_some_and(|r| r.storage.is_some());
         if let Some(e) = self.exec.iter().find(|e| stored(&e.resources)) {

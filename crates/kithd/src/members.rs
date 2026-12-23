@@ -86,6 +86,17 @@ impl Members {
         self.heard.lock().expect("nothing panics holding the members")
     }
 
+    /// A test's node `name` that was heard from `at`, with room for much.
+    #[cfg(test)]
+    pub(crate) fn hear(&self, name: &str, at: Instant) {
+        let has = Seen {
+            ago: 0,
+            cpu: 64.0,
+            memory: 64e9,
+        };
+        self.heard().insert(name.into(), (at, Some(has)));
+    }
+
     /// What to tell the others.
     fn view(&self, now: Instant) -> View {
         let ago = |at: &Instant| now.saturating_duration_since(*at).as_millis() as u64;

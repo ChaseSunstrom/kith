@@ -13,9 +13,6 @@
 // carried by kithd over the node hop (`vm_migrate.rs`), QEMU's ends being `unix:` sockets in
 // the replicas' private directories. Each is left for later.
 
-// (Nothing calls it yet: the migration of slices C and D of T-1135 does.)
-#![allow(dead_code)]
-
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -172,6 +169,15 @@ impl Qmp {
     /// then up to `call` for the handshake. `call` is also each later call's time; `overall`
     /// is the connection's, from now: nothing is answered after it.
     pub fn connect(path: &Path, call: Duration, overall: Duration) -> Result<Qmp> {
+        Qmp::reach(path, call, overall, call)
+    }
+
+    /// [`Qmp::connect`] to a QEMU that answered before: one that refuses for half a second has ended.
+    pub fn again(path: &Path, call: Duration, overall: Duration) -> Result<Qmp> {
+        Qmp::reach(path, call, overall, Duration::from_millis(500))
+    }
+
+    fn reach(path: &Path, call: Duration, overall: Duration, refused: Duration) -> Result<Qmp> {
         use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt};
         let (start, deadline) = (Instant::now(), Instant::now() + call.min(overall));
         own(path)?;
@@ -201,6 +207,7 @@ impl Qmp {
                     break stream;
                 }
                 // Not made yet, not listening yet, or its queue is full: again, till the time.
+                Err(e @ nix::Error::ECONNREFUSED) if start.elapsed() > refused => return Err(io::Error::from(e).into()),
                 Err(nix::Error::ENOENT | nix::Error::ECONNREFUSED | nix::Error::EAGAIN) => {
                     left(deadline)?;
                     std::thread::sleep(Duration::from_millis(10));
@@ -375,6 +382,20 @@ impl Qmp {
     /// `cont`: run the machine (after it arrived, or if it was started stopped).
     pub fn cont(&mut self) -> Result<()> {
         self.run("cont", None).map(drop)
+    }
+
+    /// Waits for the machine to end, however long it runs, and gives why it did: the `reason` of its
+    /// `SHUTDOWN` event. None where QEMU hung up without one (it was killed).
+    pub fn shutdown_reason(&mut self) -> Option<String> {
+        loop {
+            match self.read(Instant::now() + Duration::from_secs(3600)) {
+                Ok(said) if said["event"] == "SHUTDOWN" => {
+                    return Some(clip(said["data"]["reason"].as_str().unwrap_or_default()));
+                }
+                Ok(_) | Err(Error::Timeout) => {}
+                Err(_) => return None,
+            }
+        }
     }
 
     /// `quit`: end QEMU. It may hang up before it answers: that is the answer.
@@ -851,6 +872,121 @@ mod tests {
             .spawn()
             .unwrap();
         Qemu(child)
+    }
+
+    /// What a machine says as it ends comes through as its unit is told it, after whatever else it said;
+    /// one that is killed says nothing, and that is no word on its guest.
+    #[tokio::test]
+    async fn vm_shutdown_reason_is_what_the_machine_says_as_it_ends() {
+        for (name, said, want) in [
+            ("off", Some("guest-shutdown"), Some("guest-shutdown")),
+            ("reset", Some("guest-reset"), Some("guest-reset")),
+            ("killed", None, None),
+        ] {
+            let root = dir(name);
+            let listener = UnixListener::bind(root.join("vm.end")).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                writeln!(stream, "{GREETING}").unwrap();
+                let mut asked = [0u8; 1024];
+                let n = stream.read(&mut asked).unwrap();
+                let asked: Value = serde_json::from_slice(&asked[..n]).unwrap();
+                writeln!(stream, "{}", ok(&asked["id"], json!({}))).unwrap();
+                writeln!(stream, "{EVENT}").unwrap();
+                if let Some(reason) = said {
+                    let event = json!({ "event": "SHUTDOWN", "data": { "guest": true, "reason": reason } });
+                    writeln!(stream, "{event}").unwrap();
+                }
+            });
+            let told = crate::vm::told(&root, "vm").unwrap();
+            let told = tokio::time::timeout(SECOND * 20, told)
+                .await
+                .expect("the machine ended");
+            assert_eq!(told.ok().as_deref(), want, "{name}");
+            server.join().unwrap();
+        }
+    }
+
+    /// A real QEMU whose guest asks for a restart (a BIOS that finds nothing to start does, when it is told
+    /// to) ends well, as one whose guest switched itself off, and says which it was. Skipped without QEMU.
+    #[tokio::test]
+    async fn vm_shutdown_reason_of_a_real_guest_that_restarts() {
+        let root = dir("real-reset");
+        let mut line: Vec<String> = [
+            "qemu-system-x86_64",
+            "-nodefaults",
+            "-no-user-config",
+            "-display",
+            "none",
+            "-no-reboot",
+            "-boot",
+            "reboot-timeout=100",
+        ]
+        .map(String::from)
+        .into();
+        crate::vm::tells(&mut line, &root, "vm").unwrap();
+        crate::vm::control(&mut line, &root.join(crate::vm::CONTROL), false).unwrap();
+        if root.join(crate::vm::CONTROL).as_os_str().len() > 100 {
+            println!("skipped: TMPDIR is too long for a socket path");
+            return;
+        }
+        let quiet = Command::new(&line[0])
+            .args(&line[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn();
+        let Ok(child) = quiet else {
+            println!("skipped: qemu-system-x86_64 is not on this machine");
+            return;
+        };
+        let mut qemu = Qemu(child);
+        let told = crate::vm::told(&root, "vm").unwrap();
+        let told = tokio::time::timeout(SECOND * 60, told)
+            .await
+            .expect("the guest restarts");
+        assert_eq!(told.as_deref(), Ok("guest-reset"));
+        assert!(qemu.0.wait().unwrap().success(), "a restart is no failure of QEMU's");
+    }
+
+    /// A real QEMU that is told to end by a signal ends well too, and says that it was no guest of its: under
+    /// `onFailure` it is started again. Skipped without QEMU.
+    #[tokio::test]
+    async fn vm_shutdown_reason_of_a_real_machine_that_is_told_to_end() {
+        let root = dir("real-term");
+        let mut line: Vec<String> = [
+            "qemu-system-x86_64",
+            "-nodefaults",
+            "-no-user-config",
+            "-display",
+            "none",
+        ]
+        .map(String::from)
+        .into();
+        crate::vm::tells(&mut line, &root, "vm").unwrap();
+        crate::vm::control(&mut line, &root.join(crate::vm::CONTROL), false).unwrap();
+        let mut command = Command::new(&line[0]);
+        let quiet = command.args(&line[1..]).stdin(Stdio::null()).stdout(Stdio::null());
+        let (short, Ok(child)) = (root.as_os_str().len() < 80, quiet.spawn()) else {
+            println!("skipped: qemu-system-x86_64 is not on this machine");
+            return;
+        };
+        let mut qemu = Qemu(child);
+        if !short {
+            println!("skipped: TMPDIR is too long for a socket path");
+            return;
+        }
+        let told = crate::vm::told(&root, "vm").unwrap();
+        // (It answers here once the other socket is heard too.)
+        let mut qmp = Qmp::connect(&root.join(crate::vm::CONTROL), SECOND * 20, SECOND * 60).unwrap();
+        assert!(qmp.status().unwrap().running);
+        tokio::time::sleep(SECOND).await;
+        let pid = nix::unistd::Pid::from_raw(qemu.0.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        let told = tokio::time::timeout(SECOND * 60, told).await.expect("it ends");
+        let code = qemu.0.wait().unwrap().code().unwrap();
+        assert_eq!((told.as_deref(), code), (Ok("host-signal"), 0));
+        let (off, said) = crate::controller::machine_end(told.as_deref().ok(), code);
+        assert!(!off && said.unwrap().contains("host-signal"));
     }
 
     /// A real QEMU answers the client: the handshake, query-status, the migration commands, and

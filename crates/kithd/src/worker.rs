@@ -457,26 +457,43 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
     };
     match live.kind.as_str() {
         "Node" if live.metadata.name == node => {
-            only(
-                key,
-                fields,
-                &[
-                    "os",
-                    "mesh",
-                    "serves",
-                    "clock",
-                    "modules",
-                    "policy",
-                    "thumbprint",
-                    "people",
-                    "peopleNotes",
-                    "alone",
-                    "shares",
-                    "encrypted",
-                    "seen",
-                    "wake",
-                ],
-            )?;
+            let allowed = [
+                "os",
+                "mesh",
+                "serves",
+                "clock",
+                "modules",
+                "policy",
+                "thumbprint",
+                "people",
+                "peopleNotes",
+                "alone",
+                "shares",
+                "encrypted",
+                "seen",
+                "wake",
+                "vms",
+            ];
+            // (`vms` came with format 11: a build from before refuses it at apply.)
+            let told = crate::own_writes::decided_at(store, kith_store::FIELDS);
+            only(key, fields, if told { &allowed } else { &allowed[..14] })?;
+            // (What machines it can run, in a few short words: [`crate::vm::says`].)
+            let words = |said: &Value| {
+                let short = |word: &Value| {
+                    word.as_str()
+                        .is_some_and(|word| word.len() <= 256 && !word.chars().any(char::is_control))
+                };
+                let word = |(name, word): (&String, &Value)| {
+                    ["cpu", "model", "qemu", "confidential"].contains(&name.as_str()) && short(word)
+                };
+                said.as_object().is_some_and(|said| said.iter().all(word))
+            };
+            if !fields.get("vms").is_none_or(words) {
+                return Err(refused(
+                    key,
+                    "`vms` is this node's cpu, model, qemu and confidential, in words",
+                ));
+            }
             // (The volume files it holds, by `NAMESPACE/NAME` (a name is at most 63 characters): its keepers
             // keep their copies of the key while it holds one.)
             if let Some(files) = fields.get("encrypted") {
@@ -618,6 +635,72 @@ pub(crate) fn patch(store: &Store, who: &Worker, key: &str, fields: &Fields) -> 
             {
                 Some(blob) => Err(refused(key, format!("the blob {blob} is not one this node made"))),
                 None => Ok(()),
+            }
+        }
+        "Workload"
+            if fields.contains_key(crate::vm_migrate::RECORDS)
+                && crate::own_writes::decided_at(store, kith_store::FIELDS) =>
+        {
+            // A replica's migration record, said by the two nodes it is between: its phase moves
+            // on (or it failed, with why), what was asked stays as it was, one replica at a time, and no
+            // record is dropped.
+            only(key, fields, &[crate::vm_migrate::RECORDS])?;
+            let status = live.status.as_ref();
+            let empty = Map::new();
+            let was = status
+                .and_then(|status| status[crate::vm_migrate::RECORDS].as_object())
+                .unwrap_or(&empty);
+            let Some(now) = fields[crate::vm_migrate::RECORDS].as_object() else {
+                return Err(refused(key, "`migrations` is a record for each replica"));
+            };
+            if was.keys().any(|replica| !now.contains_key(replica)) {
+                return Err(refused(key, "a node does not drop a migration record"));
+            }
+            let mut changed = now
+                .iter()
+                .filter(|(replica, record)| was.get(replica.as_str()) != Some(*record));
+            let Some((replica, record)) = changed.next() else {
+                return Ok(());
+            };
+            if changed.next().is_some() {
+                return Err(refused(key, "a node says one replica's migration at a time"));
+            }
+            let held = status.is_some_and(|status| status["nodes"][replica.as_str()].as_str() == Some(node));
+            let Some(stored) = was.get(replica.as_str()) else {
+                return Err(refused(key, "there is no migration of this replica to say"));
+            };
+            // The target (the node the record names) says that it waits, that the machine runs once it is
+            // its own, and, at any point before that, that it cannot; the holder says the stream (T-1270).
+            let target = stored["to"] == node;
+            let moves = match (stored["phase"].as_str(), record["phase"].as_str()) {
+                (Some("asked"), Some("listening")) | (Some("starting"), Some("running")) => target,
+                (Some("listening"), Some("streaming")) | (Some("streaming"), Some("completed")) => held,
+                (Some("asked" | "completed" | "starting"), Some("failed")) => target,
+                (Some("listening" | "streaming"), Some("failed")) => target || held,
+                _ => false,
+            };
+            // (All else of it is as it was: `to`, `at`, `spec`, and once it is switched `from`.)
+            let rest = |record: &Value| {
+                let fields = record.as_object().into_iter().flatten();
+                let fields = fields.filter(|(field, _)| !["phase", "reason"].contains(&field.as_str()));
+                fields
+                    .map(|(field, value)| (field.clone(), value.clone()))
+                    .collect::<Map<_, _>>()
+            };
+            // (Text a terminal shows: `kith get` prints it, so no control character.)
+            let reason = match record.get("reason") {
+                Some(why) => why
+                    .as_str()
+                    .is_some_and(|why| why.len() <= 1024 && !why.chars().any(char::is_control)),
+                None => true,
+            };
+            let failed = record["phase"] == "failed";
+            match moves && rest(record) == rest(stored) && reason && record.get("reason").is_some() == failed {
+                true => Ok(()),
+                false => Err(refused(
+                    key,
+                    "a replica's migration is said by its two nodes, phase by phase",
+                )),
             }
         }
         // Why its encrypted Volume is not open ([`crate::encrypted`]): the node it is on says it,
@@ -1454,6 +1537,31 @@ spec: { volume: there, every: 1d }
         assert!(try_as(&store, "w-b", report(2.into())).is_err());
         assert!(try_as(&store, "w", report((-1).into())).is_err());
         assert!(try_as(&store, "w", patch_of("Backup/default/nightly", json!({"failures": 2}))).is_err());
+    }
+
+    /// What machines a node runs is its own word from format 11 on, in a few short words and no other.
+    #[test]
+    fn worker_says_what_machines_it_runs_once_every_member_takes_it() {
+        let mut store = store();
+        let says = |store: &Store, node: &str, vms: Value| try_as(store, "w", patch_of(node, json!({ "vms": vms })));
+        let said = json!({ "cpu": "1f", "model": "AMD EPYC 7313", "qemu": "9.1.0", "confidential": "sev-snp" });
+        assert!(
+            says(&store, "Node/w", said.clone()).is_err(),
+            "a build of before refuses it at apply"
+        );
+        store.mark_fields();
+        assert!(says(&store, "Node/w", said.clone()).is_ok());
+        assert!(says(&store, "Node/w", json!({})).is_ok());
+        assert!(says(&store, "Node/a", said).is_err(), "another node's");
+        for bad in [
+            Value::Null,
+            json!({ "more": "x" }),
+            json!({ "cpu": 1 }),
+            json!({ "cpu": "a\nb" }),
+            json!({ "cpu": "x".repeat(257) }),
+        ] {
+            assert!(says(&store, "Node/w", bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2495,6 +2603,197 @@ spec: { volume: there, every: 1d }
             try_as(&store, "w", apply(raised(&others))).is_err(),
             "listed by another node's Volume"
         );
+    }
+
+    /// T-1270: the target says `listening` once its incoming replica runs, and no other node does; the holder
+    /// says nothing at `asked` but `listening` is not its phase to say.
+    #[test]
+    fn the_target_says_listening_once_its_incoming_replica_runs() {
+        let mut store = store();
+        let web = "Workload/default/web";
+        let asked = json!({ "0": { "to": "a", "phase": "asked", "at": 1000, "spec": 1 } });
+        store
+            .set_status(
+                web,
+                Some(json!({ "nodes": { "0": "w" }, "replicas": 1, "migrations": asked })),
+            )
+            .unwrap();
+        let listening = json!({ "migrations": { "0": { "to": "a", "phase": "listening", "at": 1000, "spec": 1 } } });
+        // Before every member takes the word of a node on it, none may say it: a member of an older
+        // build would refuse the entry that this one applies.
+        assert!(try_as(&store, "a", patch_of(web, listening.clone())).is_err());
+        store.mark_fields();
+        // Or that it cannot take it, and why (its hypervisor did not start).
+        let cannot = json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1, "reason": "no qemu" } });
+        for (node, may) in [("a", true), ("w", false), ("b", false)] {
+            let said = try_as(&store, node, patch_of(web, json!({ "migrations": cannot })));
+            assert_eq!(said.is_ok(), may, "{node}");
+        }
+        assert!(
+            try_as(&store, "a", patch_of(web, listening.clone())).is_ok(),
+            "the target says listening"
+        );
+        assert!(
+            try_as(&store, "w", patch_of(web, listening.clone())).is_err(),
+            "the holder does not say it"
+        );
+        assert!(
+            try_as(&store, "b", patch_of(web, listening)).is_err(),
+            "nor does another node"
+        );
+        let streaming = json!({ "migrations": { "0": { "to": "a", "phase": "streaming", "at": 1000, "spec": 1 } } });
+        assert!(
+            try_as(&store, "a", patch_of(web, streaming)).is_err(),
+            "asked goes to listening first"
+        );
+    }
+
+    #[test]
+    fn a_node_says_its_replicas_migrate_phase_and_nothing_else() {
+        let mut store = store();
+        let web = "Workload/default/web";
+        let record = |phase: &str| json!({ "to": "a", "phase": phase, "at": 1000, "spec": 1 });
+        // Replica 0 is w's, moving to a; replica 1 is a's, moving to w.
+        let moving = json!({ "nodes": { "0": "w", "1": "a" }, "replicas": 2, "migrations": {
+            "0": record("listening"),
+            "1": { "to": "w", "phase": "listening", "at": 1000, "spec": 1 },
+        } });
+        let base = moving["migrations"].as_object().unwrap().clone();
+        store.set_status(web, Some(moving)).unwrap();
+        store.mark_fields();
+        // A node's write is the whole `migrations` map (a patch replaces the field): its changes laid over `base`.
+        let says = |node: &str, changes: Value| {
+            let mut whole = base.clone();
+            whole.extend(changes.as_object().unwrap().clone());
+            try_as(&store, node, patch_of(web, json!({ "migrations": whole })))
+        };
+        // The holder moves its replica's phase on, one replica at a time, with `to`, `at` and `spec` as they were.
+        assert!(says("w", json!({ "0": record("streaming") })).is_ok());
+        assert!(
+            says("a", json!({ "1": record("streaming") })).is_err(),
+            "the replica's `to` is w"
+        );
+        assert!(
+            says(
+                "a",
+                json!({ "1": { "to": "w", "phase": "streaming", "at": 1000, "spec": 1 } })
+            )
+            .is_ok()
+        );
+        assert!(
+            says("w", json!({ "0": record("completed") })).is_err(),
+            "completed comes after streaming"
+        );
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "w", "phase": "streaming", "at": 1000, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "streaming", "at": 9, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(says("w", json!({ "0": { "to": "a", "phase": "streaming", "at": 1000 } })).is_err());
+        assert!(says("w", json!({ "0": record("streaming"), "1": record("streaming") })).is_err());
+        assert!(
+            try_as(
+                &store,
+                "w",
+                patch_of(web, json!({ "migrations": { "0": record("streaming") } }))
+            )
+            .is_err(),
+            "a node does not drop a record"
+        );
+        assert!(
+            says("w", json!({ "2": record("streaming") })).is_err(),
+            "no node holds replica 2"
+        );
+        assert!(
+            says("a", json!({ "0": record("failed") })).is_err(),
+            "replica 0 is w's to say"
+        );
+        // A failure says why, in at most 1 KiB of plain text, and no other phase carries a reason.
+        let failed =
+            |why: Value| json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1, "reason": why } });
+        assert!(says("w", failed(json!("boom"))).is_ok());
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "failed", "at": 1000, "spec": 1 } })
+            )
+            .is_err()
+        );
+        assert!(says("w", failed(json!("x".repeat(1025)))).is_err());
+        assert!(says("w", failed(json!("a\nb"))).is_err());
+        assert!(
+            says(
+                "w",
+                json!({ "0": { "to": "a", "phase": "streaming", "at": 1000, "spec": 1, "reason": "no" } })
+            )
+            .is_err()
+        );
+        // Its status is written alone: other fields of the Workload are not a node's to write here.
+        assert!(
+            try_as(
+                &store,
+                "w",
+                patch_of(
+                    web,
+                    json!({ "migrations": { "0": record("streaming") }, "replicas": 3 })
+                )
+            )
+            .is_err()
+        );
+    }
+
+    /// What came of the machine is the target's word: that it runs, once it is its own, or that it cannot, at any
+    /// point before. The source says how its stream went, and nothing once it is switched.
+    #[test]
+    fn the_target_says_that_a_moved_machine_runs_or_cannot() {
+        let mut store = store();
+        store.mark_fields();
+        let web = "Workload/default/web";
+        let record = |phase: &str| {
+            let mut record = json!({ "to": "a", "phase": phase, "at": 1000, "spec": 1 });
+            if phase == "failed" {
+                record["reason"] = "boom".into();
+            }
+            record
+        };
+        // (The node that holds it, the phase, who says what: the target a, the source w, and b, neither.)
+        for (held, was, said, may) in [
+            ("w", "asked", "failed", "a"),
+            ("w", "listening", "failed", "a w"),
+            ("w", "streaming", "failed", "a w"),
+            ("w", "streaming", "running", ""),
+            ("w", "completed", "failed", "a"),
+            ("w", "completed", "running", ""),
+            ("a", "starting", "running", "a"),
+            ("a", "starting", "failed", "a"),
+            ("a", "starting", "completed", ""),
+            ("a", "running", "failed", ""),
+        ] {
+            let (mut before, mut after) = (record(was), record(said));
+            if held == "a" {
+                (before["from"], after["from"]) = ("w".into(), "w".into());
+            }
+            let status = json!({ "nodes": { "0": held }, "replicas": 1, "migrations": { "0": before } });
+            store.set_status(web, Some(status)).unwrap();
+            for node in ["a", "w", "b"] {
+                let says =
+                    |record: &Value| try_as(&store, node, patch_of(web, json!({ "migrations": { "0": record } })));
+                assert_eq!(says(&after).is_ok(), may.contains(node), "{node}: {was}, then {said}");
+                // Where it came from is the leader's to say.
+                let mut other = after.clone();
+                other["from"] = "b".into();
+                assert!(says(&other).is_err());
+            }
+        }
     }
 
     #[test]

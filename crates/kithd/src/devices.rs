@@ -153,7 +153,7 @@ fn bus_free(real: &Path) -> String {
 }
 
 /// 16 hex of `text`'s sha256: a label that tells two apart and says neither.
-fn hashed(text: &str) -> String {
+pub(crate) fn hashed(text: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(text)[..8]
         .iter()
