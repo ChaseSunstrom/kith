@@ -59,15 +59,24 @@ join token": update the joiner first.)
   taken, or this node's clock is far behind. The name is that of the certificate the
   message came with. Check the clocks first (`kith get node/NAME -o yaml` shows its
   `clock`). If they are right, switch that machine off and see that the others elect a leader.
+  Where the line says that they cannot go on together, see that entry below first.
 - **If a node says at its start that its stored Raft term is higher than others take**, look
   at the logs of the other voters. If they do not say it and go on without this node, delete
   its Node and join it again with an empty state. If they say it too, do not: a new node
   cannot join them, and one that is away for some minutes may not come back.
 - **When the voters cannot go on together**: a leader is there and no change is ever taken, or
-  none is elected, for minutes, with a majority of them on. A machine that was taken can do
-  this while it leads, by telling two voters different things. Raft trusts its leader and has
-  no defence against that, and no restart helps. Keep that machine off. Reads still work: save
-  what each remaining control node shows (`kith get KIND -o yaml`), as they may differ. Then:
+  none is elected, for minutes, with a majority of them on. The log of one voter then says that
+  another node `names` an entry and that another `is committed here`. No restart helps. There are
+  two causes:
+  - *An old copy of the store was put back beside a newer one.* No machine was taken. With a
+    majority of the voters on the old copy, give each other node an empty state and rejoin it,
+    one at a time: step 5 of
+    [Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store).
+  - *A machine that was taken led*, and told two voters different things. Raft trusts its leader
+    and has no defence against that. Keep that machine off.
+
+  In the second case reads still work: save what each remaining control node shows
+  (`kith get KIND -o yaml`), as they may differ. Then:
   - where you can log in to the machines and saved each voter's `raft/` before, put it back on
     a majority of them ([Restoring a whole cluster](os.md#what-an-update-keeps-the-format-of-the-store));
   - **on kith OS there is no way to put a store back yet.** Set the machines up anew and

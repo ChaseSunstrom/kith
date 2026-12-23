@@ -420,8 +420,10 @@ What was looked at and left:
 position before them, the commit) or a snapshot (its last entry, its membership's). No leader's log has one.
 Log positions are ordered by term first: an entry of the last term, sent at an ordinary one and said to be
 committed, is ahead of all that later leaders write, and nothing is committed again. An entry this node's
-log holds already is let through, so that a cluster that took one before, not committed, goes on. A voter
-that is behind there and does not hold it is refused it until a snapshot is past it. A cluster that has
+log holds already is let through, so that a cluster that took one before, not committed, goes on; but not
+as what is committed. A voter there that does not hold it, as it is behind or has purged past it, is refused
+it. It is brought up once a snapshot is past the entry, and with the third voter gone that may be never: the
+one that leads commits nothing without it, so it makes no such snapshot. A cluster that has
 committed one does not go on, with this or without.
 
 **A cluster that is above the ceiling already**, from before there was one, goes on only while its voters are
@@ -452,8 +454,20 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
 - **A taken voter that says it leads can still stop the cluster for good.** It tells two honest voters that
   different entries are committed at the same place, or leaves one behind and gives it a later entry of its
   own. The two then hold different logs that both count, and neither can follow the other: no write in 60 s,
-  3 of 3, for each. One of them may also take a write for committed that the other does not hold. No bound on
-  a number stops this. Raft trusts who leads and has no defence against it.
+  3 of 3, for each. No bound on a number stops this. Raft trusts who leads and has no defence against it.
+  What a node does (T-1837) is to refuse a message that names an entry which is in no log with what it has
+  committed, a heartbeat's too, before openraft answers: that takes such a place for held without comparing, and
+  a snapshot of a later leader for newer wherever it ends. Entries are in one order, by place and by leader, so
+  one ahead of what is committed, or purged, is told as well where it is out of that order. The very entry this
+  node's log holds is let through before that: it may be one of a later term from before the update. How far a
+  message commits is worked out by place, and only forward, so such an entry takes nothing back. So no
+  leader commits a write on the word of a voter that does not hold it, no voter goes back behind what it
+  applied, which stopped it, and the log says why nothing goes on. It cannot take back what the taken leader
+  itself told both was committed. Where the entry is purged into the snapshot already, is not the last one
+  purged and its leader is no later than that one's, a node cannot compare, and takes the place for held; the
+  next one it still has tells. A snapshot that ends past everything this node has committed, of a leader no
+  earlier, cannot be compared either and is taken: the node then has the leader's store, and what it had
+  committed otherwise is gone.
 - A taken voter that is still connected can call one election after the other, and so keep the others from
   going on. That was so before. It ends when the machine is shut out or switched off.
 - The ceiling is read from each node's clock. A voter whose clock is far ahead during the attack can be pushed

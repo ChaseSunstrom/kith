@@ -6,6 +6,7 @@ use openraft::{AnyError, Entry, LogId, OptionalSend, RaftLogReader, StorageError
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::ops::RangeBounds;
 use std::path::Path;
@@ -55,6 +56,26 @@ fn writing(e: impl std::fmt::Display) -> Failed {
 #[derive(Clone)]
 pub struct Log {
     db: Arc<Database>,
+}
+
+/// Two entries that are not in one log: the one a message names, and one that is committed in this.
+pub struct Contradiction {
+    pub theirs: LogId<u64>,
+    pub ours: LogId<u64>,
+}
+
+/// May `id` be another than what a log with `committed` in it has? (One ahead of it, and in order, is not known yet.)
+fn doubtful(id: &LogId<u64>, committed: &LogId<u64>) -> bool {
+    id != committed && (id.index <= committed.index || apart(id, committed))
+}
+
+/// Can no log hold both? (See [`Log::contradicts`].)
+fn apart(a: &LogId<u64>, b: &LogId<u64>) -> bool {
+    let leaders = a.leader_id.cmp(&b.leader_id);
+    match a.index.cmp(&b.index) {
+        Ordering::Equal => leaders != Ordering::Equal,
+        places => leaders == places.reverse(),
+    }
 }
 
 impl Log {
@@ -144,6 +165,59 @@ impl Log {
             }
         }
         Ok(())
+    }
+
+    /// One of `ids` that is in no log with `committed` in it: there is one entry at each place, and none is of an
+    /// earlier leader than the one before it. So one ahead of `committed` can be told too, and one purged into the
+    /// snapshot where its leader is later than the last purged one's. None where this log cannot tell: a purged
+    /// entry is not known by its id any more. (`committed` itself is in memory: a quiet heartbeat reads nothing.)
+    ///
+    /// What this log holds is asked first, and that very entry is let through: one that was taken with a later
+    /// term than its leader's, before that was refused, is out of order with all that came after it.
+    pub fn contradicts(
+        &self,
+        committed: LogId<u64>,
+        ids: impl IntoIterator<Item = LogId<u64>>,
+    ) -> Result<Option<Contradiction>, String> {
+        let read = |e: &dyn std::fmt::Display| format!("reading the committed log: {e}");
+        let ids: Vec<_> = ids.into_iter().filter(|id| doubtful(id, &committed)).collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        // (In one transaction: a purge between the two would hide a place.)
+        let txn = self.db.begin_read().map_err(|e| read(&e))?;
+        let (log, meta) = (txn.open_table(LOG), txn.open_table(META));
+        let (log, meta) = (log.map_err(|e| read(&e))?, meta.map_err(|e| read(&e))?);
+        let purged = meta.get("purged").map_err(|e| read(&e))?;
+        let purged = purged.map(|id| serde_json::from_slice::<LogId<u64>>(id.value()));
+        let purged = purged.transpose().map_err(|e| read(&e))?;
+        for id in ids {
+            let entry = log.get(id.index).map_err(|e| read(&e))?;
+            let entry = entry.map(|entry| serde_json::from_slice::<Entry<TypeConfig>>(entry.value()));
+            let held = entry.transpose().map_err(|e| read(&e))?.map(|entry| entry.log_id);
+            let ours = Log::against(id, committed, held, purged);
+            if let Some(ours) = ours {
+                return Ok(Some(Contradiction { theirs: id, ours }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// [`Log::contradicts`] for one: what is against `id` in a log that has `held` at its place, and ends its purged
+    /// part with `purged`.
+    pub fn against(
+        id: LogId<u64>,
+        committed: LogId<u64>,
+        held: Option<LogId<u64>>,
+        purged: Option<LogId<u64>>,
+    ) -> Option<LogId<u64>> {
+        if held == Some(id) || !doubtful(&id, &committed) {
+            return None;
+        }
+        // (What is held ahead of `committed` is not committed: it says nothing against `id`.)
+        let held = held.filter(|held| held.index <= committed.index).or(purged);
+        let mut ours = [held, Some(committed)].into_iter().flatten();
+        ours.find(|ours| apart(&id, ours))
     }
 
     /// Does this log hold the entry `id`, or end its purged part with it? (A log that cannot be read holds none.)
