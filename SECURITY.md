@@ -795,7 +795,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   and ConfigMaps**, without the right to `get` them: a template names one in `env`, in
   `envFrom` or as files, and its container is given what it holds. (Another
   namespace's cannot be named.) A Secret given as files is written to memory only (kithd
-  asks the kernel that the directory is on no disk, and refuses otherwise). Given in
+  asks the kernel that the directory is on no disk, that it is no link and that it is
+  open to its user alone, and refuses otherwise). But on kith OS, which has one kithd, it is in a
+  folder of the state directory's own: until T-1842 all kithds of one user had one
+  place, named by the Workload alone, and a container could be given the Secret of
+  another cluster's Workload of that name. A folder whose state directory was deleted is
+  removed by the next kithd of that user, if none runs in it. Given in
   `env` or `envFrom` it is in the container's environment, which the node's root and the
   container's own user can read, and in the container's description that the runtime
   keeps in the node's state while it runs: on that disk, encrypted only where the

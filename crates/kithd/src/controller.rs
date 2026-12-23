@@ -2485,7 +2485,7 @@ impl Controller {
             .values()
             .flat_map(|slot| [pod_of(&slot.owner, slot.replica), storage_pod(slot)])
             .chain(held_pods.iter().cloned());
-        let memory = crate::files::memory_dir();
+        let memory = crate::memory::dir(&state);
         let bases: Vec<&Path> = [Some(state.as_path()), memory.as_deref()]
             .into_iter()
             .flatten()
@@ -3666,7 +3666,7 @@ fn files_of(shared: &Shared, namespace: &str, unit: &Run) -> Result<Vec<Files>, 
 /// Secret, on the state disk for a ConfigMap, under its replica's directory either way.
 fn files_dir(state: &Path, id: &str, slot: &Slot, files: &Files) -> Result<PathBuf, String> {
     let base = match files.secret {
-        true => crate::files::memory()?,
+        true => crate::memory::made(state)?,
         false => state.to_path_buf(),
     };
     let replica = crate::files::of(&base, &pod_of(&slot.owner, slot.replica)).map_err(|e| e.to_string())?;
@@ -4009,7 +4009,7 @@ async fn prepare(
                 }
             } else if let Some(name) = &mount.scratch {
                 let base = match mount.memory {
-                    Some(true) => crate::files::memory()?,
+                    Some(true) => crate::memory::made(state)?,
                     _ => state.to_path_buf(),
                 };
                 let private = mount.private == Some(true);

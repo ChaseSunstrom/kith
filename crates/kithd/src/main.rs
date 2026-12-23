@@ -60,6 +60,7 @@ mod kubeproto;
 mod levels;
 mod mdns;
 mod members;
+mod memory;
 mod mesh;
 mod metrics;
 mod modules;
@@ -1186,6 +1187,11 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     if std::fs::symlink_metadata(&socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         let _ = std::fs::remove_file(&socket);
     }
+    // (Where it cannot have a folder in memory, what asks for one says why, and the rest runs.)
+    let living = memory::begin(&state).unwrap_or_else(|e| {
+        eprintln!("kithd: {e}");
+        None
+    });
     // Nested in a container with `cgroupDelegation`, it leaves the namespace's root cgroup first, so
     // the controllers can be enabled below it (T-1352). Nothing else is done where it is not that root.
     match std::fs::read_to_string("/proc/self/cgroup")
@@ -1666,6 +1672,10 @@ fn run(mut args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     // (Not a plain drop: that waits for every thread `spawn_blocking` made, and a data disk that
     // never answers has one stuck in the kernel for good.)
     rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    // (Its units are stopped: no Secret stays behind in memory.)
+    if let Some(living) = living {
+        living.end();
+    }
     served
 }
 

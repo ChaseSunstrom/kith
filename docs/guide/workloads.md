@@ -694,8 +694,11 @@ spec:
 - **Files.** A mounted ConfigMap or Secret is read-only. When it changes, its files change in the
   running container, all at once, and nothing is restarted (a `subPath` file stays as it was until
   its container starts again). A ConfigMap or key that is not there keeps the replica from
-  starting, and its status says which. A Secret's files are in memory, never on a disk (`/run/kith`
-  on kith OS, your runtime directory where kithd is your service).
+  starting, and its status says which. A Secret's files are in memory, never on a disk: in `/run/kith`
+  on kith OS, else in a folder for each state directory under `kith/of` in `/run` (root's kithd) or
+  your runtime directory, so two kithds of one user do not share them. That folder goes when kithd is
+  stopped. After a crash it stays until the next start with that state directory, or until you log out
+  or restart the machine.
 - **A scratch** is an empty directory the containers of one replica that name it share. It
   outlives a restarted container and goes with its replica. On the state disk it counts toward
   `resources.storage`; in memory, as the memory of the container that wrote it.
