@@ -314,14 +314,16 @@ fn modules_shape(modules: &Value) -> bool {
     }
 }
 
-/// What a node says it serves (`status.serves`): null, or `dns` a port and `ingress` true, and nothing else.
+/// What a node says it serves (`status.serves`): null, or `dns` a port and `ingress` true (with `waiting`,
+/// why it has not got its ports yet), and nothing else.
 fn serving_shape(key: &str, serves: &Value) -> Result<(), String> {
     let fields = match serves {
         Value::Null => return Ok(()),
         Value::Object(fields) => fields,
         _ => return Err(refused(key, "`serves` is null or an object of dns and ingress")),
     };
-    if let Some(other) = fields.keys().find(|key| !matches!(key.as_str(), "dns" | "ingress")) {
+    let known = |key: &str| matches!(key, "dns" | "ingress" | "waiting");
+    if let Some(other) = fields.keys().find(|key| !known(key)) {
         return Err(refused(key, format!("serves has no {other}")));
     }
     let port = fields
@@ -335,6 +337,11 @@ fn serving_shape(key: &str, serves: &Value) -> Result<(), String> {
         .is_some_and(|ingress| *ingress != Value::Bool(true))
     {
         return Err(refused(key, "`ingress` is true or not said"));
+    }
+    if let Some(why) = fields.get("waiting")
+        && !(fields.contains_key("ingress") && report_text(why))
+    {
+        return Err(refused(key, "`waiting` is text: why the ingress has not got its ports"));
     }
     Ok(())
 }
@@ -1502,6 +1509,7 @@ spec: { volume: there, every: 1d }
             json!({ "dns": 53 }),
             json!({ "dns": 65535, "ingress": true }),
             json!({ "ingress": true }),
+            json!({ "ingress": true, "waiting": "port 80: another process listens on 127.0.0.1:80" }),
             Value::Null,
         ];
         for said in fine {
@@ -1514,6 +1522,9 @@ spec: { volume: there, every: 1d }
             json!({ "dns": "53" }),
             json!({ "ingress": false }),
             json!({ "dns": 53, "lan": "192.0.2.5" }),
+            json!({ "dns": 53, "waiting": "no ingress waits" }),
+            json!({ "ingress": true, "waiting": true }),
+            json!({ "ingress": true, "waiting": "x".repeat(4097) }),
             json!("yes"),
         ];
         for said in outside {
