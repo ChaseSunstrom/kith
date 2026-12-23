@@ -845,12 +845,52 @@ pub(crate) fn held_under(state: &Path, host: &Path) -> Result<Option<OwnedFd>, S
         return Err(crate::split::lacks("an encrypted Volume"));
     }
     let failed = |e: std::io::Error| format!("cannot open {}: {e}", host.display());
-    let held = kith_dm_sys::beneath_across(&state, &format!("volumes/{namespace}/{name}")).map_err(failed)?;
+    let held = kith_dm_sys::beneath_across(&state, &format!("volumes/{namespace}/{name}"), CLOSED).map_err(failed)?;
     let Some(path) = parts.next().filter(|path| !path.is_empty()) else {
         return Ok(Some(held));
     };
     let anchor = format!("/proc/self/fd/{}", held.as_raw_fd());
-    kith_dm_sys::beneath(Path::new(&anchor), path).map(Some).map_err(failed)
+    kith_dm_sys::beneath_as(Path::new(&anchor), path, CLOSED)
+        .map(Some)
+        .map_err(failed)
+}
+
+/// What a directory kithd makes on the way to a Volume, and the Volume's own, has: root's alone, whoever
+/// makes it and whatever was opened above it. [`passable`] opens the way to one that is shared.
+pub(crate) const CLOSED: u32 = 0o700;
+
+/// Opens the way to the shared Volume `dir`, which is there, for one who may only pass: every directory
+/// from `<state>/volumes` down to the one above the Volume's own is given the right to be searched
+/// (`x`), and none to be listed. A client of this node's NFS server goes that way as nobody.
+///
+/// Said at every round of the share, so it does not matter what made a directory, or when: a unit
+/// that mounts the Volume here, the share, or a kithd before this one. The state directory, the
+/// Volume's own directory and every other Volume's stay as they are. Under `--split` no Volume is
+/// served, and the start there closes `volumes` again (`split.rs`).
+pub(crate) fn passable(state: &Path, dir: &Dir) -> Result<(), String> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    const SEARCH: u32 = 0o011;
+    if dir.namespace == SYSTEM {
+        return Ok(());
+    }
+    check_path(&dir.namespace, &dir.path)?;
+    let inside = format!("volumes/{}/{}/{}", dir.namespace, dir.name, dir.path);
+    let failed = |e: std::io::Error| format!("opening the way to {}: {e}", state.join(&inside).display());
+    let (way, _) = inside.rsplit_once('/').unwrap_or_default();
+    let mut at = crate::by_fd::open(state).map_err(failed)?;
+    for step in way.split('/') {
+        // (No link on the way, and nothing made: what is opened is what is changed.)
+        at = kith_dm_sys::there(at.as_fd(), step).map_err(failed)?.into();
+        let found = at.metadata().map_err(failed)?;
+        if !found.is_dir() {
+            return Err(failed(std::io::ErrorKind::NotADirectory.into()));
+        }
+        if found.mode() & SEARCH != SEARCH {
+            crate::by_fd::mode(&at, found.mode() & 0o7777 | SEARCH).map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -904,10 +944,10 @@ pub(crate) fn host_dir_under(state: &Path, dir: &Dir, policy: &crate::policy::Po
     let at = root.join(&dir.path);
     // The root is made, and entered across its mount if it is one (an encrypted Volume's is). What
     // is below it is then taken from the root's own descriptor, where no mount is entered.
-    let held = kith_dm_sys::beneath_across(&state, &format!("volumes/{}/{}", dir.namespace, dir.name))
+    let held = kith_dm_sys::beneath_across(&state, &format!("volumes/{}/{}", dir.namespace, dir.name), CLOSED)
         .map_err(|e| made(&root, e))?;
     let anchor = format!("/proc/self/fd/{}", held.as_raw_fd());
-    let fd = kith_dm_sys::beneath(Path::new(&anchor), &dir.path).map_err(|e| made(&at, e))?;
+    let fd = kith_dm_sys::beneath_as(Path::new(&anchor), &dir.path, CLOSED).map_err(|e| made(&at, e))?;
     let via = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
     let kind = std::fs::metadata(&via).map_err(|e| made(&at, e))?;
     if !kind.is_dir() {
@@ -1826,6 +1866,75 @@ spec: { node: a, path: tiny, size: 1Gi }
         }
         // Nothing outside the root was made by any of that.
         assert!(!state.join("volumes/shop/x").exists() && !state.join("x").exists());
+    }
+
+    /// The way to a shared Volume can be passed by one who is nobody there (what an NFS client is), and
+    /// not listed, whoever made its directories first; the state directory, the Volume's own directory
+    /// and a Volume that is not shared stay closed.
+    #[test]
+    fn the_way_to_a_shared_volume_is_passed_whoever_made_it_first_and_no_other_is_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let named = |name: &str| Dir {
+            name: name.into(),
+            ..dir("shop", "db/files")
+        };
+        let way = ["volumes", "volumes/shop", "volumes/shop/data", "volumes/shop/data/db"];
+        let closed = [
+            "",
+            "volumes/shop/data/db/files",
+            "volumes/shop/before",
+            "volumes/shop/before/db",
+            "volumes/shop/before/db/files",
+            "volumes/shop/after",
+            "volumes/shop/after/db",
+            "volumes/shop/after/db/files",
+        ];
+        // What is there when the share comes: nothing; what a unit's mount made; what an older kithd made.
+        for first in ["share", "unit", "older"] {
+            let state = state(&format!("passable-{first}"));
+            let set = |path: &str, mode| {
+                std::fs::set_permissions(state.join(path), std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let mode = |path: &str| std::fs::metadata(state.join(path)).unwrap().permissions().mode() & 0o7777;
+            set("", 0o700);
+            host_dir(&state, &named("before")).unwrap();
+            if first == "share" {
+                std::fs::remove_dir_all(state.join("volumes")).unwrap();
+            }
+            host_dir(&state, &named("data")).unwrap();
+            if first == "older" {
+                way.iter().for_each(|step| set(step, 0o700));
+            }
+            passable(&state, &named("data")).unwrap();
+            host_dir(&state, &named("before")).unwrap();
+            host_dir(&state, &named("after")).unwrap();
+            for step in way {
+                assert_eq!(mode(step), 0o711, "{first} first: {step}");
+            }
+            for shut in closed {
+                assert_eq!(mode(shut), 0o700, "{first} first: {shut:?}");
+            }
+        }
+    }
+
+    /// A directory on the way that lets more pass keeps that, and a link there is not followed.
+    #[test]
+    fn opening_the_way_to_a_volume_takes_nothing_away_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = state("passable-link");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        host_dir(&state, &dir("shop", "db/files")).unwrap();
+        let wide = state.join("volumes/shop");
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        passable(&state, &dir("shop", "db/files")).unwrap();
+        assert_eq!(mode(&wide), 0o755);
+        let outside = state.join("outside");
+        std::fs::create_dir_all(outside.join("files")).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(wide.join("data/db"), wide.join("data/was")).unwrap();
+        std::os::unix::fs::symlink(&outside, wide.join("data/db")).unwrap();
+        assert!(passable(&state, &dir("shop", "db/files")).is_err());
+        assert_eq!(mode(&outside), 0o700, "what a link on the way names was opened");
     }
 
     #[test]

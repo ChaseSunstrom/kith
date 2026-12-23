@@ -2172,14 +2172,20 @@ fn attached(tree: BorrowedFd, to: &Path, users: Option<BorrowedFd>, flags: u64) 
 /// is made (as Kubernetes makes a subPath), on the step opened before it.
 /// A directory it makes is its parent's user's and group's, with its parent's mode.
 pub fn beneath(dir: &Path, part: &str) -> Result<OwnedFd> {
-    walk(dir, part, true)
+    walk(dir, part, true, None)
+}
+
+/// As [`beneath`], but a directory it makes has the mode `mode`, whatever its parent's is: for what is
+/// kithd's own, where a parent opened for one thing in it says nothing of another.
+pub fn beneath_as(dir: &Path, part: &str, mode: u32) -> Result<OwnedFd> {
+    walk(dir, part, true, Some(mode))
 }
 
 /// As [`beneath`], but a step may enter a mount, which `beneath` refuses: for the directory a
 /// Volume is, whose root may be one (an encrypted Volume's is). What is below that root is then
-/// taken with `beneath`, from the root's own descriptor.
-pub fn beneath_across(dir: &Path, part: &str) -> Result<OwnedFd> {
-    walk(dir, part, false)
+/// taken with `beneath_as`, from the root's own descriptor. A directory it makes has the mode `mode`.
+pub fn beneath_across(dir: &Path, part: &str, mode: u32) -> Result<OwnedFd> {
+    walk(dir, part, false, Some(mode))
 }
 
 /// What is at `part` beneath the directory `dir`, a file or a directory, open (`O_PATH`): with no link
@@ -2216,7 +2222,8 @@ pub fn opened_beneath(dir: BorrowedFd, name: &std::ffi::CStr, flags: i32, mode: 
     }
 }
 
-fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
+/// `mode`: what a directory made here has; its parent's where that is `None`.
+fn walk(dir: &Path, part: &str, xdev: bool, mode: Option<u32>) -> Result<OwnedFd> {
     use std::os::unix::fs::OpenOptionsExt;
     let steps: Vec<&str> = part
         .split('/')
@@ -2240,6 +2247,7 @@ fn walk(dir: &Path, part: &str, xdev: bool) -> Result<OwnedFd> {
                 if unsafe { libc::fstat(at.as_raw_fd(), &mut parent) } < 0 {
                     return Err(Error::last_os_error());
                 }
+                parent.st_mode = mode.unwrap_or(parent.st_mode);
                 make_step(&at, &name, &parent, xdev)?
             }
             other => other.map_err(|e| Error::new(e.kind(), format!("`{step}` of `{part}`: {e}")))?,

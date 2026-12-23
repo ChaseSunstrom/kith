@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -734,6 +735,14 @@ async fn report(shared: &Arc<crate::Shared>, me: &str, names: &[String], told: &
     }
 }
 
+/// The directory of the shared Volume `dir`, made if it is not there, with the way to it open to a
+/// client, which the kernel's server takes for nobody until it is there (`ROOTSQUASH`).
+fn exported(state: &Path, dir: &Dir) -> Result<Export, String> {
+    let export = crate::root_part::volume(state, dir).and_then(Export::held)?;
+    crate::volumes::passable(state, dir)?;
+    Ok(export)
+}
+
 /// Serve this node's shared volumes to the cluster's other nodes, until stopped: nothing is
 /// started while it has none.
 pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio::sync::watch::Receiver<bool>) {
@@ -773,18 +782,23 @@ pub async fn run(shared: Arc<crate::Shared>, state: PathBuf, mut stopping: tokio
         }
         let serve = async {
             let root = state.canonicalize().map_err(|e| e.to_string())?.join("volumes");
-            std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+            // (Closed: the way to each volume that is served is opened below, and no other.)
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(crate::volumes::CLOSED)
+                .create(&root)
+                .map_err(|e| format!("{}: {e}", root.display()))?;
             // (One volume whose directory cannot be made does not take the others with it.)
             let (mut served, mut not) = (Vec::with_capacity(dirs.len()), String::new());
             for dir in &dirs {
-                match crate::root_part::volume(&state, dir).and_then(Export::held) {
+                match exported(&state, dir) {
                     Ok(made) => served.push(made),
                     Err(e) => not.push_str(&format!("; {}/{} is not served: {e}", dir.namespace, dir.name)),
                 }
             }
             let mut given = BTreeMap::new();
             for (name, dir, lan) in shares.clone() {
-                match crate::root_part::volume(&state, &dir).and_then(Export::held) {
+                match exported(&state, &dir) {
                     Ok(dir) => drop(given.insert(name, Lan { dir, ..lan })),
                     Err(e) => not.push_str(&format!("; the Share {name} is not served: {e}")),
                 }

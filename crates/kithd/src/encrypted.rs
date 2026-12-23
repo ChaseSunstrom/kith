@@ -871,7 +871,10 @@ fn mount(state: &Path, dir: &Dir, key: &[u8], strict: bool) -> Result<Option<Str
     let path = backing(state, &dir.namespace, &dir.name);
     let size = std::fs::metadata(&path).map_or(0, |file| file.len());
     let device = map(&path, &name, key)?;
-    std::fs::create_dir_all(&root).map_err(|e| format!("its directory: {e}"))?;
+    // (Closed, as any made on the way to a Volume: `volumes::passable` opens the way to a shared one.)
+    let mut made = std::fs::DirBuilder::new();
+    made.recursive(true).mode(crate::volumes::CLOSED);
+    made.create(&root).map_err(|e| format!("its directory: {e}"))?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOATIME;
     if let Err(e) = nix::mount::mount(Some(&device), &root, Some("ext4"), flags, None::<&str>) {
         let _ = kith_dm_sys::remove(&name);
