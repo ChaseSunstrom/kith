@@ -1640,10 +1640,36 @@ pub async fn netboot(
     if let Err(refused) = api::permit(&shared, &caller, kith_api::kinds::Verb::Apply, node) {
         return refused.into_response();
     }
+    let waited = |mut status: serde_json::Value| {
+        let waited = shared
+            .cluster
+            .as_ref()
+            .map(|cluster| cluster.tokens.waited_for())
+            .unwrap_or_default();
+        let machine = |one: pki::Waited| {
+            let asked: Vec<_> = one
+                .asked
+                .iter()
+                .map(|(name, from)| serde_json::json!({ "name": name, "from": from }))
+                .collect();
+            serde_json::json!({ "mac": one.machine, "approved": one.approved, "asked": asked })
+        };
+        status["waiting"] = waited.into_iter().map(machine).collect();
+        status
+    };
     if method == axum::http::Method::GET {
-        return Json(netboot::status()).into_response();
+        return Json(waited(netboot::status())).into_response();
     }
-    let done = if method == axum::http::Method::DELETE {
+    let done = if method == axum::http::Method::POST {
+        // The code a machine shows, said by who may make tokens: it joins now.
+        let said = |what: &str| asked.get(what).map(String::as_str).unwrap_or_default();
+        let mac = netboot::mac(said("mac")).ok_or(format!("`{}` is not a network card's address", said("mac")));
+        let tokens = cluster(&shared)
+            .map(|cluster| &cluster.tokens)
+            .map_err(|_| CA_ELSEWHERE.to_string());
+        mac.and_then(|mac| tokens?.say(&netboot::written(&mac), said("code")))
+            .map(|()| netboot::status())
+    } else if method == axum::http::Method::DELETE {
         // (Waited for: a netboot that is off has let its sockets go before the answer says so.)
         netboot::off_and_wait().await;
         Ok(netboot::status())
@@ -1676,8 +1702,19 @@ pub async fn netboot(
             // An empty name is no card: netboot refuses it, rather than answering on all of them.)
             let card = asked.get("card").map(String::as_str);
             let install = netboot::Install { disk, encrypt, mesh };
+            // (The boot file crosses the network in the clear, so its token does: held back until the code on the
+            // machine's console is said, unless nobody is there to read one.)
+            let unattended = asked.get("unattended").is_some_and(|unattended| unattended == "true");
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let macs = machines.clone();
             netboot::on(image.to_vec(), machines, minutes, install, card, || {
-                cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)
+                let token = cluster.tokens.mint(&ca.cert, Some(&cluster.me), pki::Lets::Control)?;
+                // (One token for each machine, in their order.)
+                let nth = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(mac) = macs.get(nth).filter(|_| !unattended) {
+                    cluster.tokens.hold(&token, &netboot::written(mac));
+                }
+                Ok(token)
             })
             .await
         }
@@ -1687,11 +1724,14 @@ pub async fn netboot(
     shared.audit.record(
         &caller,
         "netboot",
-        vec![format!("{method} {}", asked.get("macs").map_or("", String::as_str))],
+        vec![format!(
+            "{method} {}",
+            asked.get("macs").or(asked.get("mac")).map_or("", String::as_str)
+        )],
         said,
     );
     match done {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => Json(waited(status)).into_response(),
         Err(why) => refuse(StatusCode::BAD_REQUEST, why).into_response(),
     }
 }
@@ -1726,6 +1766,10 @@ struct JoinRequest {
     /// It serves ingress (`--ingress`): a worker token has to say so too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     ingress: bool,
+    /// What this machine shows on its console ([`pki::code`]): asked for where its token was sent over the
+    /// network in the clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
 }
 
 impl JoinRequest {
@@ -2169,6 +2213,13 @@ async fn join(
     if cluster.tokens.good(&request.token, false).is_none() {
         return Err(refuse(StatusCode::FORBIDDEN, JOIN_TOKEN_WRONG));
     }
+    let code = request.code.as_deref();
+    let passes = cluster
+        .tokens
+        .passes(&request.token, &request.name, peer.addr.ip(), code);
+    if let Err(why) = passes {
+        return Err(refuse(NOT_YET, why));
+    }
     // On a task of its own, as the writes are (raft.rs): a joiner that hangs up between the writes
     // below (its own timeout) does not leave its Node without a certificate.
     let done = tokio::spawn(join_admitted(shared, peer, request));
@@ -2564,6 +2615,13 @@ async fn join_admitted(shared: Arc<Shared>, peer: Peer, request: JoinRequest) ->
     }))
 }
 
+/// What each joiner of a test showed on its console: its name and its code.
+#[cfg(test)]
+static SHOWN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// How a join is answered whose token is held back until its machine's code is said: asked again.
+const NOT_YET: StatusCode = StatusCode::TOO_EARLY;
+
 /// Trade a join token for an identity, at the node `address`. Let in as a worker, it runs
 /// from a view; `ingress`: it serves ingress (`--ingress`).
 pub async fn request_join(
@@ -2627,12 +2685,33 @@ pub async fn request_join(
         mesh,
         view: true,
         ingress,
+        code: Some(pki::code()),
     };
-    let member = client_for(&ca, None, held)?
-        .post(format!("https://{address}/v1/join"))
-        .json(&request);
-    let reply = member.timeout(JOIN_WAIT).send().await;
-    let reply = reply.map_err(|e| failed("joining through", e))?;
+    let member = client_for(&ca, None, held)?;
+    let mut shown = false;
+    let reply = loop {
+        let join = member.post(format!("https://{address}/v1/join")).json(&request);
+        let reply = join.timeout(JOIN_WAIT).send().await;
+        // (Once it is shown, a node that is away for a moment is waited for too: its token lasts an hour.)
+        let reply = match reply {
+            Err(_) if shown => None,
+            reply => Some(reply.map_err(|e| failed("joining through", e))?),
+        };
+        match reply {
+            Some(reply) if reply.status() != NOT_YET => break reply,
+            Some(reply) if !shown && request.code.is_some() => {
+                let refusal: serde_json::Value = reply.json().await.unwrap_or_default();
+                let why = refusal["error"].as_str().unwrap_or("it waits to be let in");
+                let code = request.code.as_deref().unwrap_or_default();
+                #[cfg(test)]
+                SHOWN.lock().unwrap().push((name.to_string(), code.to_string()));
+                eprintln!("kithd: {why}\nkithd: the code of this machine is {code}");
+                shown = true;
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_secs(if cfg!(test) { 1 } else { 3 })).await;
+    };
     if !reply.status().is_success() {
         let refusal: serde_json::Value = reply.json().await.unwrap_or_default();
         let why = refusal["error"].as_str().unwrap_or("it refused without saying why");
@@ -3412,6 +3491,7 @@ pub(crate) mod pinned_peer {
                 mesh: None,
                 view: false,
                 ingress: false,
+                code: None,
             };
             join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request))
         };
@@ -3476,6 +3556,7 @@ pub(crate) mod pinned_peer {
             mesh: None,
             view: true,
             ingress: false,
+            code: None,
         };
         let refused = join(State(shared.clone()), ConnectInfo(peer), Json(request)).await;
         let (status, Json(said)) = refused.err().expect("a name that takes a Device is refused");
@@ -3705,6 +3786,7 @@ pub(crate) mod pinned_peer {
                 }),
                 ingress: false,
                 view: true,
+                code: None,
             };
             let joined = join(State(shared.clone()), ConnectInfo(peer), Json(request))
                 .await
@@ -3787,6 +3869,7 @@ pub(crate) mod pinned_peer {
                 }),
                 ingress: false,
                 view: true,
+                code: None,
             };
             let result = join(State(shared.clone()), ConnectInfo(peer), Json(request)).await;
             if required {
@@ -3871,6 +3954,7 @@ pub(crate) mod pinned_peer {
                 }),
                 view: true,
                 ingress: false,
+                code: None,
             };
             let joined = join(State(shared.clone()), ConnectInfo(peer), Json(request))
                 .await
@@ -3928,6 +4012,7 @@ pub(crate) mod pinned_peer {
                 mesh: None,
                 view: false,
                 ingress: false,
+                code: None,
             };
             join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request))
         };
@@ -3996,6 +4081,7 @@ pub(crate) mod pinned_peer {
                 mesh: None,
                 view: false,
                 ingress: false,
+                code: None,
             };
             let refused = join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request)).await;
             let (status, Json(said)) = refused.err().expect("a Node with labels is taken");
@@ -4032,6 +4118,7 @@ pub(crate) mod pinned_peer {
             mesh: None,
             view: false,
             ingress: false,
+            code: None,
         };
         let held = shared.cluster.as_ref().unwrap().joining.lock().await;
         let refused = tokio::time::timeout(
@@ -4080,6 +4167,7 @@ pub(crate) mod pinned_peer {
             mesh: None,
             view: true,
             ingress: false,
+            code: None,
         };
         let joined = join(State(shared.clone()), ConnectInfo(peer), Json(request)).await;
         let _joined = joined.map_err(|(_, Json(said))| said).unwrap();
@@ -4110,6 +4198,7 @@ pub(crate) mod pinned_peer {
                 mesh: None,
                 view,
                 ingress,
+                code: None,
             };
             join(State(shared.clone()), ConnectInfo(peer.clone()), Json(request))
         };
@@ -4166,6 +4255,72 @@ pub(crate) mod pinned_peer {
             rustls::AlertDescription::HandshakeFailure
         ))));
         assert!(!refused_tls(&Error::from(ErrorKind::ConnectionRefused)));
+    }
+
+    /// (T-1649) A token that crossed the network in the clear lets in the machine alone whose code was said, and
+    /// not who read the token there and asked first.
+    #[tokio::test]
+    async fn join_with_a_token_from_the_network_waits_for_the_code_on_the_console() {
+        let ca = pki::Ca::create().unwrap();
+        let a = node(&ca, "a");
+        let cluster = Cluster::new(a.clone(), Some(ca)).unwrap();
+        let mint = || {
+            cluster
+                .tokens
+                .mint(&cluster.me.ca, Some(&cluster.me), pki::Lets::Control)
+                .unwrap()
+        };
+        let (token, other) = (mint(), mint());
+        let mac = "52:54:00:12:34:56";
+        cluster.tokens.hold(&token, mac);
+        let shared = shared_of("join-held", cluster, &[]).await;
+        let home = serving(shared.clone(), &a).await;
+        // The machine, and a host that read the same token on the wire, each with a code of its own.
+        let machine = tokio::spawn({
+            let (home, token) = (home.clone(), token.clone());
+            async move { request_join(&home, &token, "machine", 7000, None, false).await }
+        });
+        let thief = tokio::spawn({
+            let (home, token) = (home.clone(), token.clone());
+            async move { request_join(&home, &token, "thief", 7000, None, false).await }
+        });
+        let tokens = &shared.cluster.as_ref().unwrap().tokens;
+        for _ in 0..100 {
+            if tokens.waited_for()[0].asked.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(tokens.waited_for()[0].asked.len(), 2, "both asked");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let has = |name: &str| shared.store.lock().unwrap().store.get(&node_key(name)).is_some();
+        assert!(!machine.is_finished() && !thief.is_finished() && !has("machine") && !has("thief"));
+        // Another code lets neither in. (The machine's is on its console alone: read here where it is shown.)
+        tokens.say(mac, "22222222").unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!has("machine") && !has("thief"));
+        let code = SHOWN
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(name, _)| name == "machine")
+            .unwrap()
+            .1
+            .clone();
+        tokens.say(mac, &code).unwrap();
+        let joined = tokio::time::timeout(Duration::from_secs(20), machine)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(joined.is_ok_and(|joined| pki::print_of(&joined.cert).is_ok()) && has("machine"));
+        // The token was good once: the other is told so, and is no node.
+        let refused = tokio::time::timeout(Duration::from_secs(20), thief)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(refused.is_err_and(|why| why.contains("did not let this node join")) && !has("thief"));
+        // A token nobody held back needs no code, as ever.
+        assert!(request_join(&home, &other, "plain", 7000, None, false).await.is_ok());
     }
 
     /// A join token names the node that made it, and a joiner talks to that node alone: another node

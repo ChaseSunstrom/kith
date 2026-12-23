@@ -145,6 +145,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(crate::cluster::netboot)
                 .delete(crate::cluster::netboot)
                 .put(crate::cluster::netboot)
+                .post(crate::cluster::netboot)
                 .layer(axum::extract::DefaultBodyLimit::max(96 << 20)),
         )
         .merge(crate::ui::router())

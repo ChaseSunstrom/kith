@@ -30,6 +30,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig,
     SignatureScheme,
 };
+use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -1294,6 +1295,45 @@ struct Ticket {
     made: Instant,
     lets: Lets,
     pending: Option<PendingJoin>,
+    held: Option<HeldBack>,
+}
+
+/// A token whoever is on the network may have read (netboot's): it lets a node in once an admin says the code
+/// that the machine shows on its own console, and only the node that sends that code.
+struct HeldBack {
+    /// The machine it was made for, by its network card.
+    machine: String,
+    code: Option<String>,
+    /// Who asked with another code or before one was said: the last few, for the admin to see.
+    asked: std::collections::VecDeque<(String, IpAddr)>,
+}
+
+/// A machine that is waited for: its card, whether its code was said, and who asked in vain.
+pub struct Waited {
+    pub machine: String,
+    pub approved: bool,
+    pub asked: Vec<(String, IpAddr)>,
+}
+
+/// How many of those that asked are kept of one token.
+const ASKED: usize = 8;
+
+/// The letters of a code: none that looks like another.
+const LETTERS: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// A code for a machine to show on its console: 40 random bits, `XXXX-XXXX`.
+pub fn code() -> String {
+    let bits = u64::from_be_bytes(crate::crypt::random::<8>());
+    let letter = |n: u32| char::from(LETTERS[(bits >> (5 * n)) as usize & 31]);
+    (0..4).map(letter).chain(['-']).chain((4..8).map(letter)).collect()
+}
+
+/// `code` as it is compared: a person types it.
+fn plain(code: &str) -> String {
+    code.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
 }
 
 // The key belongs to one live token and one exact roaming identity. A
@@ -1363,6 +1403,7 @@ impl Tokens {
             made: Instant::now(),
             lets,
             pending: None,
+            held: None,
         });
         Ok(format!("kith1.{secret}.{}{maker}", fingerprint(ca)?))
     }
@@ -1403,6 +1444,85 @@ impl Tokens {
         Ok(Some(key))
     }
 
+    /// Holds back the token `token` until [`Tokens::say`] is told the code of `machine`.
+    pub fn hold(&self, token: &str, machine: &str) {
+        let wanted = token_parts(token).map(|(secret, ..)| digest(secret));
+        let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
+        if let Some(ticket) = tokens.iter_mut().find(|ticket| Ok(ticket.digest) == wanted) {
+            ticket.held = Some(HeldBack {
+                machine: machine.to_string(),
+                code: None,
+                asked: Default::default(),
+            });
+        }
+    }
+
+    /// The code `machine` shows on its console is `code`: the node that sends it is let in.
+    pub fn say(&self, machine: &str, code: &str) -> Fallible<()> {
+        let code = plain(code);
+        if code.len() != 8 {
+            return Err("a code is the eight letters and digits the machine shows on its console".into());
+        }
+        let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
+        tokens.retain(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
+        let mut there = tokens.iter_mut().filter_map(|ticket| ticket.held.as_mut());
+        let held = there.rfind(|held| held.machine == machine);
+        let held = held.ok_or(format!(
+            "no machine with the card {machine} is waited for here (it is for an hour)"
+        ))?;
+        held.code = Some(code);
+        Ok(())
+    }
+
+    /// May the node `name` at `from`, which shows `code`, join with `token` now? Why not yet, if not.
+    pub fn passes(&self, token: &str, name: &str, from: IpAddr, code: Option<&str>) -> Fallible<()> {
+        let wanted = digest(token_parts(token)?.0);
+        let mut tokens = self.0.lock().expect("nothing panics holding the tokens");
+        let ticket = tokens.iter_mut().find(|ticket| ticket.digest == wanted);
+        let Some(held) = ticket.and_then(|ticket| ticket.held.as_mut()) else {
+            return Ok(());
+        };
+        let Some(code) = code else {
+            return Err(
+                "this machine was installed over the network by a kithd that shows no code: make the boot file \
+                        with a kithd as new as the cluster's, or turn netboot on with --unattended"
+                    .into(),
+            );
+        };
+        // (Digests are compared: how long that takes says nothing of the code.)
+        if held
+            .code
+            .as_ref()
+            .is_some_and(|said| digest(said) == digest(&plain(code)))
+        {
+            return Ok(());
+        }
+        let asks = (name.chars().take(63).collect(), from);
+        if !held.asked.contains(&asks) {
+            if held.asked.len() >= ASKED {
+                held.asked.pop_front();
+            }
+            held.asked.push_back(asks);
+        }
+        Err(format!(
+            "it waits to be let in: say its code on the node that installed it, kith node netboot --approve {}=CODE",
+            held.machine
+        ))
+    }
+
+    /// The machines waited for.
+    pub fn waited_for(&self) -> Vec<Waited> {
+        let tokens = self.0.lock().expect("nothing panics holding the tokens");
+        let fresh = tokens.iter().filter(|ticket| ticket.made.elapsed() < TOKEN_LIFE);
+        let held = fresh.filter_map(|ticket| ticket.held.as_ref());
+        held.map(|held| Waited {
+            machine: held.machine.clone(),
+            approved: held.code.is_some(),
+            asked: held.asked.iter().cloned().collect(),
+        })
+        .collect()
+    }
+
     /// Whether `token` is good, and then what its maker said of its node; with `spend`, it is
     /// not good again.
     // Digests are compared, so how long the comparison takes says nothing about the secret.
@@ -1423,6 +1543,69 @@ impl Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (T-1649) A token that was sent over the network in the clear lets nobody in by itself: only the node
+    /// that shows the code an admin read on the machine's console.
+    #[test]
+    fn a_held_token_lets_in_only_who_shows_the_code_that_was_said() {
+        let ca = Ca::create().unwrap();
+        let tokens = Tokens::default();
+        let token = tokens.mint(&ca.cert, None, Lets::Control).unwrap();
+        let other = tokens.mint(&ca.cert, None, Lets::Control).unwrap();
+        let from: IpAddr = "192.0.2.7".parse().unwrap();
+        let (mac, code, theirs) = ("52:54:00:aa:bb:cc", code(), code());
+        assert!(
+            code.len() == 9 && code != theirs && code.as_bytes()[4] == b'-',
+            "{code}"
+        );
+        assert_eq!(
+            tokens.passes(&token, "beta", from, None),
+            Ok(()),
+            "a token nobody held back"
+        );
+        tokens.hold(&token, mac);
+        assert_eq!(tokens.passes(&other, "beta", from, None), Ok(()), "another token");
+        // Whoever read it on the wire asks first, and as often as it likes; the machine asks too.
+        for n in 0..20 {
+            let why = tokens
+                .passes(&token, &format!("mallory-{n}"), from, Some(&theirs))
+                .unwrap_err();
+            assert!(
+                why.contains("--approve 52:54:00:aa:bb:cc=CODE") && !why.contains(&theirs),
+                "{why}"
+            );
+        }
+        assert!(tokens.passes(&token, "beta", from, Some(&code)).is_err());
+        let waited = tokens.waited_for();
+        assert_eq!(
+            (
+                waited.len(),
+                &waited[0].machine[..],
+                waited[0].approved,
+                waited[0].asked.len()
+            ),
+            (1, mac, false, ASKED)
+        );
+        assert!(
+            tokens
+                .passes(&token, "beta", from, None)
+                .unwrap_err()
+                .contains("--unattended")
+        );
+        // The code is said for the machine it is of, as a person types it.
+        assert!(tokens.say("52:54:00:00:00:01", &code).is_err() && tokens.say(mac, "1234").is_err());
+        assert!(tokens.passes(&token, "beta", from, Some(&code)).is_err());
+        tokens
+            .say(mac, &format!(" {} ", code.to_lowercase().replace('-', " ")))
+            .unwrap();
+        assert!(tokens.waited_for()[0].approved);
+        assert!(tokens.passes(&token, "mallory-1", from, Some(&theirs)).is_err());
+        assert_eq!(tokens.passes(&token, "beta", from, Some(&code)), Ok(()));
+        // Good once, as every token is; held back, it is still a token.
+        assert_eq!(tokens.good(&token, true), Some(Lets::Control));
+        assert_eq!(tokens.good(&token, false), None);
+        assert!(tokens.say(mac, &code).is_err());
+    }
 
     #[test]
     fn a_node_certificate_names_its_node_and_checks_against_the_ca() {

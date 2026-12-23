@@ -708,10 +708,15 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   TFTP alike), and one peer's TFTP request does not end another's transfer; HTTP holds at most
   sixteen connections in all, two per named machine and two per address before naming, and TFTP
   eight transfers. Port 4011, where firmware asks again by unicast, answers only a peer on one of
-  the node's own networks, so a routed host that knows a MAC does not get its secret. Not
-  defended: the proxy-DHCP answer that carries the secret is broadcast, so
-  any host on the segment that hears the machine's question reads it and can fetch the file and
-  its join token; a host that opens pre-auth places from sixteen addresses can still push a
+  the node's own networks, so a routed host that knows a MAC does not get its secret. The
+  proxy-DHCP answer that carries the secret is broadcast, so any host on the segment that hears
+  the machine's question reads it and can fetch the file and its join token. That token lets nobody
+  in by itself: the machine makes a code (40 random bits), shows it on its own console and sends it
+  to the node over TLS alone, held to the key the token names; it joins once somebody who may make
+  tokens says the code (`kith node netboot --approve`), and who sends another code does not. With
+  `--unattended` no code is asked for, and such a host can join one node in the machine's place. Not
+  defended: a host that answers the machine's network boot faster than the node, and installs what
+  it likes on it (the file is not signed); a host that opens pre-auth places from sixteen addresses can still push a
   machine's pre-auth place out; and without `--card` the HTTP and TFTP ports are on every card's
   address, not only the PXE network's (with `--card`, they are that card's alone). Open: ANDON.md.
 

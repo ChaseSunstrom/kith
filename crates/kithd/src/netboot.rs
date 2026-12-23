@@ -20,9 +20,11 @@
 //! is turned on), so the MAC alone does not name it: a host on that network cannot fetch it by
 //! scanning TFTP or HTTP. It is not hidden from the network: the proxy answer carries the name,
 //! and PXE has no way to prove who asks, so a host that sends a question with the machine's MAC
-//! is answered with the name, as one that listens is. Whoever gets it reads the token and could
-//! join one node in the machine's place. It is good once. (The answer to a question with a MAC
-//! that is not named is none.) Open: T-1637's follow-up (ANDON.md).
+//! is answered with the name, as one that listens is. So the token in the file lets nobody in by
+//! itself (`pki::Tokens::hold`): the machine shows a code on its own console, sends it to this node over TLS
+//! alone, and joins once somebody who read it there says it (`kith node netboot --approve`). Turned on
+//! with `--unattended`, for machines nobody stands at, whoever gets the file could join one node in the
+//! machine's place. (The answer to a question with a MAC that is not named is none.)
 //
 // ponytail: the file (38 MB) is held in memory while this is on, and TFTP sends one block
 // per answer: a minute on a slow network (HTTP is the fast way, but only for firmware that has it).
@@ -135,7 +137,7 @@ pub fn mac(text: &str) -> Option<Mac> {
     parts.next().is_none().then_some(mac)
 }
 
-fn written(mac: &Mac) -> String {
+pub fn written(mac: &Mac) -> String {
     mac.map(|byte| format!("{byte:02x}")).join(":")
 }
 

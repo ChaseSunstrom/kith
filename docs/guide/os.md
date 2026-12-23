@@ -856,7 +856,8 @@ installs kith OS on its disk and joins the node's cluster. The network's DHCP ne
 sh os/build.sh                         # also writes kith-netboot.efi
 kith node netboot --image target/os/kith-netboot.efi --mac 52:54:00:12:34:56 --mac 52:54:00:12:34:57
 kith node netboot --image target/os/kith-netboot.efi --card enp3s0 --mac 52:54:00:12:34:56   # only on that card
-kith node netboot                      # is it on, and which machines have the installer
+kith node netboot                      # is it on, which machines have the installer, and which wait to join
+kith node netboot --approve 52:54:00:12:34:56=7KQM-X4PD   # the code the installed machine shows on its console
 kith node netboot --off
 sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a file
 ```
@@ -864,7 +865,14 @@ sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a 
 Then set each machine to start from the network (PXE, or UEFI HTTP boot, IPv4) once, or first in its boot order: a
 machine that has the installer is not answered again and goes on to its disk. **Everything on
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
-erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
+erase.
+
+Once installed, the machine shows a code on its console and waits, for an hour at most. Say the code with
+`--approve`, and it joins. The boot file crosses the network in the clear, with the token to join: anybody on
+that network can read it, but not the code, which only the machine shows. A machine nobody stands at, with no
+screen or serial line, is installed with `--unattended`: it joins by itself, and so can whoever read its token
+first. The boot file has to hold a kithd as new as the node's; an older one shows no code.
+`--disk only` (the default) installs on a machine's one disk and refuses a machine with
 several. Use `--disk nvme0n1` to name the disk.
 
 Netboot turns itself off after `--minutes` (30 by default, at most 30: a join token lasts an
@@ -907,8 +915,8 @@ its place, and a machine holds two.
 A piece of a download not taken within 10 seconds of the one before ends it, and no download runs past an hour.
 A TFTP request for a machine's file from another address does not end the transfer in progress.
 Anyone on that network segment who claims a named card's address while netboot is on gets that
-token (it lets one node join, for an hour), and can answer network boots faster than the node:
-use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
+token (it lets nobody join without the machine's code, but with `--unattended` it lets one node join, for an
+hour), and can answer network boots faster than the node: use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
 and have 1 GB of memory. HTTPS boot, and HTTP boot over IPv6, are not answered.
 
 ### Installing on a rented machine

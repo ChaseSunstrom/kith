@@ -717,8 +717,15 @@ enum NodeCommand {
         /// The machines keep their state encrypted, its key held by the cluster (`kith node lock`)
         #[arg(long, requires = "image")]
         encrypt: bool,
+        /// The machines join by themselves, with nobody to read a code at them: whoever else is on that
+        /// network can then read how to join, for an hour
+        #[arg(long, requires = "image")]
+        unattended: bool,
+        /// Let an installed machine join: its card's address, and the code it shows on its own console
+        #[arg(long, value_name = "ADDRESS=CODE", conflicts_with = "image")]
+        approve: Option<String>,
         /// Turn it off now
-        #[arg(long, conflicts_with = "image")]
+        #[arg(long, conflicts_with_all = ["image", "approve"])]
         off: bool,
     },
     /// Have the cluster stop handing out the key of NAME's encrypted state: it restarts, and waits
@@ -3247,6 +3254,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     minutes,
                     disk,
                     encrypt,
+                    unattended,
+                    approve,
                     off,
                 },
         } => {
@@ -3268,12 +3277,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         None => String::new(),
                     };
                     let path = format!(
-                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}{card}",
+                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}&unattended={unattended}{card}",
                         mac.join(",")
                     );
                     request(&kithd, "PUT", &path, &file)?
                 }
                 (None, true) => request(&kithd, "DELETE", "/v1/netboot", b"")?,
+                (None, false) if approve.is_some() => {
+                    request(&kithd, "POST", &approval(&approve.unwrap_or_default())?, b"")?
+                }
                 (None, false) => request(&kithd, "GET", "/v1/netboot", b"")?,
             };
             match now["on"].as_bool() {
@@ -3289,6 +3301,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 }
                 _ => println!("netboot is off"),
+            }
+            for machine in now["waiting"].as_array().into_iter().flatten() {
+                let mac = machine["mac"].as_str().unwrap_or_default();
+                match machine["approved"] == true {
+                    true => println!("  {mac}  may join: its code was said"),
+                    false => println!(
+                        "  {mac}  joins once you say the code it shows: kith node netboot --approve {mac}=CODE"
+                    ),
+                }
+                for one in machine["asked"].as_array().into_iter().flatten() {
+                    let said = |what: &str| one[what].as_str().unwrap_or_default().to_string();
+                    println!("      {} asked from {}", said("name"), said("from"));
+                }
             }
         }
         Command::Node {
@@ -4551,6 +4576,21 @@ fn print_rows(header: &[&str], rows: &[Vec<String>]) {
     line(header.to_vec());
     for row in rows {
         line(row.iter().map(String::as_str).collect());
+    }
+}
+
+/// Where a machine's code is said to kithd, of `ADDRESS=CODE` as it was typed.
+fn approval(said: &str) -> Result<String, String> {
+    let (mac, code) = said
+        .split_once('=')
+        .ok_or("--approve ADDRESS=CODE: the machine's network card, and the code it shows")?;
+    let code: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
+    let good = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '-';
+    match mac.chars().all(good) && !code.is_empty() {
+        true => Ok(format!("/v1/netboot?mac={mac}&code={code}")),
+        false => Err(format!(
+            "--approve {said}: a card is 52:54:00:12:34:56, and a code is letters and digits"
+        )),
     }
 }
 
