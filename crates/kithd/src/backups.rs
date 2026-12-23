@@ -2097,9 +2097,14 @@ mod tests {
         assert_eq!(plain.path(54), "restore?at=54");
     }
 
+    /// Had by each test that restores, and by the one that counts how many run at a time: [`BUSY`] is the
+    /// whole process's, so a restore in another test holds back what that one counts.
+    static RESTORES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn backups_due_together_run_three_at_a_time_and_stop_for_a_restore() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let _alone = RESTORES.lock().await;
         let running = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let work = parallel((0..7).map(|_| async {
@@ -3528,6 +3533,7 @@ mod tests {
     /// changed (whole again), each listed in the status, and each restored from what the store lists.
     #[tokio::test]
     async fn an_incremental_encrypted_backup_is_made_listed_and_restored() {
+        let _alone = RESTORES.lock().await;
         let (shared, _dir) = crate::blobs::shared_with_blobs("backup-incremental", &[]).await;
         shared.write_at(Command::MarkFields).await.unwrap();
         let state = shared.logs.parent().unwrap().to_path_buf();
@@ -3750,6 +3756,7 @@ mod tests {
     /// open as well.
     #[tokio::test]
     async fn an_incremental_backup_in_a_bucket_leans_on_a_whole_copy_that_is_there() {
+        let _alone = RESTORES.lock().await;
         for name in ["examplebucket", "untagged"] {
             let (bucket, objects) = fake_s3().await;
             let (shared, _dir) = crate::blobs::shared_with_blobs(&format!("backup-{name}"), &[]).await;
