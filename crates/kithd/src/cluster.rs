@@ -4539,7 +4539,9 @@ spec: { role: session, subjects: [alice] }
     fn sources(dir: &std::path::Path, into: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() {
+            // (Nor does a file of tests do anything: `crypt/tests.rs`, and those under `crypt/tests`.)
+            if path.file_stem().is_some_and(|name| name == "tests") {
+            } else if path.is_dir() {
                 sources(&path, into);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
