@@ -5085,8 +5085,8 @@ spec:
             [entry(loopback)]
         );
         // Nothing listening: none, and kithd passes that Service port's connections itself.
-        drop(replica);
-        assert_eq!(probe(vec![loopback], port).await, None);
+        // (At port 1, which no test binds: the replica's, let go, may be another's at once.)
+        assert_eq!(probe(vec![loopback], 1).await, None);
     }
 
     /// The same for a Service's IPv4 address: asked at the pod's IPv4 addresses, written into the

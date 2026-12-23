@@ -1037,10 +1037,9 @@ mod tests {
         packet[12..16].copy_from_slice(code);
     }
 
-    /// An address nothing listens on: its port was a socket's, and is not now.
-    async fn nobody() -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        socket.local_addr().unwrap()
+    /// An address nothing listens on: no test binds port 1, where one that was let go may be another's at once.
+    fn nobody() -> SocketAddr {
+        "127.0.0.1:1".parse().unwrap()
     }
 
     const SOON: Duration = Duration::from_millis(400);
@@ -1218,7 +1217,7 @@ mod tests {
         assert!(refusing.unwrap_err().contains("DENY"));
         // Where nothing listens the refusal comes back at once (no wait for the time out).
         let started = std::time::Instant::now();
-        assert!(exchange(nobody().await, Duration::from_secs(30)).await.is_err());
+        assert!(exchange(nobody(), Duration::from_secs(30)).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -1274,7 +1273,7 @@ mod tests {
         // The first server is not there: the second's time is taken.
         let leader = async { Err::<Sample, _>("not asked".to_string()) };
         let said = ask(
-            &[nobody().await, fake(4_000_000, |_| {}).await],
+            &[nobody(), fake(4_000_000, |_| {}).await],
             SOON,
             leader,
             record,
@@ -1291,7 +1290,7 @@ mod tests {
                 delay_us: 2_000,
             })
         };
-        let said = ask(&[nobody().await], SOON, leader, record, true, false).await;
+        let said = ask(&[nobody()], SOON, leader, record, true, false).await;
         assert_eq!(
             (said["server"].as_str(), said["offsetMs"].as_i64()),
             (Some("the cluster's leader"), Some(-9000))
@@ -1299,7 +1298,7 @@ mod tests {
         assert_eq!(steps.get(), 2);
         // None of them: the status is the reason, and the clock is not touched.
         let leader = async { Err::<Sample, _>("no other node leads".to_string()) };
-        let said = ask(&[nobody().await], SOON, leader, record, false, false).await;
+        let said = ask(&[nobody()], SOON, leader, record, false, false).await;
         let error = said["error"].as_str().unwrap();
         assert!(
             error.contains("no time server answered") && error.contains("no other node leads"),
@@ -1972,7 +1971,7 @@ mod tests {
         assert!(!mark(vec![fake(0, |_| {}).await], Err("none".into()), false, false).await);
         assert!(!mark(vec![fake(4_000_000, |_| {}).await], Err("none".into()), false, false).await);
         // No one answered: no one set it.
-        assert!(!mark(vec![nobody().await], Err("none".into()), true, true).await);
+        assert!(!mark(vec![nobody()], Err("none".into()), true, true).await);
         // A leader no server set, within two seconds: the mark stays as it was.
         assert!(mark(vec![], Ok(near), true, false).await);
         assert!(!mark(vec![], Ok(near), false, false).await);
@@ -2038,7 +2037,7 @@ mod tests {
         };
         let heard = async { leader(EIGHT_HOURS) };
         let said = super::ask(
-            &[nobody().await],
+            &[nobody()],
             SOON,
             heard,
             record,
@@ -2427,7 +2426,7 @@ mod tests {
     async fn clock_a_refused_leaders_mark_goes_where_the_told_server_never_answered() {
         for (was, stays) in [(Stands::Set, false), (Stands::Operator, true)] {
             let (mut stands, mark) = (was, &mut true);
-            let gone = nobody().await;
+            let gone = nobody();
             let sample = Sample {
                 offset_us: EIGHT_HOURS,
                 delay_us: 1_000,
@@ -2483,7 +2482,7 @@ mod tests {
         next(&mut stands, Some(server), true, None, mark).await;
         assert!(stands == Stands::Operator && *mark);
         // It is silent, and the leader answers with an error, as one that was taken may.
-        let gone = nobody().await;
+        let gone = nobody();
         next(&mut stands, Some(gone), true, None, mark).await;
         assert!(stands == Stands::Operator && !*mark);
         let far = || Heard {
@@ -2578,7 +2577,7 @@ mod tests {
             voters: 4,
         };
         let refuse = |_| -> std::io::Result<()> { panic!("stepped") };
-        let (servers, mark) = ([nobody().await], &mut true);
+        let (servers, mark) = ([nobody()], &mut true);
         super::ask(
             &servers,
             SOON,

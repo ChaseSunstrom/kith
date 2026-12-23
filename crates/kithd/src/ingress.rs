@@ -2461,19 +2461,14 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         };
         shared.submit(patch).await.unwrap();
 
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let directory = format!("http://127.0.0.1:{closed}/directory");
+        // (Port 1 is one nothing listens on and no test binds, unlike one that was let go.)
+        let directory = "http://127.0.0.1:1/directory";
         let account = acme::Account::from_pkcs8(&acme::Account::generate().unwrap()).unwrap();
         let of = routed(at(9), Vec::new(), &[]);
         let mut tried = BTreeMap::new();
         order(
             &shared,
-            &directory,
+            directory,
             &account,
             "shop.example.org",
             &of,

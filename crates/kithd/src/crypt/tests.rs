@@ -105,14 +105,11 @@ fn post_to(client: &reqwest::Client) -> impl Fn(&str) -> reqwest::RequestBuilder
 async fn a_request_whose_first_address_does_not_connect_is_sent_once_to_the_lan() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (lan, lan_received) = plain_on("{}").await;
-    // (A port that nothing listens on: bound, then released, so its connection is refused.)
-    let dead = {
-        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        probe.local_addr().unwrap().to_string()
-    };
+    // (Port 1: nothing listens there and no test binds it, so its connection is refused.)
+    let dead = "127.0.0.1:1";
     let client = reqwest::Client::new();
     let post = post_to(&client);
-    let answer = send_once_or_lan(&dead, Some(&lan), |address| post(address).send()).await;
+    let answer = send_once_or_lan(dead, Some(&lan), |address| post(address).send()).await;
     assert_eq!(answer.unwrap().text().await.unwrap(), "{}");
     assert_eq!(lan_received.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
