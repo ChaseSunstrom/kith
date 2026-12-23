@@ -512,18 +512,25 @@ enum Turn {
 }
 
 /// Where a rotation stands, from what the peers say. `took`: who has taken the new key; `shook`:
-/// how long ago each peer last shook hands (by name). One handshake since the switch is the
-/// proof that the peer holds the new key: it is only the new key that could have made it.
-fn turn(rotation: &Rotation, took: &BTreeSet<String>, shook: &BTreeMap<String, Duration>, now: Instant) -> Turn {
+/// how long ago each peer last shook hands (by name), and `on_key` how long the interface has had
+/// the key it was switched to. One handshake since the switch is the proof that the peer holds the
+/// new key: it is only the new key that could have made it. (Both are the root part's, read together:
+/// by this process's own clock the switch is when its answer came, and with traffic in the mesh the
+/// handshake was before that.)
+fn turn(
+    rotation: &Rotation,
+    took: &BTreeSet<String>,
+    shook: &BTreeMap<String, Duration>,
+    on_key: Option<Duration>,
+    now: Instant,
+) -> Turn {
     let waited = |since: Instant| now.saturating_duration_since(since) >= ROTATE_WAIT;
     match rotation.switched {
         None if rotation.need.iter().all(|name| took.contains(name)) => Turn::Switch,
         None if waited(rotation.since) => Turn::Revert("the peers did not take the new key"),
         None => Turn::Wait,
         Some(at) => {
-            // (`now` was before the interface was asked: a handshake reads older than it was, never newer.)
-            let since = now.saturating_duration_since(at);
-            let after = |name: &String| shook.get(name).is_some_and(|ago| *ago < since);
+            let after = |name: &String| shook.get(name).is_some_and(|ago| on_key.is_some_and(|key| *ago < key));
             if rotation.need.iter().all(after) {
                 Turn::Commit
             } else if waited(at) {
@@ -716,6 +723,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
             eprintln!("kithd: mesh: reading the peers of {}: {e}", options.interface);
             Vec::new()
         });
+        let on_key = peers.iter().find_map(|peer| peer.on_key);
         let mut shook = BTreeMap::new();
         let mut at = BTreeMap::new();
         for peer in &peers {
@@ -873,7 +881,7 @@ pub async fn run(shared: Arc<Shared>, options: Options, mut stopping: watch::Rec
             },
             Some(mut active) => {
                 // Ok: whether it is done. Err: given up, and why.
-                let went: Result<bool, String> = match turn(&active, &took, &shook_by_name, now) {
+                let went: Result<bool, String> = match turn(&active, &took, &shook_by_name, on_key, now) {
                     Turn::Wait => {
                         moved = false;
                         Ok(false)
@@ -1371,8 +1379,8 @@ mod spec_tests {
         let now = Instant::now();
         let shook = BTreeMap::new();
         let (turn_a, turn_b) = (
-            turn(&rotation(b), &took(a, b), &shook, now),
-            turn(&rotation(a), &took(b, a), &shook, now),
+            turn(&rotation(b), &took(a, b), &shook, None, now),
+            turn(&rotation(a), &took(b, a), &shook, None, now),
         );
         let switched = [&turn_a, &turn_b].iter().filter(|turn| ***turn == Turn::Switch).count();
         assert_eq!(switched, 1, "{turn_a:?} and {turn_b:?}");
@@ -1798,38 +1806,45 @@ mod tests {
         let one: BTreeSet<String> = ["a"].iter().map(|name| name.to_string()).collect();
         let r = rotation(&["a", "b"], start, None);
         assert_eq!(
-            turn(&r, &one, &BTreeMap::new(), start + Duration::from_secs(5)),
+            turn(&r, &one, &BTreeMap::new(), None, start + Duration::from_secs(5)),
             Turn::Wait
         );
         assert_eq!(
-            turn(&r, &both, &BTreeMap::new(), start + Duration::from_secs(5)),
+            turn(&r, &both, &BTreeMap::new(), None, start + Duration::from_secs(5)),
             Turn::Switch
         );
         assert!(matches!(
-            turn(&r, &one, &BTreeMap::new(), start + ROTATE_WAIT),
+            turn(&r, &one, &BTreeMap::new(), None, start + ROTATE_WAIT),
             Turn::Revert(_)
         ));
         // Switched 40 s ago: a handshake 50 s ago is the old key's; 10 s ago is the new one's.
         let now = start + Duration::from_secs(100);
         let r = rotation(&["a", "b"], start, Some(now - Duration::from_secs(40)));
+        let on_key = Some(Duration::from_secs(40));
         let ago = |a: u64, b: u64| {
             BTreeMap::from([
                 ("a".to_string(), Duration::from_secs(a)),
                 ("b".to_string(), Duration::from_secs(b)),
             ])
         };
-        assert_eq!(turn(&r, &both, &ago(10, 50), now), Turn::Wait);
-        assert_eq!(turn(&r, &both, &BTreeMap::new(), now), Turn::Wait);
-        assert_eq!(turn(&r, &both, &ago(10, 20), now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &ago(10, 50), on_key, now), Turn::Wait);
+        assert_eq!(turn(&r, &both, &BTreeMap::new(), on_key, now), Turn::Wait);
+        assert_eq!(turn(&r, &both, &ago(10, 20), on_key, now), Turn::Commit);
         // A millisecond after the switch is after it, and one before it is not, whoever else has shaken hands.
         let near = |a: u64, b: u64| ago(0, 0).into_keys().zip([a, b].map(Duration::from_millis)).collect();
-        assert_eq!(turn(&r, &both, &near(39_999, 39_999), now), Turn::Commit);
-        assert_eq!(turn(&r, &both, &near(39_999, 40_001), now), Turn::Wait);
+        assert_eq!(turn(&r, &both, &near(39_999, 39_999), on_key, now), Turn::Commit);
+        assert_eq!(turn(&r, &both, &near(39_999, 40_001), on_key, now), Turn::Wait);
+        // The answer to the switch came 30 ms after it, and the peers had shaken hands by then.
+        let answered = rotation(&["a", "b"], start, Some(now - Duration::from_millis(39_970)));
+        assert_eq!(turn(&answered, &both, &near(39_998, 39_999), on_key, now), Turn::Commit);
+        // (An interface that this kithd gave no other key proves nothing.)
+        assert_eq!(turn(&r, &both, &ago(10, 20), None, now), Turn::Wait);
         let late = now + ROTATE_WAIT;
-        assert!(matches!(turn(&r, &both, &ago(500, 500), late), Turn::Revert(_)));
+        let on_key = on_key.map(|key| key + ROTATE_WAIT);
+        assert!(matches!(turn(&r, &both, &ago(500, 500), on_key, late), Turn::Revert(_)));
         // A rotation with nobody to agree has nothing to wait for.
         assert_eq!(
-            turn(&rotation(&[], start, None), &one, &BTreeMap::new(), start),
+            turn(&rotation(&[], start, None), &one, &BTreeMap::new(), None, start),
             Turn::Switch
         );
     }
