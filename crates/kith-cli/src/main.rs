@@ -749,8 +749,15 @@ enum NodeCommand {
         /// The machines keep their state encrypted, its key held by the cluster (`kith node lock`)
         #[arg(long, requires = "image")]
         encrypt: bool,
+        /// The machines join by themselves, with nobody to read a code at them: whoever else is on that
+        /// network can then read how to join, for an hour
+        #[arg(long, requires = "image")]
+        unattended: bool,
+        /// Let an installed machine join: its card's address, and the code it shows on its own console
+        #[arg(long, value_name = "ADDRESS=CODE", conflicts_with = "image")]
+        approve: Option<String>,
         /// Turn it off now
-        #[arg(long, conflicts_with = "image")]
+        #[arg(long, conflicts_with_all = ["image", "approve"])]
         off: bool,
     },
     /// Have the cluster stop handing out the key of NAME's encrypted state: it restarts, and waits
@@ -3336,6 +3343,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     minutes,
                     disk,
                     encrypt,
+                    unattended,
+                    approve,
                     off,
                 },
         } => {
@@ -3357,12 +3366,15 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         None => String::new(),
                     };
                     let path = format!(
-                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}{card}",
+                        "/v1/netboot?macs={}&minutes={minutes}&disk={disk}&encrypt={encrypt}&unattended={unattended}{card}",
                         mac.join(",")
                     );
                     request(&kithd, "PUT", &path, &file)?
                 }
                 (None, true) => request(&kithd, "DELETE", "/v1/netboot", b"")?,
+                (None, false) if approve.is_some() => {
+                    request(&kithd, "POST", &approval(&approve.unwrap_or_default())?, b"")?
+                }
                 (None, false) => request(&kithd, "GET", "/v1/netboot", b"")?,
             };
             match now["on"].as_bool() {
@@ -3378,6 +3390,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 }
                 _ => println!("netboot is off"),
+            }
+            for machine in now["waiting"].as_array().into_iter().flatten() {
+                let mac = machine["mac"].as_str().unwrap_or_default();
+                match (machine["approved"] == true, machine["shown"] == true) {
+                    (true, true) => println!("  {mac}  may join: its code was said"),
+                    (true, false) => println!(
+                        "  {mac}  has not shown the code you said. If it waits, look at its console and say it again"
+                    ),
+                    _ => println!(
+                        "  {mac}  joins once you say the code it shows on its own console: kith node netboot --approve {mac}=CODE"
+                    ),
+                }
+                for one in machine["asked"].as_array().into_iter().flatten() {
+                    let said = |what: &str| one[what].as_str().unwrap_or_default().to_string();
+                    println!(
+                        "      asked by what calls itself {}, from {} (anybody on that network can; a code is on the console alone)",
+                        said("name"),
+                        said("from")
+                    );
+                }
             }
         }
         Command::Node {
@@ -3870,6 +3902,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             if let Some(reason) = reply["accessWarning"].as_str() {
                 eprintln!("kith: not current, {reason}");
             }
+            let (lines, warnings) = certificates_said(&reply["certificates"]);
+            lines.iter().for_each(|line| println!("{line}"));
+            warnings.iter().for_each(|why| eprintln!("kith: {why}"));
             for peer in reply["mesh"].as_array().into_iter().flatten() {
                 let shook = match peer["handshake"].as_u64() {
                     Some(ago) => format!("handshake {ago} s ago"),
@@ -4661,6 +4696,72 @@ fn print_rows(header: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+/// Where a machine's code is said to kithd, of `ADDRESS=CODE` as it was typed.
+fn approval(said: &str) -> Result<String, String> {
+    let (mac, code) = said
+        .split_once('=')
+        .ok_or("--approve ADDRESS=CODE: the machine's network card, and the code it shows")?;
+    let code: String = code.chars().filter(char::is_ascii_alphanumeric).collect();
+    let good = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '-';
+    match mac.chars().all(good) && !code.is_empty() {
+        true => Ok(format!("/v1/netboot?mac={mac}&code={code}")),
+        false => Err(format!(
+            "--approve {said}: a card is 52:54:00:12:34:56, and a code is letters and digits"
+        )),
+    }
+}
+
+/// The nodes' certificates as `kith node status` says them: a line for each, and what is wrong with them.
+fn certificates_said(said: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let ends = |left: i64| {
+        let (days, hours) = (left.unsigned_abs() / 86_400, left.unsigned_abs() / 3600);
+        let long = if days >= 2 {
+            format!("{days} days")
+        } else {
+            format!("{hours} hours")
+        };
+        if left < 0 {
+            format!("ended {long} ago")
+        } else {
+            format!("ends in {long}")
+        }
+    };
+    let by: Vec<&str> = said["by"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    let by = if by.is_empty() {
+        "no node known".into()
+    } else {
+        by.join(", ")
+    };
+    let (mut lines, mut warnings) = (Vec::new(), Vec::new());
+    for one in said["nodes"].as_array().into_iter().flatten() {
+        let node = one["node"].as_str().unwrap_or_default();
+        let ends = ends(one["left"].as_i64().unwrap_or_default());
+        lines.push(format!("certificate of {node} {ends}"));
+        if one["overdue"] == true {
+            warnings.push(format!(
+                "the certificate of {node} {ends} and is not made again. Who makes them: {by}. Is that node there? \
+                 The cluster goes on without it while a majority of its voters is there"
+            ));
+        }
+    }
+    if let Some(left) = said["people"].as_i64().filter(|_| !warnings.is_empty()) {
+        warnings.push(format!(
+            "what this node shows kubectl, a browser and kith --server {}: they turn away then, and docs/guide/cluster.md \
+             says how to get in without it",
+            ends(left)
+        ));
+    }
+    if let Some(why) = said["waits"].as_str() {
+        lines.push(format!("certificates are made for ten years for now: {why}"));
+    }
+    (lines, warnings)
+}
+
 /// The `--spec` file of the features NAME's hardware wants (`status.os.wants`, from its PCI cards
 /// matched by os/features' `# pci:` ids), for os/build.sh. A name that is not a feature name is
 /// refused: os/build.sh reads the list as names, so a comma in one would add a feature.
@@ -4909,6 +5010,45 @@ mod passphrase_tests {
         assert!(kith_api::passed_on("GET", "/v1/volumes/default/data/files"));
         assert!(!kith_api::passed_on("GET", "/v1/cluster"));
         assert!(!kith_api::passed_on("GET", "/v1/resources?namespace=default"));
+    }
+
+    #[test]
+    fn node_status_says_when_certificates_end_and_warns_of_one_not_made_again() {
+        let day = 86_400;
+        let said = super::certificates_said(&serde_json::json!({ "by": [], "waits": null, "people": 397 * day,
+            "nodes": [{ "node": "alpha", "left": 14 * day, "overdue": false }] }));
+        assert!(said.1.is_empty(), "nothing is wrong yet");
+        let (lines, warnings) = super::certificates_said(
+            &serde_json::json!({ "by": ["alpha"], "waits": null, "people": 390 * day, "nodes": [
+            { "node": "alpha", "left": 14 * day + 5, "overdue": false },
+            { "node": "beta", "left": 7 * day, "overdue": true },
+            { "node": "gamma", "left": -3 * day, "overdue": true },
+            { "node": "delta", "left": 30 * 3600, "overdue": true },
+        ] }),
+        );
+        assert_eq!(
+            lines,
+            [
+                "certificate of alpha ends in 14 days",
+                "certificate of beta ends in 7 days",
+                "certificate of gamma ended 3 days ago",
+                "certificate of delta ends in 30 hours"
+            ]
+        );
+        assert_eq!(warnings.len(), 4);
+        assert!(
+            warnings[3].contains("kith --server ends in 390 days"),
+            "{}",
+            warnings[3]
+        );
+        assert!(
+            warnings[0].contains("certificate of beta ends in 7 days") && warnings[0].contains("makes them: alpha.")
+        );
+        // A cluster that waits says for whom, and a kithd from before says nothing.
+        let waits =
+            serde_json::json!({ "by": [], "nodes": [], "waits": "node x runs a kithd that knows no short ones" });
+        assert!(super::certificates_said(&waits).0[0].contains("ten years for now: node x"));
+        assert_eq!(super::certificates_said(&serde_json::Value::Null), (vec![], vec![]));
     }
 
     #[test]

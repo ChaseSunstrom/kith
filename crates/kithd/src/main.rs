@@ -55,6 +55,8 @@ mod install;
 mod keeper;
 mod kube;
 mod kubeproto;
+#[cfg(test)]
+mod lagging;
 mod levels;
 mod mdns;
 mod members;
@@ -406,6 +408,8 @@ pub struct Shared {
     /// Whether a control node has sent this worker a line of its view since this start. A worker that
     /// runs from a view has no Raft to hold a barrier, so this is what confirms its trust (`encrypted`).
     pub view_confirmed: std::sync::atomic::AtomicBool,
+    /// When the last line of that view came.
+    pub view_heard: Mutex<Option<std::time::Instant>>,
     /// On such a worker: where the control node it follows is, and the client that calls it
     /// and no other.
     pub upstream: Mutex<Option<(String, reqwest::Client)>>,
@@ -1010,6 +1014,7 @@ async fn replica(
         nonces: access_sign::Nonces::default(),
         view: watch::channel(None).0,
         view_confirmed: false.into(),
+        view_heard: Mutex::default(),
         upstream: Mutex::default(),
         lost_after,
         #[cfg(test)]
@@ -1741,7 +1746,12 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             let knows = Arc::downgrade(&shared);
             let revoked: pki::Revoked =
                 Arc::new(move |cert| knows.upgrade().is_some_and(|shared| cluster::revoked(&shared, cert)));
-            let serving = pki::served(&cluster.me.ca, cluster.live.clone(), Some(revoked))?;
+            // (And a node's that is out of its time is let in only where its Node stands with that key, or this
+            // node may not have heard of it.)
+            let knows = Arc::downgrade(&shared);
+            let stands: pki::Revoked =
+                Arc::new(move |cert| knows.upgrade().is_some_and(|shared| cluster::known(&shared, cert)));
+            let serving = pki::served_late(&cluster.me.ca, cluster.live.clone(), Some(revoked), Some(stands))?;
             let listener =
                 cluster::listen_on(tcp, serving, Some(mesh_me), people64).map_err(|e| fail("listening", &e))?;
             let app = api::with_date(cluster::node_router(shared.clone()), std::time::SystemTime::now)

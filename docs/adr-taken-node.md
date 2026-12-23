@@ -477,10 +477,10 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   come back at 8.6 s a day (crates/kithd/src/clock.rs), so that ordinary drift is followed: 53 minutes in a year for
   one node, and about 80 for three voters, as the leader and the one ahead are two of three and bring the other to a
   second past it for nothing. Each boot gives ten new seconds.
-  That is below what a certificate lives (a workload's 2 hours, a host's 30 days and more, a node's 10 years), so none
+  That is below what a certificate lives (a workload's 2 hours, a host's 30 days and more, a node's 15 days), so none
   ends early or lasts longer by much. The other end is the start: a new certificate has to be
   good at a node whose clock is behind. A taken leader can pull two nodes apart, by 20 s at once and 17 s a day after
-  that. So a workload's, a host's and a local name's begin an hour before they are made, and not a minute: that is
+  that. So a workload's, a host's, a local name's and a node's begin an hour before they are made, and not a minute: that is
   reached in about 200 days. The end is counted from when they are made. A signed request is the tighter margin: it is
   good for five minutes, so nodes that a taken leader has moved for some weeks (three at the least) refuse the
   owner's changes, `spec.ntp` among them where signing is required. The guide says to name the server before that,
@@ -490,8 +490,8 @@ commit in 60 s, 3 of 3, with the ceiling alone. It is refused now.
   node on its network that answers in its place moves every node that asks, by any step.
 - A node whose clock is wrong and behind, with no time server, cannot join a cluster whose terms were pushed
   near the ceiling: it takes no message of the leader, so it does not learn who leads, whom it would ask for
-  the time. Set its clock or name a server (`kith.ntp`). One that starts in 1970 cannot join any cluster before
-  its clock is set, as before: the certificates are good from 1975.
+  the time. Set its clock or name a server (`kith.ntp`). The dates of the leader's certificate do not keep it
+  out ([short-lived certificates](#short-lived-node-certificates)).
 - A voter whose kithd is older takes every term, and is lost to the attack as before. With three voters, one
   of them taken, both others need the update.
 
@@ -883,16 +883,56 @@ nodes too, and a replay decides alike.
   P-256 point and that nothing else changed, but not whose it is, as the key is made after the
   signature (see "What stays open"). A request that names its key is held to that key.
 
-## Why not short-lived node certificates
+## Short-lived node certificates
 
-They were weighed and are not part of this:
+They were first weighed and left out: a deleted Node ends its certificate at once where the delete is
+heard, a copied key renews as the node does, and a cluster that is off past the days would break. They came
+later (T-0731), for the one case in which nothing else ends a stolen certificate: a node that is cut
+off and never hears of the delete. The first two points still hold; the third is met like this.
 
-- Each request looks the Node up already (crates/kithd/src/cluster.rs:375-381). Taking a
-  Node out ends its certificate at once. A short life adds nothing to that.
-- A copied key renews just like the node. The attacker who has the key has the node, and
-  asks for the next certificate as the node would.
-- A cluster that is off past the certificate's life breaks. A home cluster switched off
-  over a holiday must still come back.
+- A certificate lasts fifteen days, and the next is asked for after five.
+- That it has ended is no wall in the handshake. The node asked lets it in where its own store has the
+  Node standing with that very key, and then asks for each request whether it counts
+  (`takes_late` in crates/kithd/src/cluster.rs, one function, with a table of every caller and route): for
+  what brings nodes back together (Raft's messages, pings, the comparison of voters, the time, the next
+  certificate) always, for all else while the node asked is current by its own calls to a majority. While
+  it is not, it says so with a 503. A node asks again then with a write of its own, so none of those is lost to a leader
+  that was just elected; who signed a write that a node hands on, or writes through a worker, is told, and asks
+  again.
+- A node that is behind and has no such Node lets it in for Raft's messages alone, and asks the voters it
+  knows about it first, as it does for a certificate in its time. Otherwise a machine that joins with a clock
+  some days off, or one that was away while another joined that leads by now, would never get the store. (What
+  stays: one whose clock is years off that got the voters and not yet the leader's Node, when it is started
+  again or half a minute later, asks those voters and can hold them to no key, so their dates count, and it
+  gets no further. Set its clock, or join it again.)
+- One of ten years counts as ended once it is sixteen days old: a copy of it would be worth ten years
+  otherwise. A joined Node that names no key (from before keys were written down) stands by its name for such a
+  one, as it did, and not for one that has ended.
+- The days do not end a deleted voter with a node that is cut off and counts it, nor a deleted control node with
+  the worker that has its view from it. An end would stop the honest survivors of a cluster too: from inside,
+  the two are the same.
+- A call to another node is held to the key its Node names, so the dates of what answers are not asked.
+- One node holds the CA key. With it gone nobody renews, and the others go on by the second point for as
+  long as they have a majority, even when all of them were off at once.
+- What a node shows as a server is a second certificate, good for 398 days and for nothing else, made anew
+  with each short one: a person's client knows no Node to ask, and would be locked out with the days. (Not
+  ten years: a deleted node could pose as itself to a person for as long. Not more than 825 days: Apple's
+  clients refuse those of a private CA too.)
+- A clock that is ahead sees every certificate as ended, and stays in the cluster by the same rules. The node
+  with the CA key signs for itself, by its own clock: where the new one would be over already by the newest
+  change in its store (its clock says 1970), and before the one it has, it keeps that. Everyone looks at the
+  dates of what it is sent, and keeps what it has where the new one has not begun or is over.
+- A certificate begins an hour before it is made, for a peer whose clock is behind the signer's.
+
+**Kithds of two ages.** One from before refuses an ended certificate in the handshake. So a short one is
+made only once every joined Node has told the CA's node when its own ends, which only a kithd that knows this
+does (`ends` in the pings; nothing of it is stored). A node that has not been heard keeps the
+cluster at ten years until it has been, and `kith node status` names it. What the node that asks says of
+itself is left out: it would get itself one of ten years by that word, and it is the others that would refuse a
+short one. A node that goes back to an older
+kithd stops saying it: from then on the ones that fall due are made for ten years again, within ten days for every
+node. The gap that stays: such a node, and a CA node that is lost in those ten days. The older one
+then refuses the others as theirs end, until its kithd is updated.
 
 ## When a voter returns
 

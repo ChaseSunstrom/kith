@@ -271,6 +271,12 @@ const PACE: Duration = Duration::from_millis(100);
 const BEAT: Duration = Duration::from_secs(5);
 const SILENT: Duration = Duration::from_secs(20);
 
+/// Whether this worker's view is of now: a control node, current itself, sent a line of it lately.
+pub fn fresh(shared: &Shared) -> bool {
+    let heard = *shared.view_heard.lock().expect("nothing panics holding a time");
+    heard.is_some_and(|at| at.elapsed() < SILENT)
+}
+
 struct Sender {
     shared: Arc<Shared>,
     node: String,
@@ -566,6 +572,7 @@ impl Follower<'_> {
                     state.store = store;
                     shared.view.send_replace(Some(at));
                     shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *shared.view_heard.lock().expect("nothing panics holding a time") = Some(Instant::now());
                     // (A whole view says nothing of which keys changed: a delta is not given across it.)
                     poke(None);
                 }
@@ -599,6 +606,7 @@ impl Follower<'_> {
                     }
                     shared.view.send_replace(Some(at));
                     shared.view_confirmed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *shared.view_heard.lock().expect("nothing panics holding a time") = Some(Instant::now());
                     if !nothing {
                         poke(Some(moved));
                     }

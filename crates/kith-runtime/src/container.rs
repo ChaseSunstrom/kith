@@ -7564,7 +7564,11 @@ mod tests {
         for bin in bins {
             let from = Path::new("/usr/bin").join(bin);
             fs::copy(&from, rootfs.join("bin").join(bin)).unwrap();
-            let listed = Command::new("ldd").arg(&from).output().unwrap();
+            // (Awaited: another test's `reap_orphans` takes any other child.)
+            let mut ldd = Command::new("ldd");
+            ldd.arg(&from).stdout(std::process::Stdio::piped());
+            let (ldd, _awaited) = spawn_awaited(|| ldd.spawn(), |child| Some(child.id())).unwrap();
+            let listed = ldd.wait_with_output().unwrap();
             for lib in String::from_utf8_lossy(&listed.stdout)
                 .lines()
                 .filter_map(|line| line.split_whitespace().find(|word| word.starts_with('/')))
@@ -7606,7 +7610,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
         fs::remove_file(&kill).unwrap();
         assert!(kill_cgroup(&dir).is_err(), "the group's process list is missing");
-        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let (mut child, _awaited) = spawn_awaited(|| sleep.spawn(), |child| Some(child.id())).unwrap();
         fs::write(dir.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
         kill_cgroup(&dir).unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(9));
@@ -7866,13 +7872,16 @@ mod tests {
 
     /// The child of an await test: this test binary, run as the test `name` alone, its stdin the gate.
     fn await_child(name: &str, mode: &str) -> std::process::Child {
-        Command::new(std::env::current_exe().unwrap())
+        let mut again = Command::new(std::env::current_exe().unwrap());
+        again
             .args(["--exact", &this_test(name)])
             .env(AWAIT_CHILD, mode)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
+            .stdout(Stdio::null());
+        // (Awaited to this process's end: another test's `reap_orphans` takes any other child.)
+        let (child, awaited) = spawn_awaited(|| again.spawn(), |child| Some(child.id())).unwrap();
+        std::mem::forget(awaited);
+        child
     }
 
     /// What the child of an await test does, by its mode: `hold` makes itself not dumpable (as the init is
@@ -9187,7 +9196,9 @@ mod tests {
         let (dir_a, dir_b) = (dir(&a), dir(&b));
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
-        let mut alive = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut sleep = std::process::Command::new("sleep");
+        sleep.arg("60");
+        let (mut alive, _awaited) = spawn_awaited(|| sleep.spawn(), |child| Some(child.id())).unwrap();
         fs::write(dir_a.join("cgroup.procs"), alive.id().to_string()).unwrap();
         // The unit b recorded under that id: its state and bundle, and an empty cgroup.
         fs::create_dir_all(base.join("b/state/same")).unwrap();

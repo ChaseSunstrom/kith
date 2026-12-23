@@ -804,7 +804,8 @@ fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::
     #[cfg(test)]
     SIGNER_SEARCHES.with(|n| n.set(n.get() + 1));
     let carried: Vec<CertificateDer> = read.certs.iter().map(|der| CertificateDer::from(*der)).collect();
-    // The signer is the certificate whose key signed the attributes.
+    // The signer is a certificate whose key signed the attributes: one it carries, or (it may name its
+    // signer and carry none, as it was asked for) one the rule gives beside the root.
     let algorithms = [
         webpki::ring::ECDSA_P256_SHA256,
         webpki::ring::ECDSA_P384_SHA384,
@@ -817,27 +818,42 @@ fn stamped(der: &[u8], signed: &Signed, tsa: &[CertificateDer]) -> std::result::
         let verified = |algorithm| cert.verify_signature(algorithm, &read.attributes, read.signature);
         algorithms.iter().any(|&algorithm| verified(algorithm).is_ok())
     };
-    let signer = carried
+    // (All of them: one key may have two certificates, of which one is over.)
+    let given = if carried.is_empty() { tsa } else { &[] };
+    let signers: Vec<_> = carried
         .iter()
-        .find(|der| webpki::EndEntityCert::try_from(*der).is_ok_and(|cert| by(&cert)))
-        .ok_or("its timestamp's signature is not by its certificate's key")?;
-    let leaf = webpki::EndEntityCert::try_from(signer)
-        .map_err(|e| format!("its timestamp's certificate cannot be read ({e})"))?;
-    // The signer chains to one of the TSA's roots, for timestamping, when it says.
-    let others: Vec<CertificateDer> = carried.iter().filter(|der| *der != signer).cloned().collect();
+        .chain(given)
+        .filter_map(|der| Some((der, webpki::EndEntityCert::try_from(der).ok()?)))
+        .filter(|(_, cert)| by(cert))
+        .collect();
+    if signers.is_empty() {
+        return Err(match carried.is_empty() {
+            true => "its timestamp carries no certificate, and its signature is by none of the rule's `tsa` (give the authority's own certificate there too)",
+            false => "its timestamp's signature is not by its certificate's key",
+        }
+        .into());
+    }
+    // It chains to one of the TSA's authorities, for timestamping, when it says. (An authority's own
+    // certificate in the rule is none: as an anchor its dates and its use would not be asked, and
+    // its key could sign others.)
     let at = u64::try_from(read.time).map_err(|_| "its timestamp is of before 1970")?;
     let when = UnixTime::since_unix_epoch(std::time::Duration::from_secs(at));
     let usage = webpki::KeyUsage::required(TIME_STAMPING);
     // (The chain's signatures: ECDSA, and RSA, as a TSA's chain is often signed. The Fulcio chain
     // in `check` takes ECDSA only, and is not widened.)
     let chain = tsa_chain();
+    let anchors: Vec<_> = tsa
+        .iter()
+        .filter(|der| authority(der))
+        .filter_map(|der| webpki::anchor_from_trusted_cert(der).ok())
+        .collect();
+    if !tsa.iter().any(|der| webpki::anchor_from_trusted_cert(der).is_ok()) {
+        return Err("the timestamp authority's root is no certificate".into());
+    }
     let mut refused: Vec<String> = Vec::new();
-    for root in tsa {
-        let Ok(anchor) = webpki::anchor_from_trusted_cert(root) else {
-            refused.push("the timestamp authority's root is no certificate".into());
-            continue;
-        };
-        match leaf.verify_for_usage(&chain, &[anchor], &others, when, usage, None, None) {
+    for (der, leaf) in signers {
+        let others: Vec<CertificateDer> = carried.iter().filter(|other| *other != der).cloned().collect();
+        match leaf.verify_for_usage(&chain, &anchors, &others, when, usage, None, None) {
             Ok(_) => return Ok(read.time),
             Err(e) => refused.push(match e {
                 webpki::Error::CertNotValidYet { .. } | webpki::Error::CertExpired { .. } => {
@@ -885,6 +901,10 @@ fn entry(signed: &Signed, body: &[u8]) -> std::result::Result<(), String> {
     let body: Value = serde_json::from_slice(body).unwrap_or_default();
     let spec = &body["spec"];
     let cert = |text: &Value| base64(text).and_then(|pem_text| pem(&String::from_utf8_lossy(&pem_text)));
+    let by = |signature: &Value| {
+        base64(&signature["content"]).as_ref() == Some(&signed.signature)
+            && base64(&signature["verifier"]["x509Certificate"]["rawBytes"]).as_ref() == Some(&signed.cert)
+    };
     let ours = match (body["kind"].as_str(), body["apiVersion"].as_str()) {
         (Some("dsse"), Some("0.0.1")) => {
             let signatures = spec["signatures"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -899,6 +919,22 @@ fn entry(signed: &Signed, body: &[u8]) -> std::result::Result<(), String> {
                 && cert(&spec["signature"]["publicKey"]["content"]).as_ref() == Some(&signed.cert)
                 && spec["data"]["hash"]["algorithm"] == "sha256"
                 && spec["data"]["hash"]["value"] == hex(&sha256(&signed.signed))
+        }
+        // (A log of Rekor v2 writes these two: the certificate as it is, digests in base64. The second
+        // is no longer written, and stays in the logs that have it.)
+        (Some("hashedrekord"), Some("0.0.2")) => {
+            let spec = &spec["hashedRekordV002"];
+            by(&spec["signature"])
+                && spec["data"]["algorithm"] == "SHA2_256"
+                && base64(&spec["data"]["digest"]) == Some(sha256(&signed.signed))
+        }
+        (Some("dsse"), Some("0.0.2")) => {
+            let spec = &spec["dsseV002"];
+            let signatures = spec["signatures"].as_array().map(Vec::as_slice).unwrap_or_default();
+            signatures.len() == 1
+                && by(&signatures[0])
+                && spec["payloadHash"]["algorithm"] == "SHA2_256"
+                && base64(&spec["payloadHash"]["digest"]) == Some(sha256(&signed.payload))
         }
         (kind, version) => {
             return Err(format!(
@@ -966,6 +1002,36 @@ fn elements(mut input: &[u8]) -> impl Iterator<Item = Option<(u8, &[u8])>> {
         input = rest;
         Some(Some((tag, contents)))
     })
+}
+
+/// Whether the certificate `der` may sign others: it says so (its basic constraints), or its issuer is its
+/// subject. (Read here and not by webpki, which reads none of version 1 but as an anchor.)
+fn authority(der: &CertificateDer) -> bool {
+    const CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+    let read = || {
+        let (0x30, cert, _) = element(der)? else { return None };
+        let (0x30, tbs, _) = element(cert)? else { return None };
+        let parts: Vec<_> = elements(tbs).collect::<Option<_>>()?;
+        // (A version is [0], and left out in version 1; then serial, algorithm, issuer, dates and subject.)
+        let named = parts.get(usize::from(parts.first()?.0 == 0xa0)..)?;
+        if named.get(2)? == named.get(4)? {
+            return Some(());
+        }
+        let (_, extensions) = parts.iter().find(|(tag, _)| *tag == 0xa3)?;
+        let (0x30, extensions, _) = element(extensions)? else {
+            return None;
+        };
+        let value = elements(extensions).flatten().find_map(|(_, extension)| {
+            let (0x06, oid, _) = element(extension)? else {
+                return None;
+            };
+            (oid == CONSTRAINTS).then(|| elements(extension).last()?).flatten()
+        });
+        let (0x04, value) = value? else { return None };
+        let (0x30, said, _) = element(value)? else { return None };
+        matches!(element(said), Some((0x01, [0xff], _))).then_some(())
+    };
+    read().is_some()
 }
 
 /// Whom a certificate (DER) names: its one email address or URI, and the issuer its signer
@@ -1637,6 +1703,219 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert_eq!(said, "its log entry's promise is not signed by the log's key");
+    }
+
+    /// The roots of Sigstore's staging services, whose bundles are below: what a rule for `subject`
+    /// says of them. (These three files are sigstore/sigstore-conformance's, Apache-2.0, at c1624868:
+    /// `rekor2-dsse-happy-path`, both files, and `rekor2-timestamp-with-embedded-cert`'s bundle.)
+    fn staging(issuer: &str, subject: &str) -> Value {
+        let root: Value = serde_json::from_str(include_str!("testdata/sigstore-staging-trusted-root.json")).unwrap();
+        let raw = |value: &Value| STANDARD.decode(value["rawBytes"].as_str().unwrap()).unwrap();
+        let chains = |of: &str| -> Vec<String> {
+            let all = root[of].as_array().unwrap().iter();
+            let certs = all.flat_map(|one| one["certChain"]["certificates"].as_array().unwrap());
+            certs.map(|cert| pem_of("CERTIFICATE", &raw(cert))).collect()
+        };
+        let log = |url: &str| {
+            let logs = root["tlogs"].as_array().unwrap();
+            let log = logs.iter().find(|log| log["baseUrl"] == url).unwrap();
+            pem_of("PUBLIC KEY", &raw(&log["publicKey"]))
+        };
+        let v2 = "log2025-alpha3.rekor.sigstage.dev";
+        serde_json::json!({
+            "issuer": issuer, "subject": subject,
+            "authority": chains("certificateAuthorities"),
+            "log": log("https://rekor.sigstage.dev"),
+            "tsa": chains("timestampAuthorities"),
+            "tlog": { "key": log(&format!("https://{v2}")), "origin": v2, "name": v2 },
+        })
+    }
+
+    /// (T-1371) A bundle of a real Rekor v2 log, timed by a real timestamp authority: its timestamp
+    /// (which names its signer and does not carry the certificate), its entry in the log and its
+    /// certificate all hold, up to what it says, which is no signature of an image.
+    #[test]
+    fn keyless_real_rekor_v2_bundle_verifies_against_its_own_roots() {
+        let bytes = include_bytes!("testdata/sigstore-rekor2-dsse.sigstore.json");
+        let read = || bundle(bytes).unwrap();
+        let (subject, issuer) = names(&read().cert).unwrap();
+        let rule = |said: &Value| identity(&said.to_string()).unwrap();
+        let digest = "sha256:a0cfc71271d6e278e57cd332ff957c3f7043fdda354c4cbb190a30d56efa01bf";
+        let said = staging(&issuer, &subject);
+        assert_eq!(
+            verify(&mut read(), digest, &rule(&said)).unwrap_err(),
+            "it is no signature but a statement of another kind (https://slsa.dev/provenance/v1)"
+        );
+        // Its time is the timestamp's, within the ten minutes of its certificate.
+        let mut signed = read();
+        let tsa = rule(&said).tsa;
+        let at = timestamp(&mut signed, &tsa).unwrap();
+        assert_eq!(signed.stamped, Some(at));
+        // The authority's root alone does not say whose key signed: that is said as it is.
+        let mut root_only = said.clone();
+        root_only["tsa"] = serde_json::json!([said["tsa"][1]]);
+        let refused = verify(&mut read(), digest, &rule(&root_only)).unwrap_err();
+        assert!(refused.contains("carries no certificate"), "{refused}");
+        // Another payload under the same entry is not what the log saw.
+        let mut other = read();
+        other.signed.push(b' ');
+        assert_eq!(
+            super::logged(&other, rule(&said).tlog.as_ref().unwrap()).unwrap_err(),
+            "its log entry is of another signature"
+        );
+    }
+
+    /// (T-1371) A real timestamp that carries its signer's certificate, read and checked under the
+    /// authority's root alone; and how far the reader's limits are from it.
+    #[test]
+    fn keyless_real_timestamp_is_within_the_readers_limits() {
+        let bundle: Value =
+            serde_json::from_str(include_str!("testdata/sigstore-rekor2-signature.sigstore.json")).unwrap();
+        let material = &bundle["verificationMaterial"];
+        let listed = &material["timestampVerificationData"]["rfc3161Timestamps"][0]["signedTimestamp"];
+        let token = base64(listed).unwrap();
+        let read = stamp(&token).unwrap();
+        assert_eq!(read.certs.len(), 1);
+        assert!(token.len() < STAMP / 8, "{} bytes", token.len());
+        assert_eq!(limits(&token), Ok(()));
+        // (Not into its certificates or an attribute's values, as `nest` does not go.)
+        fn deepest(input: &[u8], depth: usize) -> usize {
+            let (mut most, mut last) = (depth, 0);
+            for (tag, contents) in elements(input).flatten() {
+                let skipped = (tag == 0xa0 && depth == 4) || (tag == 0x31 && last == 0x06);
+                if tag & 0x20 != 0 && !skipped {
+                    most = most.max(deepest(contents, depth + 1));
+                }
+                last = tag;
+            }
+            most
+        }
+        let deep = deepest(&token, 0);
+        assert!((8..=STAMP_DEPTH).contains(&deep), "{deep} deep");
+        let mut signed = Signed {
+            cert: base64(&material["certificate"]["rawBytes"]).unwrap(),
+            signed: Vec::new(),
+            signature: base64(&bundle["messageSignature"]["signature"]).unwrap(),
+            payload: Vec::new(),
+            statement: false,
+            promise: None,
+            proof: None,
+            stamps: vec![token],
+            stamped: None,
+        };
+        let roots = identity(&staging("https://issuer.test", "someone").to_string())
+            .unwrap()
+            .tsa;
+        // The root, or the root and the signer's certificate: both take it, and no other root does.
+        assert!(timestamp(&mut signed, &roots[1..]).is_ok());
+        assert!(timestamp(&mut signed, &roots).is_ok());
+        let other = CertificateDer::from(include_bytes!("testdata/rsa-tsa-root.der").to_vec());
+        let refused = timestamp(&mut signed, &[other]).unwrap_err();
+        assert!(refused.contains("not from the authority named"), "{refused}");
+        // Of another signature, it is refused.
+        signed.signature[8] ^= 1;
+        assert!(timestamp(&mut signed, &roots).is_err());
+    }
+
+    /// A self-signed certificate of version 1 (made with openssl for this test, its key thrown away).
+    const X509V1_ROOT: &[u8] = include_bytes!("testdata/v1-root.der");
+
+    /// (T-1371) The certificates a rule gives in `tsa` beside its root: they find the signer of a timestamp
+    /// that carries none, each held to its own time and use, and none of them is an authority itself.
+    #[test]
+    fn a_timestamp_authoritys_own_certificate_signs_no_other() {
+        let tsa = Authority::new();
+        let stamping = || vec![ExtendedKeyUsagePurpose::TimeStamping];
+        // `issuer`'s certificate `name` for `usage`, good from `from` to `to` (seconds after the start).
+        let made = |issuer: &Issuer<'static, KeyPair>, name: &str, usage, (from, to): (u64, u64)| {
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.extended_key_usages = usage;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            let start = rcgen::date_time_ymd(2026, 1, 1);
+            params.not_before = start + Duration::from_secs(from);
+            params.not_after = start + Duration::from_secs(to);
+            let cert = params.signed_by(&key, issuer).unwrap().der().clone();
+            (cert, key, params)
+        };
+        let (leaf, key, params) = made(&tsa.issuer, "tsa leaf", stamping(), (100, 700));
+        let signature = b"a signature";
+        // What a timestamp of `signature` at `at` by `key` is taken for, `carried` in it, under `roots`.
+        let taken = |carried: &[u8], key: &KeyPair, at: u64, roots: &[&CertificateDer<'static>]| {
+            let mut signed = Signed {
+                cert: Vec::new(),
+                signed: Vec::new(),
+                signature: signature.to_vec(),
+                payload: Vec::new(),
+                statement: false,
+                promise: None,
+                proof: None,
+                stamps: vec![response(carried, key, signature, at, "")],
+                stamped: None,
+            };
+            let roots: Vec<_> = roots.iter().map(|root| (*root).clone()).collect();
+            timestamp(&mut signed, &roots)
+        };
+        let refused = |said: std::result::Result<i64, String>, why: &str| {
+            let said = said.unwrap_err();
+            assert!(said.contains(why), "expected `{why}`, got `{said}`");
+        };
+        assert_eq!(taken(&leaf, &key, 300, &[&leaf, &tsa.root]), Ok((START + 300) as i64));
+        assert_eq!(taken(b"", &key, 300, &[&leaf, &tsa.root]), Ok((START + 300) as i64));
+        assert_eq!(taken(b"", &key, 300, &[&tsa.root, &leaf]), Ok((START + 300) as i64));
+
+        // Signed by the leaf's key, with days of its own choosing: the leaf is no authority.
+        let (forged, forged_key, _) = made(&Issuer::new(params, key), "forged", stamping(), (0, 86_400));
+        for roots in [&[&leaf, &tsa.root][..], &[&tsa.root], &[&leaf]] {
+            refused(taken(&forged, &forged_key, 5000, roots), "not from the authority named");
+        }
+
+        // One that carries no certificate: its signer is held to its time, its use and a root beside it.
+        let (leaf, key, _) = made(&tsa.issuer, "tsa leaf", stamping(), (100, 700));
+        refused(
+            taken(b"", &key, 900, &[&leaf, &tsa.root]),
+            "outside its authority's certificate's time",
+        );
+        refused(taken(b"", &key, 300, &[&leaf]), "not from the authority named");
+        refused(
+            taken(b"", &key, 300, &[&leaf, &Authority::new().root]),
+            "not from the authority named",
+        );
+        refused(taken(b"", &key, 300, &[&tsa.root]), "carries no certificate");
+        let (code, code_key, _) = made(
+            &tsa.issuer,
+            "code",
+            vec![ExtendedKeyUsagePurpose::CodeSigning],
+            (100, 700),
+        );
+        refused(taken(b"", &code_key, 300, &[&code, &tsa.root]), "not for timestamping");
+
+        // Two certificates of one key, the first over: the one that is good is found.
+        let mut again = CertificateParams::default();
+        again.distinguished_name.push(DnType::CommonName, "tsa leaf");
+        again.extended_key_usages = stamping();
+        again.not_before = rcgen::date_time_ymd(2026, 1, 1);
+        again.not_after = rcgen::date_time_ymd(2026, 1, 2);
+        let again = again.signed_by(&key, &tsa.issuer).unwrap().der().clone();
+        let both = [leaf.as_ref(), again.as_ref()].concat();
+        assert_eq!(taken(&both, &key, 5000, &[&tsa.root]), Ok((START + 5000) as i64));
+        assert_eq!(
+            taken(b"", &key, 5000, &[&leaf, &again, &tsa.root]),
+            Ok((START + 5000) as i64)
+        );
+
+        // A root of version 1 (it has no extensions to say what it is) is one still, as it was.
+        let root = X509V1_ROOT;
+        assert!(webpki::EndEntityCert::try_from(&CertificateDer::from(root)).is_err());
+        assert!(authority(&CertificateDer::from(root)));
+        let odd = CertificateDer::from(root);
+        refused(taken(&leaf, &key, 300, &[&odd]), "not from the authority named");
+
+        // An intermediate authority given alone ends a chain, as it did.
+        let middle = tsa.intermediate(2027);
+        let (leaf, key, _) = made(&middle.issuer, "below", stamping(), (100, 700));
+        assert_eq!(taken(&leaf, &key, 300, &[&middle.root]), Ok((START + 300) as i64));
     }
 
     /// One DER element: `tag`, its length, `body`.
@@ -2328,6 +2607,83 @@ pub(crate) mod tests {
     fn logged_v2_entry_in_the_rules_log_is_taken() {
         let (bundle, rule, _) = logged(1, TLOG_ORIGIN);
         assert_eq!(verified(&bundle, &rule), Ok(()));
+    }
+
+    /// (T-1371) An entry as a log of Rekor v2 writes it, of both its kinds: of this signature by this
+    /// certificate over this content it is taken, and with any one of them another's it is not.
+    #[test]
+    fn logged_v2_entries_of_version_two_are_held_to_all_they_say() {
+        let (bundle, rule, _) = logged(1, TLOG_ORIGIN);
+        let signed = super::bundle(bundle.to_string().as_bytes()).unwrap();
+        let by = |signature: &[u8], cert: &[u8]| {
+            serde_json::json!({ "content": STANDARD.encode(signature),
+                "verifier": { "keyDetails": "PKIX_ECDSA_P256_SHA_256", "x509Certificate": { "rawBytes": STANDARD.encode(cert) } } })
+        };
+        let ours = by(&signed.signature, &signed.cert);
+        let hash = |of: &[u8]| serde_json::json!({ "algorithm": "SHA2_256", "digest": STANDARD.encode(sha256(of)) });
+        let record = |data: Value, signature: Value| {
+            serde_json::json!({ "apiVersion": "0.0.2", "kind": "hashedrekord",
+                "spec": { "hashedRekordV002": { "data": data, "signature": signature } } })
+        };
+        let dsse = |payload: Value, signatures: Value| {
+            serde_json::json!({ "apiVersion": "0.0.2", "kind": "dsse",
+                "spec": { "dsseV002": { "payloadHash": payload, "signatures": signatures } } })
+        };
+        // The bundle with `body` as its entry, in the rule's log with a proof that holds.
+        let said = |body: &Value| {
+            let mut bundle = bundle.clone();
+            let body = body.to_string().into_bytes();
+            bundle["verificationMaterial"]["tlogEntries"][0]["canonicalizedBody"] = STANDARD.encode(&body).into();
+            let root = tree(&body, 3, 8).1;
+            checkpointed(&mut bundle, (3, 8), TLOG_ORIGIN, root, 1);
+            verified(&bundle, &rule)
+        };
+        let of = |algorithm: &str, bytes: &[u8]| {
+            let mut hash = hash(bytes);
+            hash["algorithm"] = algorithm.into();
+            hash
+        };
+        let key = serde_json::json!({ "content": STANDARD.encode(&signed.signature),
+            "verifier": { "publicKey": { "rawBytes": STANDARD.encode(&signed.cert) } } });
+        let (data, payload) = (&signed.signed[..], &signed.payload[..]);
+        assert_eq!(said(&record(hash(data), ours.clone())), Ok(()));
+        assert_eq!(said(&dsse(hash(payload), serde_json::json!([ours]))), Ok(()));
+        for bad in [
+            by(b"another", &signed.cert),
+            by(&signed.signature, b"another"),
+            key,
+            Value::Null,
+        ] {
+            for body in [
+                record(hash(data), bad.clone()),
+                dsse(hash(payload), serde_json::json!([bad])),
+            ] {
+                assert_eq!(
+                    said(&body),
+                    Err("its log entry is of another signature".into()),
+                    "{body}"
+                );
+            }
+        }
+        for body in [
+            record(hash(b"another"), ours.clone()),
+            record(of("SHA2_384", data), ours.clone()),
+            record(Value::Null, ours.clone()),
+            dsse(hash(b"another"), serde_json::json!([ours])),
+            dsse(of("SHA2_384", payload), serde_json::json!([ours])),
+            dsse(hash(payload), serde_json::json!([ours, ours])),
+            dsse(hash(payload), serde_json::json!([])),
+        ] {
+            assert_eq!(
+                said(&body),
+                Err("its log entry is of another signature".into()),
+                "{body}"
+            );
+        }
+        // (A kind or a version it does not know is said as that.)
+        let mut later = record(hash(data), ours);
+        later["apiVersion"] = "0.0.3".into();
+        assert!(said(&later).unwrap_err().contains("does not read (hashedrekord 0.0.3)"));
     }
 
     #[test]

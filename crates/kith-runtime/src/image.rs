@@ -3419,11 +3419,13 @@ mod tests {
             return true;
         }
         let hex: String = value.iter().map(|b| format!("{b:02x}")).collect();
-        std::process::Command::new("unshare")
-            .args(["-Ur", "setfattr", "-n", name, "-v"])
+        let mut set = std::process::Command::new("unshare");
+        set.args(["-Ur", "setfattr", "-n", name, "-v"])
             .arg(format!("0x{hex}"))
-            .arg(file)
-            .status()
+            .arg(file);
+        // (Awaited: another test's `reap_orphans` takes any other child.)
+        crate::spawn_awaited(|| set.spawn(), |child| Some(child.id()))
+            .and_then(|(mut child, _awaited)| child.wait())
             .is_ok_and(|status| status.success())
     }
 
@@ -4632,11 +4634,12 @@ mod tests {
         let (dir, _) = sandbox("index-lock-forked");
         let index = dir.join("index");
         let held = lock(&index).unwrap();
-        let mut child = std::process::Command::new("sleep")
+        let mut sleep = std::process::Command::new("sleep");
+        sleep
             .arg("30")
-            .stdin(std::process::Stdio::from(held.try_clone().unwrap()))
-            .spawn()
-            .unwrap();
+            .stdin(std::process::Stdio::from(held.try_clone().unwrap()));
+        let (mut child, _awaited) = crate::spawn_awaited(|| sleep.spawn(), |child| Some(child.id())).unwrap();
+        drop(sleep);
         drop(held);
         let again = File::open(index.join(".lock")).unwrap();
         let got = again.try_lock();
@@ -4660,11 +4663,12 @@ mod tests {
             } else {
                 held.lock().unwrap();
             }
-            let mut child = std::process::Command::new("sleep")
+            let mut sleep = std::process::Command::new("sleep");
+            sleep
                 .arg("30")
-                .stdin(std::process::Stdio::from(held.try_clone().unwrap()))
-                .spawn()
-                .unwrap();
+                .stdin(std::process::Stdio::from(held.try_clone().unwrap()));
+            let (mut child, _awaited) = crate::spawn_awaited(|| sleep.spawn(), |child| Some(child.id())).unwrap();
+            drop(sleep);
             drop(held);
             let again = store.images_lock().unwrap();
             let got = again.try_lock();

@@ -4,8 +4,11 @@
 //! KITH_E2E=1 cargo test -p kithd --test cluster
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod common;
@@ -61,6 +64,16 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
 fn free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
+}
+
+thread_local! {
+    /// The kithd that the nodes a test starts run from here on; none: the one just built.
+    static RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The nodes this test starts from here on run `kithd` (none: the one just built).
+fn run_from_here_on(kithd: Option<&Path>) {
+    RUNS.with(|runs| *runs.borrow_mut() = kithd.map(Path::to_path_buf));
 }
 
 struct Node {
@@ -140,8 +153,14 @@ impl Node {
 
     fn spawn_in(ns: Option<&str>, host: &str, dir: &Path, name: &str, port: u16, args: &[&str]) -> Child {
         let (kithd, args) = match args {
-            ["--kithd", other, rest @ ..] => (*other, rest),
-            _ => (env!("CARGO_BIN_EXE_kithd"), args),
+            ["--kithd", other, rest @ ..] => (PathBuf::from(*other), rest),
+            _ => {
+                let kithd = RUNS.with(|runs| runs.borrow().clone());
+                (
+                    kithd.unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_kithd"))),
+                    args,
+                )
+            }
         };
         let mut command = match ns {
             // (nsenter, not `ip netns exec`: that hides the cgroups kithd puts its units in.)
@@ -188,10 +207,15 @@ impl Node {
 
     /// Run `kith` against this node; returns (exit code, stdout, stderr).
     fn kith(&self, args: &[&str]) -> (i32, String, String) {
+        Node::kith_in(&self.dir, args)
+    }
+
+    /// The same, against the node whose folder is `dir`.
+    fn kith_in(dir: &Path, args: &[&str]) -> (i32, String, String) {
         let kith = Path::new(env!("CARGO_BIN_EXE_kithd")).with_file_name("kith");
         let out = Command::new(kith)
             .args(args)
-            .current_dir(&self.dir)
+            .current_dir(dir)
             // Relative: a Unix socket's path holds 107 bytes, and a test's under a worktree's
             // target (as a lane's landing check runs it) is longer.
             .env("KITH_SOCKET", "kithd.sock")
@@ -343,6 +367,502 @@ fn nodes_join_over_mutual_tls() {
     wait_for("beta to answer again", || beta.kith(&["get", "node"]).0 == 0);
     assert_eq!(beta.nodes(), both);
     assert!(beta.ok(&["get", "ConfigMap/shared"]).contains("shared"));
+}
+
+/// Stops `node` and starts it again, on the kithd the test runs now ([`run_from_here_on`]).
+fn start_again(node: &mut Node, name: &str) {
+    node.stop();
+    node.child = Node::spawn(&node.dir, name, node.port, &[]);
+    wait_for("it to answer again", || node.kith(&["get", "node"]).0 == 0);
+}
+
+/// [`wait_for`], for what a node looks for once a minute.
+fn wait_minutes(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + deadline_for(Duration::from_secs(200));
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A ConfigMap `name` written through `through` comes to every one of `nodes`.
+fn written_everywhere(name: &str, through: &Node, nodes: &[&Node]) {
+    let text =
+        format!("apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: {name} }}\nspec: {{ data: {{}} }}\n");
+    std::fs::write(through.dir.join("written.yaml"), text).unwrap();
+    // (It may have to wait for a leader. It is never lost over a certificate, T-0731.)
+    wait_for("a write to be taken", || {
+        let (code, out, err) = through.kith(&["apply", "-f", "written.yaml"]);
+        assert!(!format!("{out}{err}").contains("out of its time"), "{out}{err}");
+        code == 0
+    });
+    wait_for("the write to be everywhere", || {
+        nodes
+            .iter()
+            .all(|node| node.kith(&["get", &format!("ConfigMap/{name}")]).0 == 0)
+    });
+}
+
+/// Each of `nodes` answers every other what only nodes ask, and only of a node that is current where the
+/// certificate shown is out of its time or old.
+fn all_answer(nodes: &[&Node]) {
+    for asked in nodes {
+        for asks in nodes.iter().filter(|asks| asks.port != asked.port) {
+            wait_for("a node to answer another", || {
+                status_as_node(&asked.address(), &asks.dir.join("state/pki"), "GET", "/v1/node-metrics") == "200"
+            });
+        }
+    }
+}
+
+/// Writes one ConfigMap after another, through each of some nodes in turn, while a test stops and starts
+/// them: what was taken may not be lost.
+struct Writer {
+    stop: Arc<AtomicBool>,
+    /// The name of each that was taken, and when.
+    taken: Arc<Mutex<Vec<(String, Instant)>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    fn start(nodes: &[&Node]) -> Writer {
+        let (stop, taken) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+        let dirs: Vec<PathBuf> = nodes.iter().map(|node| node.dir.clone()).collect();
+        let (stopped, list) = (stop.clone(), taken.clone());
+        let thread = std::thread::spawn(move || {
+            for (n, dir) in dirs.iter().cycle().enumerate() {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let name = format!("written-{n}");
+                let text = format!(
+                    "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: {name} }}\nspec: {{ data: {{}} }}\n"
+                );
+                std::fs::write(dir.join("stream.yaml"), text).unwrap();
+                // (A node that is stopped, or has no leader for a moment, takes none: not counted.)
+                if Node::kith_in(dir, &["apply", "-f", "stream.yaml"]).0 == 0 {
+                    list.lock().unwrap().push((name, Instant::now()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        Writer {
+            stop,
+            taken,
+            thread: Some(thread),
+        }
+    }
+
+    /// Writes are taken now, `when`.
+    fn goes_on(&self, when: &str) {
+        let was = self.taken.lock().unwrap().len();
+        wait_for(&format!("writes to be taken {when}"), || {
+            self.taken.lock().unwrap().len() >= was + 3
+        });
+    }
+
+    /// No more writes: every one that was taken is on each of `nodes`, and there never was a minute without
+    /// one, whichever node was stopped (a leader is elected again, and a write that waits for one is taken).
+    fn all_on(mut self, nodes: &[&Node]) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+        let taken = std::mem::take(&mut *self.taken.lock().unwrap());
+        let longest = taken.windows(2).map(|two| two[1].1 - two[0].1).max().unwrap();
+        eprintln!(
+            "{} writes were taken, and never none for longer than {longest:?}",
+            taken.len()
+        );
+        assert!(
+            longest < deadline_for(Duration::from_secs(60)),
+            "no write was taken for {longest:?}"
+        );
+        for node in nodes {
+            wait_for("each write that was taken to be on every node", || {
+                let (code, listed, _) = node.kith(&["get", "configmap", "-o", "json"]);
+                let listed: serde_json::Value = serde_json::from_str(&listed).unwrap_or_default();
+                let listed = listed.as_array().cloned().unwrap_or_default();
+                let has: BTreeSet<&str> = listed.iter().filter_map(|it| it["metadata"]["name"].as_str()).collect();
+                code == 0 && taken.iter().all(|(name, _)| has.contains(name.as_str()))
+            });
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether one of `nodes` said that the store is in `format` from then on.
+fn moved_to(format: u32, nodes: &[&Node]) -> bool {
+    let said = format!("(format {format}: an older kithd does not read it)");
+    nodes.iter().any(|node| node.console().contains(&said))
+}
+
+/// Where a node keeps its store.
+fn store_of(node: &Node) -> PathBuf {
+    node.dir.join("state").join("raft")
+}
+
+/// All that the store of `node` (stopped) holds: each file with its bytes, and of the log, a redb database,
+/// each key of each table with its value. (Not the log's own bytes: to open the database is to write in it
+/// where its free pages are, and every kithd opens it to read which format it is.)
+fn held_by_store(node: &Node) -> BTreeMap<String, Vec<u8>> {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
+    let (mut held, mut tables) = (BTreeMap::new(), BTreeSet::new());
+    for file in std::fs::read_dir(store_of(node)).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name != "log.redb" {
+            held.insert(name, std::fs::read(path).unwrap());
+            continue;
+        }
+        // (Read only: what looks must not write either. It fails on a file that was not closed whole.)
+        let log = redb::ReadOnlyDatabase::open(&path).unwrap().begin_read().unwrap();
+        tables.extend(log.list_tables().unwrap().map(|table| table.name().to_string()));
+        for row in log
+            .open_table(TableDefinition::<u64, &[u8]>::new("log"))
+            .unwrap()
+            .iter()
+            .unwrap()
+        {
+            let (index, entry) = row.unwrap();
+            held.insert(format!("log {}", index.value()), entry.value().to_vec());
+        }
+        for row in log
+            .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap()
+            .iter()
+            .unwrap()
+        {
+            let (key, value) = row.unwrap();
+            held.insert(format!("meta {}", key.value()), value.value().to_vec());
+        }
+    }
+    assert!(
+        tables.iter().eq(["log", "meta"]),
+        "other tables than this knows: {tables:?}"
+    );
+    held
+}
+
+/// A short certificate for alpha, beta and gamma, as a kithd that knows them makes it.
+fn short_certificates(nodes: [&Node; 3]) {
+    for (node, name) in nodes.into_iter().zip(["alpha", "beta", "gamma"]) {
+        wait_minutes("a short certificate each", || {
+            let (_, said, _) = node.kith(&["node", "status"]);
+            said.contains(&format!("certificate of {name} ends in 14 days"))
+        });
+    }
+}
+
+/// (T-1413) A cluster of an older kithd, brought to this one node by node while writes go on: each serves
+/// and writes beside the others throughout. While one node is still on the older one, a node that was updated
+/// can go back to it. After the last, the store is in this kithd's format: the older one refuses it at once
+/// and changes nothing, and this one goes on from it with nothing lost. And (T-0731) nobody has a short
+/// certificate while one of them knows none.
+///
+/// ci/e2e.py builds the older one and names it (KITH_OLDER_KITHD, and in KITH_OLDER_FORMAT the last store
+/// format it reads).
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn an_older_kithd_stands_beside_newer_ones_through_an_upgrade_and_back() {
+    require_e2e();
+    let Some(older) = std::env::var_os("KITH_OLDER_KITHD").map(PathBuf::from) else {
+        return eprintln!("skipped: KITH_OLDER_KITHD names no kithd to stand beside this one");
+    };
+    let reads = std::env::var("KITH_OLDER_FORMAT").expect("KITH_OLDER_FORMAT: the last store format the older reads");
+    let reads: u32 = reads.parse().unwrap();
+    run_from_here_on(Some(&older));
+    let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("mixed");
+    written_everywhere("all-older", &beta, &[&alpha, &beta, &gamma]);
+    // Theirs are of ten years and begin in 1975: older by far than the sixteen days after which this kithd
+    // counts one as ended (as all are in a cluster that was there before it).
+    for node in [&alpha, &beta, &gamma] {
+        let mut read = Command::new("openssl");
+        read.args(["x509", "-noout", "-startdate", "-in"])
+            .arg(node.dir.join("state/pki/node.crt"));
+        let begins = String::from_utf8(read.output().unwrap().stdout).unwrap();
+        assert!(begins.contains("1975"), "{begins}");
+    }
+    // As in a cluster that has run for a while: the store as far on as the older kithd takes it.
+    wait_minutes("the older kithd's last store format", || {
+        moved_to(reads, &[&alpha, &beta, &gamma])
+    });
+    let said = |node: &Node| node.kith(&["node", "status"]).1;
+    let writer = Writer::start(&[&alpha, &beta, &gamma]);
+
+    run_from_here_on(None);
+    start_again(&mut beta, "beta");
+    writer.goes_on("beside one newer node");
+    // (Through an older one first: beta may lead, and be current again in a moment only.)
+    written_everywhere("one-newer", &alpha, &[&alpha, &beta, &gamma]);
+    written_everywhere("one-newer-too", &beta, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    // The node that makes the certificates away, a newer one and an older one left.
+    alpha.stop();
+    written_everywhere("no-issuer", &gamma, &[&beta, &gamma]);
+    written_everywhere("no-issuer-too", &beta, &[&beta, &gamma]);
+    all_answer(&[&beta, &gamma]);
+    start_again(&mut beta, "beta");
+    written_everywhere("no-issuer-again", &gamma, &[&beta, &gamma]);
+    all_answer(&[&beta, &gamma]);
+    run_from_here_on(Some(&older));
+    start_again(&mut alpha, "alpha");
+    run_from_here_on(None);
+    start_again(&mut gamma, "gamma");
+    writer.goes_on("beside two newer nodes");
+    written_everywhere("two-newer", &gamma, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    // alpha makes the certificates, and its kithd knows no short ones: ten years, and who it waits for.
+    let waits = "for ten years for now: node alpha runs a kithd that knows no short ones";
+    wait_for("beta to say whom the certificates wait for", || {
+        said(&beta).contains(waits)
+    });
+    assert!(!said(&beta).contains("beta ends in 14 days"), "{}", said(&beta));
+
+    // alpha is on the older one still: beta, which was updated, can go back to it, and come again.
+    run_from_here_on(Some(&older));
+    start_again(&mut beta, "beta");
+    writer.goes_on("with an updated node gone back");
+    written_everywhere("back-in-the-middle", &beta, &[&alpha, &beta, &gamma]);
+    written_everywhere("back-in-the-middle-too", &gamma, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    run_from_here_on(None);
+    start_again(&mut beta, "beta");
+    written_everywhere("two-newer-again", &beta, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    assert!(
+        reads == kith_store::FORMAT || !moved_to(reads + 1, &[&alpha, &beta, &gamma]),
+        "the store moved on while alpha could not read it"
+    );
+
+    start_again(&mut alpha, "alpha");
+    writer.goes_on("with every node updated");
+    written_everywhere("all-newer", &alpha, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    short_certificates([&alpha, &beta, &gamma]);
+    wait_minutes("this kithd's store format", || {
+        moved_to(kith_store::FORMAT, &[&alpha, &beta, &gamma])
+    });
+
+    if reads == kith_store::FORMAT {
+        eprintln!("skipped: the older kithd reads this one's store format, so there is no refusal to see");
+    } else {
+        refused_and_unchanged(&mut beta, &older, reads);
+        writer.goes_on("after the refusal");
+        written_everywhere("after-the-refusal", &beta, &[&alpha, &beta, &gamma]);
+        all_answer(&[&alpha, &beta, &gamma]);
+    }
+    writer.all_on(&[&alpha, &beta, &gamma]);
+    for node in [&mut alpha, &mut beta, &mut gamma] {
+        node.stop();
+    }
+}
+
+/// `beta`, its store in this kithd's format, is started on the `older` kithd, which reads formats up to
+/// `reads`: that one says so and nothing else, stops at once, and changes nothing the store holds. Then
+/// beta is started on this kithd again.
+fn refused_and_unchanged(beta: &mut Node, older: &Path, reads: u32) {
+    // (The last format is said by the leader. beta has it once it has what was written after.)
+    written_everywhere("last-format", beta, &[&*beta]);
+    beta.stop();
+    let (kept, console) = (held_by_store(beta), beta.console().len());
+    let format = kith_store::FORMAT.to_string();
+    assert_eq!(kept["meta format"], format.as_bytes());
+    assert!(kept.keys().any(|key| key.starts_with("log ")), "{:?}", kept.keys());
+    run_from_here_on(Some(older));
+    let started = Instant::now();
+    beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+    let mut ended = None;
+    while ended.is_none() && started.elapsed() < deadline_for(Duration::from_secs(5)) {
+        std::thread::sleep(Duration::from_millis(20));
+        ended = beta.child.try_wait().unwrap();
+    }
+    let last = beta.console()[console..].to_string();
+    assert!(
+        ended.is_some_and(|ended| !ended.success()),
+        "the older kithd did not stop at once on a store it cannot read: {ended:?}\n{last}"
+    );
+    let why = format!(
+        "kithd: {} is in format {format} and this kithd reads up to format {reads}: start the kithd that wrote it, or \
+         a newer one\n",
+        store_of(beta).join("log.redb").display()
+    );
+    assert_eq!(last, why);
+    let now = held_by_store(beta);
+    let changed: Vec<_> = kept
+        .keys()
+        .chain(now.keys())
+        .filter(|key| kept.get(*key) != now.get(*key))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the older kithd changed the store it refused: {changed:?}"
+    );
+    run_from_here_on(None);
+    beta.child = Node::spawn(&beta.dir, "beta", beta.port, &[]);
+    wait_for("beta to answer again", || beta.kith(&["get", "node"]).0 == 0);
+}
+
+/// (T-1413) After the last node of a cluster was updated, one goes back to a kithd that reads the same store
+/// format: it serves and writes beside the others, and no write is lost. And (T-0731) where that one knows no
+/// short certificates, they are made for ten years again. ci/e2e.py builds it, from the commit that brought
+/// this store format, and names it (KITH_SAME_FORMAT_KITHD).
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn a_kithd_of_the_same_store_format_can_be_gone_back_to_after_the_upgrade() {
+    require_e2e();
+    let Some(older) = std::env::var_os("KITH_SAME_FORMAT_KITHD").map(PathBuf::from) else {
+        return eprintln!("skipped: KITH_SAME_FORMAT_KITHD names no kithd to go back to");
+    };
+    run_from_here_on(Some(&older));
+    let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("same-format");
+    let said = |node: &Node| node.kith(&["node", "status"]).1;
+    let writer = Writer::start(&[&alpha, &beta, &gamma]);
+    run_from_here_on(None);
+    for (node, name) in [(&mut beta, "beta"), (&mut gamma, "gamma"), (&mut alpha, "alpha")] {
+        start_again(node, name);
+        writer.goes_on("through the upgrade");
+    }
+    written_everywhere("all-newer", &alpha, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    short_certificates([&alpha, &beta, &gamma]);
+    wait_minutes("this kithd's store format", || {
+        moved_to(kith_store::FORMAT, &[&alpha, &beta, &gamma])
+    });
+
+    // beta goes back.
+    run_from_here_on(Some(&older));
+    start_again(&mut beta, "beta");
+    writer.goes_on("with a node gone back");
+    written_everywhere("one-back", &beta, &[&alpha, &beta, &gamma]);
+    written_everywhere("one-back-too", &alpha, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    // (A kithd that knows short certificates has these words in it.)
+    let words = b"knows no short ones";
+    let knows = std::fs::read(&older)
+        .unwrap()
+        .windows(words.len())
+        .any(|at| at == words);
+    if !knows {
+        let waits = "for ten years for now: node beta runs a kithd that knows no short ones";
+        wait_for("alpha to say that it makes them for ten years again", || {
+            said(&alpha).contains(waits)
+        });
+    }
+    // And with gamma, which has a short one and is started again, all three still go on.
+    run_from_here_on(None);
+    start_again(&mut gamma, "gamma");
+    written_everywhere("at-the-end", &gamma, &[&alpha, &beta, &gamma]);
+    all_answer(&[&alpha, &beta, &gamma]);
+    writer.all_on(&[&alpha, &beta, &gamma]);
+    for node in [&mut alpha, &mut beta, &mut gamma] {
+        node.stop();
+    }
+}
+
+/// The node's certificate on its disk made again by the cluster's CA (alpha's), over since `days` ago.
+fn end_certificate(node: &Node, alpha: &Node, days: u64) {
+    let at = |days: u64| {
+        let asked = format!("{days} days ago");
+        let out = Command::new("date")
+            .args(["-u", "-d", &asked, "+%Y%m%d%H%M%SZ"])
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap().trim().to_string()
+    };
+    let (of, ca) = (node.dir.join("state/pki"), alpha.dir.join("state/pki"));
+    let made = Command::new("openssl")
+        .arg("x509")
+        .args(["-not_before", &at(days + 15), "-not_after", &at(days)])
+        .arg("-in")
+        .arg(of.join("node.crt"))
+        .arg("-CA")
+        .arg(ca.join("ca.crt"))
+        .arg("-CAkey")
+        .arg(ca.join("ca.key"))
+        .arg("-out")
+        .arg(of.join("ended.crt"))
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    std::fs::rename(of.join("ended.crt"), of.join("node.crt")).unwrap();
+}
+
+/// (T-0731) A cluster that was off for weeks, all its nodes' certificates over, and the one node that makes
+/// them gone: the two that are left elect a leader and take writes, and say what is wrong. When that node is
+/// back, its own as old, each has a new one within minutes.
+#[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
+#[test]
+fn a_cluster_off_past_its_certificates_goes_on_without_the_node_that_makes_them() {
+    require_e2e();
+    let (mut alpha, mut beta, mut gamma, ..) = three_with_admin("ended");
+    written_everywhere("before", &beta, &[&alpha, &beta, &gamma]);
+    for node in [&alpha, &beta, &gamma] {
+        wait_minutes("each to have what it shows people", || {
+            node.dir.join("state/pki/serve.crt").exists()
+        });
+    }
+    for node in [&mut alpha, &mut beta, &mut gamma] {
+        node.stop();
+    }
+    for node in [&beta, &gamma, &alpha] {
+        end_certificate(node, &alpha, 21);
+    }
+    let again = |node: &mut Node, name: &str| node.child = Node::spawn(&node.dir, name, node.port, &[]);
+    again(&mut beta, "beta");
+    again(&mut gamma, "gamma");
+    let said = |node: &Node| node.kith(&["node", "status"]);
+    wait_for("the two that are left to elect one", || {
+        let (beta, gamma) = (said(&beta).1, said(&gamma).1);
+        let leads = |name: &str| {
+            let line = format!("leader:    {name}\n");
+            [&beta, &gamma].iter().all(|said| said.contains(&line))
+        };
+        leads("beta") || leads("gamma")
+    });
+    written_everywhere("weeks-later", &beta, &[&beta, &gamma]);
+    written_everywhere("weeks-later-too", &gamma, &[&beta, &gamma]);
+    // Who knows the CA alone (kubectl, a browser, `kith --server`) is still shown a certificate that is good.
+    std::fs::copy(beta.dir.join("state/pki/ca.crt"), beta.dir.join("ca.pem")).unwrap();
+    let person = Command::new("curl")
+        .args(["-sS", "--max-time", "5", "--cacert"])
+        .arg(beta.dir.join("ca.pem"))
+        .args(["--resolve", &format!("kith:{}:127.0.0.1", beta.port)])
+        .arg(format!("https://kith:{}/v1/ca", beta.port))
+        .output()
+        .unwrap();
+    assert!(person.status.success(), "{}", String::from_utf8_lossy(&person.stderr));
+    // And the way in once that is over too: the key its Node names, held to without a date (the guide's words).
+    let print = beta.ok(&["get", "node/beta", "-o", "json"]);
+    let print: serde_json::Value = serde_json::from_str(&print).unwrap();
+    let print = print["status"]["certificate"].as_str().unwrap().to_string();
+    let get_in = |print: &str| {
+        let bytes: Vec<u8> = (0..print.len() / 2)
+            .map(|n| u8::from_str_radix(&print[2 * n..2 * n + 2], 16).unwrap())
+            .collect();
+        let pin = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+        let mut curl = Command::new("curl");
+        curl.args(["-sSk", "--max-time", "5", "--pinnedpubkey", &format!("sha256//{pin}")]);
+        curl.arg(format!("https://{}/v1/ca", beta.address()));
+        curl.output().unwrap().status.success()
+    };
+    assert!(get_in(&print), "the node is not known by its key");
+    assert!(!get_in(&"ab".repeat(32)), "any key is taken for the node's");
+    let (_, out, err) = said(&beta);
+    assert!(out.contains("certificate of beta ended 21 days ago"), "{out}");
+    assert!(err.contains("Who makes them: alpha."), "{err}");
+
+    again(&mut alpha, "alpha");
+    for (node, name) in [(&alpha, "alpha"), (&beta, "beta"), (&gamma, "gamma")] {
+        wait_minutes("a new certificate each", || {
+            said(node).1.contains(&format!("certificate of {name} ends in 14 days"))
+        });
+    }
+    written_everywhere("all-back", &alpha, &[&alpha, &beta, &gamma]);
+    let (_, _, err) = said(&beta);
+    assert!(!err.contains("is not made again"), "{err}");
 }
 
 /// A raw HTTPS request with the node certificate kept in `dir`; returns the status code.

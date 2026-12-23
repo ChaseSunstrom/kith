@@ -102,6 +102,7 @@ spec: { role: rolls-dev, subjects: [dev-roller] }
 <h3 id="testing-on-several-nodes">Testing on several nodes <a class="anchor" href="#testing-on-several-nodes" aria-label="Link to this section">#</a></h3>
 <p>A plain <code>cargo test</code> leaves the opt-in tests out, and GitHub's CI does not run them, so <code>python3 ci/e2e.py</code> is part of every full check before a merge. It names each test that could not run on your machine (<code>SKIPPED target: test: why</code>) and fails when one fails or when the README's first run was skipped. Before a release, run <code>python3 ci/e2e.py --release</code>: the upgrade tests must then run too. Each stands an older kithd beside today's, built once from its commit and kept in <code>~/.cache/kith/older</code>: the last release's by its tag (<code>--older REV</code> names another; while no release has a tag, <code>UNRELEASED</code> in the script does).</p>
 <pre><code class="language-sh">KITH_E2E=1 cargo test -q -p kithd --test cluster rig_   # 3 nodes: one behind a NAT, a partition, a heal
+python3 ci/e2e.py cluster                               # all of them, with the older kithds an upgrade is tested beside
 sh ci/vm.sh                                             # the host's kernel, booted with kithd as init
 sh ci/vm.sh --test init                                 # and: it serves, then restarts when told
 sh ci/vm.sh --test image                                # kith OS's image: UEFI, verity root, DHCP, state, tampering

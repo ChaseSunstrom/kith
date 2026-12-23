@@ -232,7 +232,8 @@ fn held(length: Option<&str>, most: usize) -> (u32, usize) {
 pub fn unsigned(node: &str) -> String {
     format!(
         "refused: an unsigned caller passed on by node {node}; this cluster requires a signed one \
-         (spec.signing: required), so update kith on {node}"
+         (spec.signing: required), so update kith on {node}. kubectl signs nothing: for what runs on another \
+         node, give it that node's address, or use kith"
     )
 }
 

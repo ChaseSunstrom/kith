@@ -360,6 +360,7 @@ release's by its tag (`--older REV` names another; while no release has a tag, `
 
 ```sh
 KITH_E2E=1 cargo test -q -p kithd --test cluster rig_   # 3 nodes: one behind a NAT, a partition, a heal
+python3 ci/e2e.py cluster                               # all of them, with the older kithds an upgrade is tested beside
 sh ci/vm.sh                                             # the host's kernel, booted with kithd as init
 sh ci/vm.sh --test init                                 # and: it serves, then restarts when told
 sh ci/vm.sh --test image                                # kith OS's image: UEFI, verity root, DHCP, state, tampering

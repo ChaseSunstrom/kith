@@ -772,11 +772,32 @@ mod tests {
 
     #[tokio::test]
     async fn comparison_capacity_on_the_tls_listener_expires_after_a_stalled_write() {
+        stalled("reply-tls", false).await;
+    }
+
+    /// (T-0731) A voter whose certificate is out of its time compares as well, and is given no longer.
+    #[tokio::test]
+    async fn late_a_voters_comparison_expires_after_a_stalled_write_too() {
+        stalled("reply-late", true).await;
+    }
+
+    /// The voter `b` reads nothing of the comparison it asked for; its certificate is three weeks old if `late`.
+    async fn stalled(tag: &str, late: bool) {
         use axum::http::StatusCode;
         use std::time::Duration;
 
         let ca = pki::Ca::create().unwrap();
-        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let (a, mut b) = (node(&ca, "a"), node(&ca, "b"));
+        if late {
+            let der = <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::from_pem_slice(
+                b.cert.as_bytes(),
+            );
+            let Some(pki::Subject::Node(name, key, born)) = pki::subject_of(&der.unwrap()) else {
+                panic!("a node's certificate");
+            };
+            let made = kith_api::store::now() - 21 * 24 * 3600;
+            b.cert = ca.renew_node(&name, born, &key, made, pki::FIRST_LIFE).unwrap();
+        }
         let tcp = tokio::net::TcpSocket::new_v4().unwrap();
         tcp.set_send_buffer_size(32 << 10).unwrap();
         tcp.bind((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
@@ -784,7 +805,7 @@ mod tests {
         let listener = cluster::listen(tcp.listen(8).unwrap(), pki::server_config(&a).unwrap()).unwrap();
         let server = at("a", &address, Some(pki::print_of(&a.cert).unwrap()));
         let member = at("b", "", Some(pki::print_of(&b.cert).unwrap()));
-        let shared = shared_with("reply-tls", a, &[member]).await;
+        let shared = shared_with(tag, a, &[member]).await;
         // A real comparison larger than the listener and client buffers.
         let cut = {
             let mut state = shared.store.lock().unwrap();

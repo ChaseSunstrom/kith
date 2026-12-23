@@ -5632,6 +5632,74 @@ spec: {role: writer, subjects: [carol]}
             .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
     }
 
+    /// (T-1510) `kubectl logs` of a pod another node runs: read there while signing is open. kubectl signs
+    /// nothing, so where a signature is required the other node takes no one's word for who asks, and the
+    /// answer says so and what to do instead; asked itself, that node answers.
+    #[tokio::test]
+    async fn a_log_of_another_nodes_pod_is_read_there_or_refused_in_words_where_signing_is_required() {
+        let nodes = crate::lagging::three("kube-there").await;
+        crate::lagging::led(&nodes).await;
+        let (here, there) = (&nodes[0].shared, &nodes[1].shared);
+        let apply = |shared: &Arc<crate::Shared>, text: &str| {
+            for resource in kith_api::Resource::from_source(text).unwrap() {
+                shared.store.lock().unwrap().store.apply(resource.unwrap()).unwrap();
+            }
+        };
+        for shared in [here, there] {
+            apply(
+                shared,
+                "apiVersion: kith.dev/v1\nkind: Role\nmetadata: {name: reader}\nspec:\n  rules:\n    - {kinds: ['*'], verbs: [get, list]}\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: {name: alice-reader}\nspec: {role: reader, subjects: [alice]}\n---\napiVersion: kith.dev/v1\nkind: Identity\nmetadata: {name: alice}\nspec: {}\n",
+            );
+        }
+        two_replicas_of_x(here).await;
+        crate::lagging::comes(&nodes[1], "Workload/default/x", true).await;
+        for shared in [here, there] {
+            let mut state = shared.store.lock().unwrap();
+            let mut status = state
+                .store
+                .get("Workload/default/x")
+                .unwrap()
+                .status
+                .clone()
+                .unwrap_or(json!({}));
+            status["containers"] =
+                json!([{ "name": "main", "replica": 0, "state": "running", "ready": true, "restarts": 0 }]);
+            status["nodes"] = json!({ "0": there.members.me() });
+            state.store.set_status("Workload/default/x", Some(status)).unwrap();
+        }
+        std::fs::create_dir_all(&there.logs).unwrap();
+        std::fs::write(there.logs.join("w_default_x_0_main.out"), "one\n").unwrap();
+        let ask = async |shared: &Arc<crate::Shared>, rest: &str| {
+            let mut request = axum::http::Request::builder().method("GET").body(()).unwrap();
+            request.extensions_mut().insert(Caller::Identity("alice".into()));
+            let (parts, ()) = request.into_parts();
+            let answer = serve(shared.clone(), parts, "", rest, Asked::new(), b"").await;
+            let answer = answer.map_err(|no| (no.code, no.why))?;
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            Ok::<_, (StatusCode, String)>(String::from_utf8(body.to_vec()).unwrap())
+        };
+        let log = "namespaces/default/pods/x-0/log";
+        assert_eq!(ask(here, log).await, Ok("one\n".into()));
+
+        let policy = format!(
+            "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{name: home}}\nspec: {{adminKey: {}, signing: required}}\n",
+            "ab".repeat(32)
+        );
+        for shared in [here, there] {
+            apply(shared, &policy);
+        }
+        let (code, why) = ask(here, log).await.unwrap_err();
+        assert_eq!(code, StatusCode::FORBIDDEN, "{why}");
+        for said in [there.members.me(), "spec.signing: required", "kubectl"] {
+            assert!(why.contains(said), "no `{said}`: {why}");
+        }
+        assert_eq!(ask(there, log).await, Ok("one\n".into()), "the node that runs it");
+        assert!(
+            ask(here, "namespaces/default/pods/x-0").await.is_ok(),
+            "what the store has is read anywhere"
+        );
+    }
+
     /// A followed `kubectl logs` goes on reading while the Identity's certificate stands.
     #[tokio::test]
     async fn a_followed_log_goes_on_while_its_identity_stands() {

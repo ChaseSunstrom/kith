@@ -341,6 +341,23 @@ KITH_OS_VERSION=1.0.1 sh os/build.sh   # also writes target/os/kith-os.update (3
 sh ci/vm.sh --test update              # a node updates itself in QEMU, and goes back when it must
 ```
 
+**On a cluster, the last node you update is where the way back ends.**
+
+1. Back up first. On a host with a service manager, stop kithd on one voter at a time, copy its whole
+   `raft/` directory, start it and wait until it has caught up: only these copies lead back later
+   ([how](#what-an-update-keeps-the-format-of-the-store)). On Kith OS, take a
+   [copy of each running voter](#back-up-a-running-voter). You can check that copy, but no release
+   restores it to a node yet, and a node on an older build may not offer it at all.
+2. Update one node at a time. Check the first two before you start the third: each answers, its
+   peers see its new version, and its workloads run.
+3. While one node that keeps the store still runs the old version, the store stays in a format
+   that version reads, so an updated node can go back. On Kith OS, release the older system again
+   under a newer version ([the floor](#rolling-a-release-through-the-cluster) refuses it under its old one).
+4. Once the last node is updated, the store moves to the new format, within about half a minute. The
+   old kithd then refuses to start on it, changes nothing it holds, and says so (`… is in format 10 and this
+   kithd reads up to format 4: start the kithd that wrote it, or a newer one`). From then on only the
+   stopped `raft/` copies of a majority of the voters lead back. On Kith OS there is no way back.
+
 A node runs from one slot (`root-a` or `root-b`); an update is written into the other:
 
 1. kithd checks each piece against the SHA-256 in the update's header as it writes it: the root,
@@ -674,7 +691,8 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   number, adds a fixture and keeps the old ones. A field added to a kind gets a row in
   `kith_store::fields::NEW` with the format it comes with: it is refused until that format's mark.
   A test compares the kinds with `crates/kith-store/fixtures/fields-10.txt`, the fields of format 10.
-- A kithd refuses a newer format and leaves the files as they were. Going back to an older
+- A kithd refuses a newer format and changes nothing the store holds (the bytes of `log.redb`
+  itself do change: the database writes its own bookkeeping when it is opened and closed). Going back to an older
   release is sure only while the state is in a format that release reads.
 - Every `kith_store::Command` is mapped, with no wildcard, to the format that brought it (the
   test `every_command_has_a_format`): adding, renaming or removing one does not compile until it
@@ -1088,7 +1106,8 @@ installs kith OS on its disk and joins the node's cluster. The network's DHCP ne
 sh os/build.sh                         # also writes kith-netboot.efi
 kith node netboot --image target/os/kith-netboot.efi --mac 52:54:00:12:34:56 --mac 52:54:00:12:34:57
 kith node netboot --image target/os/kith-netboot.efi --card enp3s0 --mac 52:54:00:12:34:56   # only on that card
-kith node netboot                      # is it on, and which machines have the installer
+kith node netboot                      # is it on, which machines have the installer, and which wait to join
+kith node netboot --approve 52:54:00:12:34:56=7KQM-X4PD   # the code the installed machine shows on its console
 kith node netboot --off
 sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a file
 ```
@@ -1096,7 +1115,14 @@ sh ci/vm.sh --test netboot             # the same, in QEMU, on a disk that is a 
 Then set each machine to start from the network (PXE, or UEFI HTTP boot, IPv4) once, or first in its boot order: a
 machine that has the installer is not answered again and goes on to its disk. **Everything on
 that disk is lost**, and nobody is asked at the machine: name only cards of machines you mean to
-erase. `--disk only` (the default) installs on a machine's one disk and refuses a machine with
+erase.
+
+Once installed, the machine shows a code on its console and waits, for an hour or a little more. Say the code
+with `--approve`, and it joins; `kith node netboot` says whether the code you said is the one it shows. The boot file crosses the network in the clear, with the token to join: anybody on
+that network can read it, but not the code, which only the machine shows. A machine nobody stands at, with no
+screen or serial line, is installed with `--unattended`: it joins by itself, and so can whoever read its token
+first. The boot file has to hold a kithd as new as the node's; an older one shows no code.
+`--disk only` (the default) installs on a machine's one disk and refuses a machine with
 several. Use `--disk nvme0n1` to name the disk.
 
 Netboot turns itself off after `--minutes` (30 by default, at most 30: a join token lasts an
@@ -1139,8 +1165,8 @@ its place, and a machine holds two.
 A piece of a download not taken within 10 seconds of the one before ends it, and no download runs past an hour.
 A TFTP request for a machine's file from another address does not end the transfer in progress.
 Anyone on that network segment who claims a named card's address while netboot is on gets that
-token (it lets one node join, for an hour), and can answer network boots faster than the node:
-use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
+token (it lets nobody join without the machine's code, but with `--unattended` it lets one node join, for an
+hour), and can answer network boots faster than the node: use it on a network you trust, for as short as it takes. Machines must start by UEFI on x86-64
 and have 1 GB of memory. HTTPS boot, and HTTP boot over IPv6, are not answered.
 
 ### Installing on a rented machine

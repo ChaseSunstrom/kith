@@ -121,6 +121,19 @@
             # goes on to its disk, and joins the node's cluster with the token it was given.
             beta beta
             hears beta 'kithd: init: kith-000902 is up'
+            # The boot file crossed the network in the clear, with its token: the machine shows a code on its
+            # console, and joins once that is said to the node, not before and by no other.
+            hears beta 'kithd: the code of this machine is '
+            code=$(console_lines "$work/beta.log" | grep -ao 'the code of this machine is [0-9A-Z-]*') || fail "the machine shows no code"
+            code=${code##* }
+            [ "${#code}" = 9 ] || fail "what the machine shows is no code: $code"
+            ! grep -aqF "$code" "$work/alpha.log" || fail "the node said the machine's code"
+            api GET /v1/netboot | grep -q '"approved": *false' || fail "the node does not say whom it waits for: $(api GET /v1/netboot)"
+            ! api GET /v1/netboot | grep -qF "$code" || fail "the node tells the machine's code to who asks"
+            api POST "/v1/netboot?mac=$mac&code=22222222" | grep -q '"approved": *true' || fail "a code could not be said"
+            sleep 8
+            ! api GET /v1/resources/Node/kith-000902 -f >/dev/null || fail "the machine joined by another's code"
+            api POST "/v1/netboot?mac=$mac&code=$code" | grep -q '"approved": *true' || fail "the machine's code could not be said"
             tries=0
             until api GET /v1/resources/Node/kith-000902 -f >/dev/null; do
                 tries=$((tries + 1))

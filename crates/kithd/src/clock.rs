@@ -482,6 +482,12 @@ async fn heard(shared: &Shared) -> Heard {
     }
 }
 
+/// How far this node's clock is from what the leader says (for a worker, the node it has its view from).
+#[cfg(test)]
+pub(crate) async fn leader_says(shared: &Shared) -> Result<i64, String> {
+    heard(shared).await.leader.map(|said| said.sample.offset_us)
+}
+
 /// Whether an answer of `/v1/clock` says `mark` of its clock (`kith-clock: server`, `kith-clock: first`).
 fn marked(headers: &axum::http::HeaderMap, mark: &str) -> bool {
     headers.get(VOUCH).is_some_and(|said| said == mark)

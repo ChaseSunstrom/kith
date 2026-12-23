@@ -299,12 +299,13 @@ spec:
   (a time from a timestamp authority, no promise) is refused unless the identity also gives
   `tsa: [ "-----BEGIN CERTIFICATE-----\n…" ]`, the authority's root (1 to 4), whose RFC 3161
   timestamp then times it; with `tsa`, every signature of that identity needs the timestamp.
+  Give the authority's own certificate beside its root: some timestamps do not carry it.
   A rule may also give `tlog: { key: "-----BEGIN PUBLIC KEY-----\n…", origin: "rekor.example/v2", name: "rekor.example" }`:
   the log's Ed25519 key, the first line of its checkpoints, and the name a checkpoint's signature
   is by. Then a Rekor v2 entry is taken only if its inclusion proof reaches the root of a
   checkpoint that key signed for that origin, and the entry it proves is this signature; another
   key, origin or root is refused, naming which. The entry must be a `dsse` or a `hashedrekord` of
-  apiVersion 0.0.1, the kinds kith reads: another kind is refused, naming it. An identity with no
+  apiVersion 0.0.1 or 0.0.2, the kinds kith reads: another kind is refused, naming it. An identity with no
   `tlog` takes its entries as before.
   What this proves and what it
   does not: [SECURITY.md](../../SECURITY.md#what-is-not-defended) and
