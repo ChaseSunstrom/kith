@@ -1442,6 +1442,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             no_runtime: opened.runtime.as_ref().err().cloned(),
             modules: modules::status(),
             trial: os::on_trial(),
+            system: update::system(),
             lock: opened.sealed.as_ref().map(|((record, _), _)| record.id()),
         };
         split::start(split::Start {
