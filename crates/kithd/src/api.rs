@@ -1545,7 +1545,7 @@ async fn output_there(
             None => crate::access_sign::pass_on(client.get(url)).header(crate::access::FOR, caller.to_string()),
         };
         let asked = call.timeout(std::time::Duration::from_secs(10)).send().await;
-        let answer = passed_on_answer(asked, &format!("{key} replica {}", options.replica), &node)?;
+        let answer = passed_on_answer(asked, &format!("{key} replica {}", options.replica), &node).await?;
         return answer.json().await.map(Json).map_err(failed);
     }
     // `more` is read before the file: when it says the unit is done, the file is complete.
@@ -1681,14 +1681,14 @@ pub(crate) async fn restart_replica(
         let e = crate::cluster::why(&e);
         ApiError::Store(Error::Io(format!("asking node {node} to restart the replica: {e}")))
     };
-    let answer = passed_on_answer(asked, &format!("{key} replica {replica}"), &node)?;
+    let answer = passed_on_answer(asked, &format!("{key} replica {replica}"), &node).await?;
     answer.json().await.map(Json).map_err(failed)
 }
 
 /// What a node says to a request passed on to it: its answer, or its refusal. A 404 is the
-/// other node's word that the thing is not there (`what`), and stays a not found here; any other
-/// refusal, or no answer, is an I/O error that names the node.
-fn passed_on_answer(
+/// other node's word that the thing is not there (`what`), and stays a not found here; a 403 is a refusal
+/// here too, in that node's words; any other refusal, or no answer, is an I/O error that names the node.
+async fn passed_on_answer(
     asked: Result<reqwest::Response, reqwest::Error>,
     what: &str,
     node: &str,
@@ -1696,6 +1696,12 @@ fn passed_on_answer(
     match asked {
         Ok(answer) if answer.status() == reqwest::StatusCode::NOT_FOUND => {
             Err(ApiError::Store(Error::NotFound(what.to_string())))
+        }
+        Ok(answer) if answer.status() == reqwest::StatusCode::FORBIDDEN => {
+            let said: serde_json::Value = answer.json().await.unwrap_or_default();
+            let why = said["error"].as_str().unwrap_or("it refused without saying why");
+            // (`kith` knows by these words that the other node refused, and signs for it: its `refused_there`.)
+            Err(ApiError::Refused(format!("asking node {node}: 403 Forbidden: {why}")))
         }
         asked => asked.and_then(reqwest::Response::error_for_status).map_err(|e| {
             let e = crate::cluster::why(&e);
@@ -3692,8 +3698,8 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
 
     /// What a node's answer to a passed-on request is here: a 404 is the other node's word that the
     /// thing is not there, so not found; another refusal, or none, is an I/O error; an answer is kept.
-    #[test]
-    fn a_passed_on_404_is_not_found_and_other_refusals_are_io_errors() {
+    #[tokio::test]
+    async fn a_passed_on_404_is_not_found_a_403_a_refusal_and_others_are_io_errors() {
         let answer = |status: u16| {
             let response = axum::http::Response::builder()
                 .status(status)
@@ -3702,9 +3708,10 @@ spec: {replicas: 1, template: {containers: [{name: c, image: i}]}}
             Ok::<_, reqwest::Error>(reqwest::Response::from(response))
         };
         let asked = |status: u16| passed_on_answer(answer(status), "Workload/default/web replica 0", "b");
-        assert!(matches!(asked(404), Err(ApiError::Store(Error::NotFound(_)))));
-        assert!(matches!(asked(500), Err(ApiError::Store(Error::Io(_)))));
-        assert!(asked(200).is_ok());
+        assert!(matches!(asked(404).await, Err(ApiError::Store(Error::NotFound(_)))));
+        assert!(matches!(asked(403).await, Err(ApiError::Refused(why)) if why.contains("node b")));
+        assert!(matches!(asked(500).await, Err(ApiError::Store(Error::Io(_)))));
+        assert!(asked(200).await.is_ok());
     }
 
     #[test]

@@ -1223,7 +1223,11 @@ spec: {{adminKey: '{}', signing: required}}
         };
         let (status, said) = ask(&alice, None).await;
         assert!(
-            status == 500 && said["error"].as_str().unwrap().contains("asking node b"),
+            status == 403
+                && said["error"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("asking node b: 403 Forbidden: refused: an unsigned caller"),
             "{said}"
         );
         let here = kith_api::logs_there(logs);
