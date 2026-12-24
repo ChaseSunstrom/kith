@@ -378,7 +378,7 @@ for r in found:
             # it from the serving part; what it could not do of that is in the Node's status.
             again '--mesh --split --people' people
             cat >"$work/apply.json" <<EOF
-[{"apiVersion":"kith.dev/v1","kind":"AccessLevel","metadata":{"name":"guest"},"spec":{"services":["*"],"api":true,"internet":true}},
+[{"apiVersion":"kith.dev/v1","kind":"AccessLevel","metadata":{"name":"guest"},"spec":{"services":["*"],"api":true,"internet":true,"dns":"10.0.2.3"}},
  {"apiVersion":"kith.dev/v1","kind":"RemotePeer","metadata":{"name":"phone"},"spec":{"node":"n1","level":"guest","publicKey":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc="}}]
 EOF
             any POST /v1/apply "$work/apply.json" >/dev/null || fail "a person's device was not applied"
