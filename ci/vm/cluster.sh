@@ -371,6 +371,9 @@
                 pods) truncate -s 512M "$1" ;;
                 share*) truncate -s +64M "$1" ;;
             esac
+            # (Two processes: an update is kept whole on the state partition until it is written, and is as large
+            # as the 32 MiB the image gives that.)
+            [ -z "${KITH_NODE_SPLIT:-}" ] || truncate -s +128M "$1"
         }
       fi
       if vm_test_in "$test" \
