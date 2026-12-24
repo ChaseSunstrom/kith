@@ -14,6 +14,10 @@ pub fn copy(n: usize) -> Command {
 
 /// [`copy`] as the admin asks for it, the only way it is taken.
 fn asked(n: usize) -> Command {
+    by_admin(n, copy(n))
+}
+
+fn by_admin(n: usize, command: Command) -> Command {
     Command::Signed {
         proposed_at: Some(1_800_000_000),
         header: format!(
@@ -23,7 +27,7 @@ fn asked(n: usize) -> Command {
         method: "POST".into(),
         path: "/v1/ca/backup/birch".into(),
         body: String::new(),
-        command: Box::new(copy(n)),
+        command: Box::new(command),
     }
 }
 
@@ -269,4 +273,81 @@ fn a_snapshot_proves_each_copy_that_the_node_has_no_record_of() {
             assert_eq!(kept["authority"]["copies"].as_object().unwrap().len(), 3);
         }
     });
+}
+
+/// A node that went away before a mark comes back in the older format, and what is replayed on its own store needs
+/// the newer one: a copy of the CA's key, and a KindDefinition with a field of format 11, written or gone back to.
+#[test]
+fn a_node_that_missed_the_mark_takes_the_snapshot_that_needs_it() {
+    use openraft::RaftSnapshotBuilder;
+    let game = |more: serde_json::Value| {
+        let mut spec = serde_json::json!({ "group": "g.example.com", "version": "v1", "kind": "Game", "schema": { "type": "object" } });
+        spec.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let kind = serde_json::json!({ "apiVersion": "kith.dev/v1", "kind": "KindDefinition", "metadata": { "name": "game" }, "spec": spec });
+        let resources = vec![serde_json::from_value(kind).unwrap()];
+        Command::Apply { resources, at: 5 }
+    };
+    let new = || game(serde_json::json!({ "statusSchema": { "type": "object" } }));
+    let back = Command::Rollback {
+        key: "KindDefinition/game".into(),
+        to: 1,
+        at: 6,
+    };
+    let logs = [
+        ("a copy", vec![asked(1)]),
+        ("a field", vec![by_admin(1, new())]),
+        (
+            "a field gone back to",
+            vec![
+                by_admin(1, new()),
+                by_admin(2, game(serde_json::json!({}))),
+                by_admin(3, back),
+            ],
+        ),
+    ];
+    block(async {
+        for from in crate::WITNESSED..crate::FORMAT {
+            for (what, log) in &logs {
+                let (one, two) = (Scratch::new(), Scratch::new());
+                let mut store = Store::default();
+                crate::advance(&mut store, from).unwrap();
+                let resources = vec![super::required_cluster()];
+                run(&mut store, Command::Apply { resources, at: 1 }).unwrap();
+                assert_eq!(crate::format_of(&store), from);
+                let entries = std::iter::once(Command::MarkFields).chain(log.iter().cloned());
+                let mut leader = led(&one, store.clone(), 0, entries.collect()).await;
+                let mut behind = led(&two, store, 0, vec![]).await;
+                let saved = leader.build_snapshot().await.unwrap();
+                offered(&mut behind, &saved, |_| {})
+                    .await
+                    .unwrap_or_else(|why| panic!("{what}, from format {from}: {why}"));
+                // It is moved on only as far as the snapshot's own store says it is.
+                let said = offered(&mut behind, &saved, |sent| {
+                    assert_eq!(
+                        sent["store"].as_object_mut().unwrap().remove("fields"),
+                        Some(true.into())
+                    );
+                });
+                assert!(said.await.is_err(), "{what}, from format {from}");
+            }
+        }
+    });
+}
+
+/// A format after 11 needs its mark in [`crate::advance`].
+#[test]
+fn a_store_is_moved_on_to_each_format_by_its_mark() {
+    for to in crate::WITNESSED..=crate::FORMAT {
+        for from in [None, Some(crate::WITNESSED)] {
+            let mut store = Store::default();
+            if let Some(from) = from {
+                crate::advance(&mut store, from).unwrap();
+            }
+            crate::advance(&mut store, to).unwrap();
+            assert_eq!(crate::format_of(&store), to);
+        }
+    }
+    let mut store = marked();
+    crate::advance(&mut store, crate::WITNESSED).unwrap();
+    assert_eq!(crate::format_of(&store), crate::FORMAT);
 }

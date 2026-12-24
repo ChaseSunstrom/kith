@@ -3303,19 +3303,23 @@ mod tests {
         let other = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
         let taken: kith_store::Check = Arc::new(|_, _, _| Ok(()));
         let verify = verifier(Some(CLUSTER.into()), None);
-        let mut required = required_store();
-        kith_store::run(&mut required, Command::MarkFields).unwrap();
-        let machine = |name: &str, check: &kith_store::Check| {
+        let marked = |mark| {
+            let mut store = required_store();
+            kith_store::run(&mut store, mark).unwrap();
+            store
+        };
+        let machine = |name: &str, check: &kith_store::Check, store: Store| {
             let dir = crate::scratch::Scratch::new(name);
             let machine = kith_store::Machine::open(&dir, Arc::new(|_| {}), check.clone()).unwrap();
-            machine.state.lock().unwrap().store = required.clone();
+            machine.state.lock().unwrap().store = store;
             (dir, machine)
         };
         let good = ca_entry(&admin(), ask, 1, None);
         let forged = ca_entry(&other, ask, 2, None);
         for (second, holds) in [(ca_entry(&admin(), ask, 3, None), true), (forged, false)] {
-            let (_a, mut leader) = machine("kith-ca-copy-leader", &taken);
-            let (_b, behind) = machine("kith-ca-copy-behind", &verify);
+            let (_a, mut leader) = machine("kith-ca-copy-leader", &taken, marked(Command::MarkFields));
+            let (_b, behind) = machine("kith-ca-copy-behind", &verify, marked(Command::MarkFields));
+            let (_c, older) = machine("kith-ca-copy-older", &verify, marked(Command::MarkDrain));
             let entries = [good.clone(), second].into_iter().zip(1..).map(|(command, at)| Entry {
                 log_id: LogId::new(CommittedLeaderId::new(1, 1), at),
                 payload: EntryPayload::Normal(command),
@@ -3324,8 +3328,11 @@ mod tests {
                 reply.unwrap();
             }
             let snapshot = leader.build_snapshot().await.unwrap();
-            let said = behind.state.lock().unwrap().check_snapshot(&snapshot, &verify);
-            assert_eq!(said.is_ok(), holds, "{said:?}");
+            // (One node was there for the mark of format 11, and one missed it.)
+            for node in [behind, older] {
+                let said = node.state.lock().unwrap().check_snapshot(&snapshot, &verify);
+                assert_eq!(said.is_ok(), holds, "{said:?}");
+            }
         }
     }
 

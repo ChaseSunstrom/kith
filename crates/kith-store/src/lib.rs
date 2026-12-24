@@ -283,7 +283,8 @@ pub enum Command {
     MarkFields,
     /// The node `node` gives a sealed copy of the CA's key to whoever holds the key `recipient` is the print of,
     /// on the word of the admin's key `signer`: put in the log before a byte of it leaves, and only as a
-    /// signed entry. `digest` is the node's word alone. Format 11.
+    /// signed entry. `digest` is the node's word alone. Format 11, which the fields and the kept files have too:
+    /// no build of format 11 without this command ran on a store that is kept.
     CaCopy {
         node: String,
         recipient: String,
@@ -417,6 +418,37 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkDrain => SIGNED_DRAIN,
         Command::MarkFields | Command::CaCopy { .. } => FIELDS,
     }
+}
+
+/// The format `store` was in at the least when the log ran `command` on it: the one the command came in at, or a
+/// field of what it writes.
+pub(crate) fn needs(store: &Store, command: &Command) -> u32 {
+    let written = match inner(command) {
+        Command::Rollback { key, to, .. } => {
+            let mut was = store.history(key).unwrap_or_default().iter();
+            let was = was.find(|was| was.resource.metadata.revision == Some(*to));
+            was.map_or(0, |was| fields::newest(std::slice::from_ref(&was.resource)))
+        }
+        _ => fields::newest(command.applied()),
+    };
+    came_in(command).max(written)
+}
+
+/// Move `store` on to the format `to`, one of those from [`WITNESSED`] on, by its mark. Nothing where it is there.
+pub(crate) fn advance(store: &mut Store, to: u32) -> Result<(), Error> {
+    let marks = [
+        Command::MarkWitnessed,
+        Command::MarkHooks,
+        Command::MarkRegistration,
+        Command::MarkDrain,
+        Command::MarkFields,
+    ];
+    if format_of(store) < to
+        && let Some(mark) = marks.into_iter().find(|mark| came_in(mark) >= to)
+    {
+        run(store, mark)?;
+    }
+    Ok(())
 }
 
 /// What a command that worked gives back.

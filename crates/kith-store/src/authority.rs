@@ -259,6 +259,12 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         // This is the same hook that verifies signatures, the request body and signer
         // rights on ordinary entries. No key or replay book from the snapshot is used.
         let store = expected.to_mut();
+        // No snapshot says where in the log the marks of its formats are, but each was before the first entry that
+        // needs it, and that of format 7 before the first request kept. A node that was away for a mark starts from
+        // an older format, and would refuse what the log took: so it is moved on as far as this request needs, and
+        // never past the snapshot's own store.
+        let needs = crate::WITNESSED.max(crate::needs(store, request));
+        crate::advance(store, needs.min(crate::format_of(&next.store))).map_err(|e| e.to_string())?;
         (check)(store, request, *leader).map_err(|e| format!("snapshot access at {index}: {e}"))?;
         store.entry(index);
         // The earlier create may have aged out. Run the verified envelope

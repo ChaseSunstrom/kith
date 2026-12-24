@@ -50,6 +50,15 @@ pub fn known(store: &Store, resources: &[Resource]) -> Result<(), String> {
     held(NEW, crate::format_of(store), resources)
 }
 
+/// The newest format that a field of `resources` came with; 0 where none has one of [`NEW`].
+pub(crate) fn newest(resources: &[Resource]) -> u32 {
+    let has = |field: &&Field| {
+        let is = |resource: &Resource| field.kinds.contains(&resource.kind.as_str()) && there(&resource.spec, field.at);
+        resources.iter().any(is)
+    };
+    NEW.iter().filter(has).map(|field| field.format).max().unwrap_or(0)
+}
+
 /// Is no mapping of `resources` written as a list, where nobody sees which fields it has? Asked before
 /// the log alone, and without the store: this reads the resource whole.
 pub fn by_name(resources: &[Resource]) -> Result<(), String> {
