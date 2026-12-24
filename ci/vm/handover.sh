@@ -35,11 +35,13 @@ EOF
             booted() { grep -ac 'Kernel command line' "$work/n1.log"; }
             # (With a Secret as a file, which is in kithd's memory and mounted from there: T-1842.)
             word() { printf '{"apiVersion":"kith.dev/v1","kind":"Secret","metadata":{"name":"word"},"spec":{"data":{"word":"%s"}}}' "$1"; }
+            # (The log comes as one line of JSON.)
+            held() { said Workload ticker tick | sed 's/\\n/\n/g' | grep '^held '; }
             holding() { # WORD: wait until the pod says that it holds it
                 waited=0
-                until said Workload ticker tick | grep '^held ' | tail -n 1 | grep -qx "held $1"; do
+                until held | tail -n 1 | grep -qx "held $1"; do
                     waited=$((waited + 1))
-                    [ "$waited" -lt 120 ] || fail "the pod does not hold the Secret's file as it is ($1): $(said Workload ticker tick | grep '^held ')"
+                    [ "$waited" -lt 120 ] || fail "the pod does not hold the Secret's file as it is ($1): $(held)"
                     sleep 1
                 done
             }
