@@ -442,13 +442,20 @@ container's init in its own namespaces: `still_held` refuses a path whose device
 the held directory's, just before the init is forked, but a swap after that check binds what the
 link names, anything kithd's own user can reach; the tenant and that user are the two sides of
 a boundary here, and only a root kithd's clone closes it); a container's scratch directory, map
-files, identity, seat and pod files. A restore or replica replacement holds the destination's
-parent open without following links, checks the volume against the root part's descriptor,
-and creates and renames siblings relative to that parent (`backups.rs`, `replicas.rs`).
-For each NFS volume export or file handle reply, `share.rs` reopens the path without following
-links and checks its device and inode against the original descriptor. The kernel still looks
-up that path after the reply, so a swap in between remains possible. It can cache an answer
-for two minutes.
+files, identity, seat and pod files.
+
+**Restores and replica replacements.** The node holds the destination's parent
+directory open without following links. It checks the volume against the root
+part's descriptor. Both `backups.rs` and `replicas.rs` create and rename siblings
+relative to that open directory.
+
+**NFS exports and file handles.** For each reply that names a volume's directory,
+`share.rs` reopens the path without following links and checks the device
+and inode against the original descriptor.
+
+The kernel looks up the path after the reply. Someone who can swap the
+directory between those steps is not caught. The kernel can cache the
+answer for two minutes.
 
 Giving a volume to a workload skips multiply linked files. Backups read regular files even
 when they have other names. Keep `fs.protected_hardlinks=1` on the host to restrict who can
