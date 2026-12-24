@@ -1071,6 +1071,17 @@ async fn write(
                 {
                     None
                 }
+                // (T-1844) The record of a copy of the CA, from the node that gives it, which holds the CA and
+                // need not lead: admitted below too, before it is logged.
+                Command::Signed { ref path, .. } if kith_api::ca_copy(path).is_some() => {
+                    let from = sent_by(&peer);
+                    let holds = state.store.get(&format!("Node/{from}")).and_then(|n| n.status.as_ref());
+                    let holds = holds.is_some_and(|status| status["ca"] == true);
+                    let its_own = who == Some(Caller::Admin) && kith_api::ca_copy(path) == Some(from.as_str());
+                    (!(holds && its_own)).then_some(
+                        "a copy of the CA's key: only the node that holds the CA gives one, on the admin's signature",
+                    )
+                }
                 Command::Signed { .. } => {
                     Some("a signed entry: only the leader writes them, from the request it checked")
                 }
@@ -1093,9 +1104,8 @@ async fn write(
         };
         // A signed entry is admitted here before it is logged, as every node admits it at its apply
         // (`admit_before_logging`). The certificate route's entry carries the admin's signature, which
-        // that checks, so it is not checked again as a request here.
-        let certificate =
-            matches!(&command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        // that checks, so it is not checked again as a request here. So does that of a copy of the CA.
+        let certificate = matches!(&command, Command::Signed { path, .. } if access_sign::made_where_asked(path));
         let admitted = match &mut command {
             entry @ Command::Signed { .. } => admit_before_logging(&shared, &headers, entry, certificate).await,
             _ => Ok(()),
@@ -1362,6 +1372,9 @@ impl Shared {
         if matches!(command, Command::Register { .. }) {
             return Err("a roaming registration needs the CA node's signature".into());
         }
+        if matches!(command, Command::CaCopy { .. }) {
+            return Err(access_sign::CA_COPY_UNSIGNED.into());
+        }
         if let Command::Signed {
             proposed_at,
             header,
@@ -1374,6 +1387,11 @@ impl Shared {
             let state = self.store.lock().expect("a handler panicked holding the store");
             if kith_store::came_in(command) >= kith_store::REGISTRATION && !state.store.registering() {
                 return Err("a roaming registration needs every member on format 9".into());
+            }
+            if matches!(**command, Command::CaCopy { .. })
+                && kith_store::format_of(&state.store) < kith_store::came_in(command)
+            {
+                return Err("a copy of the CA's key needs every member on format 11".into());
             }
             access_sign::verifiable(&state.store, header, path, body, command)?;
             if let Some(cluster) = &self.cluster {
@@ -1668,8 +1686,8 @@ impl Shared {
             if let Some((id, leader)) = leader {
                 // (The certificate route's entry is passed on as signed, as a node's own write is: the
                 // leader checks its signature. Any other route's is passed on as it came, below.)
-                let as_signed = own_signed
-                    || matches!(&entry, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+                let as_signed =
+                    own_signed || matches!(&entry, Command::Signed { path, .. } if access_sign::made_where_asked(path));
                 match self
                     .forward(id, &leader, if as_signed { &entry } else { &command }, who)
                     .await
@@ -1898,9 +1916,9 @@ impl Shared {
         // Patch, is this node's own: `relayed`.)
         let barrier = matches!(command, Command::Patch { statuses } if statuses.is_empty());
         // (The certificate route's entry is the admin's signed entry, which the leader admits itself
-        // (`admit_before_logging`): it is sent to the leader as an entry, not as the request.)
-        let certificate =
-            matches!(command, Command::Signed { path, .. } if access_sign::certificate_of(path).is_some());
+        // (`admit_before_logging`): it is sent to the leader as an entry, not as the request.
+        // So is that of a copy of the CA.)
+        let certificate = matches!(command, Command::Signed { path, .. } if access_sign::made_where_asked(path));
         if access_sign::current().is_some() && !barrier && !certificate {
             let why = "refused: a signed request's change that is not passed on as it came (the route is \
                        not one the leader checks the signature of); send it to the leader directly";
@@ -2054,6 +2072,7 @@ pub(crate) fn changes_access(command: &Command) -> bool {
         | Command::MarkRegistration
         | Command::MarkDrain
         | Command::MarkFields
+        | Command::CaCopy { .. }
         | Command::Register { .. } => false,
     }
 }

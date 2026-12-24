@@ -284,6 +284,30 @@ fn admin_keys<'a>(clusters: impl Iterator<Item = &'a serde_json::Value>) -> BTre
     keys.map(str::to_string).collect()
 }
 
+/// The admin's key of each Cluster that has one, by its name: any of them signs as the admin.
+pub fn admin_keys_by_cluster(store: &Store) -> BTreeMap<&str, &str> {
+    let clusters = store.list(Some("Cluster"));
+    clusters
+        .filter_map(|cluster| Some((cluster.metadata.name.as_str(), cluster.spec["adminKey"].as_str()?)))
+        .collect()
+}
+
+/// Which of the admin's keys made `signed`, the signature a request came with, by this node's store: as a
+/// Cluster's `spec.adminKey` has it. None: it holds no more, or is not the admin's.
+pub fn admin_key_of(shared: &Shared, signed: &Signed) -> Option<String> {
+    let relay = signed.relay.as_ref()?;
+    let id = crate::pki::fingerprint(&shared.cluster.as_ref()?.me.ca).ok()?;
+    let asked = Asked {
+        method: &relay.method,
+        path: &relay.path,
+        body: &relay.body,
+    };
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    let targets = [me(shared), "*"];
+    let (who, _, key) = signed_by(&signed.header, &id, &targets, &asked, &state.store).ok()?;
+    (who == Caller::Admin).then(|| crate::pki::hex(&key))
+}
+
 pub use kith_store::required;
 
 pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -346,6 +370,17 @@ pub fn signature<'a>(
     asked: &Asked,
     store: &Store,
 ) -> Result<(Caller, kith_store::Header<'a>), String> {
+    signed_by(header, cluster, targets, asked, store).map(|(caller, signed, _)| (caller, signed))
+}
+
+/// [`signature`], and which of the signer's keys made it (the admin may have several: one in each Cluster).
+fn signed_by<'a>(
+    header: &'a str,
+    cluster: &str,
+    targets: &[&str],
+    asked: &Asked,
+    store: &Store,
+) -> Result<(Caller, kith_store::Header<'a>, Vec<u8>), String> {
     let (signed, sig) = parse(header)?;
     if !targets.contains(&signed.target) {
         return Err(format!(
@@ -361,10 +396,10 @@ pub fn signature<'a>(
             .verify(message.as_bytes(), &sig)
             .is_ok()
     };
-    if !keys.iter().any(holds) {
-        return Err(format!("the signature is not {}'s over this request", signed.who));
+    match keys.into_iter().find(holds) {
+        Some((_, key)) => Ok((caller, signed, key)),
+        None => Err(format!("the signature is not {}'s over this request", signed.who)),
     }
-    Ok((caller, signed))
 }
 
 /// Is `signed` neither past `now` nor made to last too far ahead of it?
@@ -562,6 +597,51 @@ pub fn certificate_of(path: &str) -> Option<&str> {
     crate::pki::valid_name(name).ok().map(|()| name)
 }
 
+/// Is `path` of a route whose signed entry is made by the node that was asked, and not by the leader from the
+/// request as it came? What is in the entry is that node's to make: a key ([`certificate_of`]), or the digest of
+/// a sealed copy of the CA ([`kith_api::ca_copy`]). So the leader takes such an entry from another node, and
+/// admits it before it logs it (`raft::admit_before_logging`).
+pub fn made_where_asked(path: &str) -> bool {
+    certificate_of(path).is_some() || kith_api::ca_copy(path).is_some()
+}
+
+/// The print a copy of the CA is recorded with of the key its request's `body` names, a JSON string: the first
+/// 16 hex digits of the SHA-256 of its bytes, as a store backup's audit has it.
+pub fn recipient_print(body: &[u8]) -> Result<String, String> {
+    let key = serde_json::from_slice::<String>(body).ok();
+    let key = key.filter(|key| key.len() == 64).and_then(|key| unhex(&key));
+    let key = key.ok_or("its body is not the public key of a recipient, 64 hex digits")?;
+    let print = ring::digest::digest(&ring::digest::SHA256, &key);
+    Ok(crate::pki::hex(&print.as_ref()[..8]))
+}
+
+/// Is `carried` the record of the copy of the CA that the admin asked the node `node` for? The admin signed the
+/// node and the recipient, for every node (`*`), as the one that holds the CA need not lead. The digest is that
+/// node's own word: there was no file yet to sign for.
+fn ca_copied(
+    signer: &Caller,
+    key: &[u8],
+    node: &str,
+    target: &str,
+    asked: &Asked,
+    carried: &Command,
+) -> Result<(), String> {
+    if *signer != Caller::Admin || asked.method != "POST" || target != "*" {
+        return Err("a copy of the CA's key is the admin's POST, signed for every node (*)".into());
+    }
+    let print = recipient_print(asked.body)?;
+    let sha256 = |digest: &str| digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    match carried {
+        Command::CaCopy {
+            node: from,
+            recipient,
+            signer,
+            digest,
+        } if from == node && *recipient == print && *signer == crate::pki::hex(key) && sha256(digest) => Ok(()),
+        _ => Err("the command it carries is not the record of the copy of the CA that was asked for".into()),
+    }
+}
+
 /// Is `carried` what the certificate route makes for `name` (the admin's `POST`, with no body, or
 /// with the `publicKey` the person made in it)? The key a node makes is made by the node that holds
 /// the CA, after the admin has signed, so it cannot be derived: the entry is one Apply of the
@@ -686,6 +766,7 @@ pub(crate) fn bare(store: &Store, command: &Command) -> Result<(), String> {
     };
     let what = match command {
         Command::Register { .. } => return Err("a roaming registration needs the CA node's signature".into()),
+        Command::CaCopy { .. } => return Err(CA_COPY_UNSIGNED.into()),
         Command::Apply { .. }
         | Command::Install { .. }
         | Command::Delete { .. }
@@ -757,8 +838,11 @@ fn targets(command: &Command) -> Vec<String> {
         | Command::MarkDrain
         | Command::MarkFields => Vec::new(),
         Command::Register { node, .. } => vec![node.key()],
+        Command::CaCopy { node, .. } => vec![format!("Node/{node}")],
     }
 }
+
+pub(crate) const CA_COPY_UNSIGNED: &str = "a copy of the CA's key needs the admin's signature";
 
 pub(crate) const CERTIFICATE_KEY_REQUIRED: &str =
     "sign the certificate request with the Identity's public key in its body so replicas can verify it";
@@ -824,13 +908,18 @@ pub fn admit(store: &Store, cluster: &str, command: &Command, leader: kith_store
     if let Some(node) = said.who.strip_prefix("node:") {
         return crate::own_writes::admit(store, cluster, node, leader, header, &asked, command);
     }
-    let (signer, read) = signature(header, cluster, &[target], &asked, store)?;
-    match certificate_of(path) {
-        Some(name) => certified(store, &signer, name, method, &body, command)?,
-        None => same(store, derived(store, &signer, method, path, &body)?, command)?,
-    }
-    if let Some(why) = crate::api::refused(store, &signer, command) {
-        return Err(why);
+    let (signer, read, key) = signed_by(header, cluster, &[target], &asked, store)?;
+    if let Some(node) = kith_api::ca_copy(path) {
+        // (No Role is asked: it is the admin's alone, and writes no resource.)
+        ca_copied(&signer, &key, node, target, &asked, command)?;
+    } else {
+        match certificate_of(path) {
+            Some(name) => certified(store, &signer, name, method, &body, command)?,
+            None => same(store, derived(store, &signer, method, path, &body)?, command)?,
+        }
+        if let Some(why) = crate::api::refused(store, &signer, command) {
+            return Err(why);
+        }
     }
     guard(store, command, signer == Caller::Admin)?;
     let taken = store.takes_nonce(read.who, read.expires, read.nonce);
@@ -917,9 +1006,9 @@ impl Relay {
     }
 
     /// Is this request passed on as it came to make `command`? The routes [`Relay::signs`] names
-    /// but the certificate route's, which is the local socket's alone.
+    /// but those whose entry this node makes ([`made_where_asked`]).
     pub fn carries(&self, command: &Command) -> bool {
-        self.signs(command) && certificate_of(&self.path).is_none()
+        self.signs(command) && !made_where_asked(&self.path)
     }
 
     /// Is this request the route `command` is made by? Only then is `command` written as signed,
@@ -931,6 +1020,9 @@ impl Relay {
         if let Some((name, _, _)) = self.drain() {
             return matches!(command,Command::Apply{resources,..}
                 if matches!(resources.as_slice(),[node] if node.kind=="Node" && node.metadata.name==name));
+        }
+        if let Some(asked) = kith_api::ca_copy(&self.path) {
+            return self.method == "POST" && matches!(command, Command::CaCopy { node, .. } if node == asked);
         }
         if let Some(name) = certificate_of(&self.path) {
             let identity = matches!(command, Command::Apply { resources, .. }
@@ -1270,7 +1362,9 @@ pub async fn direct(
         shared.audit.record(caller, "signed", vec![what], outcome);
     };
     let never = if !kith_api::signed_over_tls(&method, &path) {
-        Some("taken only with a change the log keeps as it was signed, and with a restore or a direct voter backup")
+        Some(
+            "taken only with a change the log keeps as it was signed, and with a restore, or a copy of a voter's store or of the CA asked of its node",
+        )
     } else if !person {
         Some("taken only under a person's certificate, not a pod's")
     } else {
@@ -1469,6 +1563,7 @@ fn clusters_after(store: &Store, command: &Command) -> Result<Option<BTreeMap<St
         | Command::MarkRegistration
         | Command::MarkDrain
         | Command::MarkFields
+        | Command::CaCopy { .. }
         | Command::Register { .. } => return Ok(None),
     }
     Ok(Some(after))
@@ -3008,6 +3103,223 @@ mod tests {
             assert_eq!(crate::sched::has_record(&node.spec, "kith.dev/drain"), step == "drain");
             assert!(node.status.is_some());
         }
+    }
+
+    const CA_COPY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../kith-store/fixtures/format-11-ca-copy");
+
+    /// The record of a copy of the CA asked of the node `node` for `recipient`, signed by `key` for `target` with
+    /// the nonce `n`; what the entry carries is `carried`, else what it is to carry.
+    fn ca_entry(
+        key: &Ed25519KeyPair,
+        (target, node, recipient): (&str, &str, &str),
+        n: u32,
+        carried: Option<Command>,
+    ) -> Command {
+        let (path, body) = (format!("/v1/ca/backup/{node}"), serde_json::to_vec(recipient).unwrap());
+        let asked = Asked {
+            method: "POST",
+            path: &path,
+            body: &body,
+        };
+        let nonce = nonce(n);
+        let message = bytes(CLUSTER, target, &asked, "local socket", NOW, &nonce);
+        let base64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let sig = base64(key.sign(message.as_bytes()).as_ref());
+        let made = || ca_record(key, node, recipient);
+        Command::Signed {
+            proposed_at: Some(NOW),
+            header: format!("v1; who=local socket; target={target}; expires={NOW}; nonce={nonce}; sig={sig}"),
+            method: "POST".into(),
+            path: path.clone(),
+            body: base64(&body),
+            command: Box::new(carried.unwrap_or_else(made)),
+        }
+    }
+
+    fn ca_record(key: &Ed25519KeyPair, node: &str, recipient: &str) -> Command {
+        Command::CaCopy {
+            node: node.into(),
+            recipient: recipient_print(&serde_json::to_vec(recipient).unwrap()).unwrap(),
+            signer: crate::pki::hex(key.public_key().as_ref()),
+            digest: "9f".repeat(32),
+        }
+    }
+
+    fn ca_store() -> Store {
+        let mut store = store_with(admin().public_key().as_ref(), "");
+        kith_store::run(&mut store, Command::MarkFields).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_ca_copy_is_recorded_only_as_the_admin_asked_for_it() {
+        let (key, recipient) = (admin(), "ab".repeat(32));
+        let ask = ("*", "birch", recipient.as_str());
+        let leader = kith_store::node_id("oak");
+        let store = ca_store();
+        let taken = |command: &Command| admit(&store, CLUSTER, command, leader);
+        taken(&ca_entry(&key, ask, 1, None)).unwrap();
+
+        // What it carries is held to the request, but for the digest, which is the node's own word.
+        let carried = |change: &dyn Fn(&mut [&mut String; 4])| {
+            let mut record = ca_record(&key, "birch", &recipient);
+            let Command::CaCopy {
+                node,
+                recipient,
+                signer,
+                digest,
+            } = &mut record
+            else {
+                unreachable!()
+            };
+            change(&mut [node, recipient, signer, digest]);
+            taken(&ca_entry(&key, ask, 1, Some(record)))
+        };
+        carried(&|fields| *fields[3] = "00".repeat(32)).unwrap();
+        for at in 0..4 {
+            carried(&|fields| fields[at].push('0')).unwrap_err();
+            carried(&|fields| fields[at].clear()).unwrap_err();
+        }
+        carried(&|fields| *fields[2] = "cd".repeat(32)).unwrap_err();
+        carried(&|fields| *fields[3] = "9F".repeat(32)).unwrap_err();
+        for other in [Command::MarkFields, applies(vec![map("a")])] {
+            taken(&ca_entry(&key, ask, 1, Some(other))).unwrap_err();
+        }
+
+        // Signed for one node, even the one that leads or gives it: it is one entry for every node.
+        for target in ["oak", "birch"] {
+            taken(&ca_entry(&key, (target, "birch", &recipient), 1, None)).unwrap_err();
+        }
+        // The request of another node, recipient, cluster or method, sent in the place of this one.
+        let Command::Signed {
+            header, body, command, ..
+        } = ca_entry(&key, ask, 1, None)
+        else {
+            unreachable!()
+        };
+        let other = base64::engine::general_purpose::STANDARD.encode(format!("{:?}", "cd".repeat(32)));
+        let sent = |method: &str, path: &str, body: &str, command: &Command| Command::Signed {
+            proposed_at: Some(NOW),
+            header: header.clone(),
+            method: method.into(),
+            path: path.into(),
+            body: body.into(),
+            command: Box::new(command.clone()),
+        };
+        let path = "/v1/ca/backup/birch";
+        taken(&sent("POST", path, &body, &command)).unwrap();
+        for bad in [
+            sent("GET", path, &body, &command),
+            sent(
+                "POST",
+                "/v1/ca/backup/cedar",
+                &body,
+                &ca_record(&key, "cedar", &recipient),
+            ),
+            sent("POST", path, &other, &ca_record(&key, "birch", &"cd".repeat(32))),
+            sent("POST", "/v1/store/backup/birch", &body, &command),
+            sent("POST", "/v1/apply", &body, &command),
+        ] {
+            taken(&bad).unwrap_err();
+        }
+        admit(&store, &"f".repeat(64), &ca_entry(&key, ask, 1, None), leader).unwrap_err();
+
+        // Never bare, whatever the setting.
+        for store in [ca_store(), required_store()] {
+            let why = admit(&store, CLUSTER, &command, leader).unwrap_err();
+            assert_eq!(why, CA_COPY_UNSIGNED);
+        }
+        // Nor by an Identity, or a node, that signs in the admin's place.
+        for who in ["ann", "node:birch"] {
+            let mut entry = ca_entry(&key, ask, 1, None);
+            let Command::Signed { header, .. } = &mut entry else {
+                unreachable!()
+            };
+            *header = header.replace("who=local socket", &format!("who={who}"));
+            taken(&entry).unwrap_err();
+        }
+    }
+
+    /// The keys are those at its place in the log, a nonce is good once, and below format 11 it is nothing.
+    #[test]
+    fn a_ca_copy_is_judged_by_the_admins_keys_at_its_place_in_the_log() {
+        let (key, other) = (admin(), Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap());
+        let recipient = "ab".repeat(32);
+        let ask = ("*", "birch", recipient.as_str());
+        let cluster = |name: &str, key: &Ed25519KeyPair| {
+            let public = crate::pki::hex(key.public_key().as_ref());
+            resource(&format!(
+                "apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: {name} }}\nspec: {{ adminKey: {public} }}\n"
+            ))
+        };
+        let mut store = ca_store();
+        let entry = ca_entry(&key, ask, 1, None);
+        assert_eq!(feed(&mut store, &[entry.clone(), entry]), [true, false]);
+        assert_eq!(store.ca_copies().len(), 1);
+        // A second Cluster has a key too: it signs as well, and the record says which one did.
+        assert_eq!(feed(&mut store, &[ca_entry(&other, ask, 2, None)]), [false]);
+        store.apply(cluster("second", &other)).unwrap();
+        assert_eq!(feed(&mut store, &[ca_entry(&other, ask, 3, None)]), [true]);
+        let signer = |key: &Ed25519KeyPair| crate::pki::hex(key.public_key().as_ref());
+        assert_eq!(store.ca_copies()[1].signer, signer(&other));
+        // One replaced a moment before is not taken, and a copy it signed for stays in the record.
+        store.apply(cluster("home", &other)).unwrap();
+        assert_eq!(feed(&mut store, &[ca_entry(&key, ask, 4, None)]), [false]);
+        assert_eq!(store.ca_copies()[0].signer, signer(&key));
+        assert_eq!(store.ca_copies()[0].at, NOW);
+
+        let mut old = store_with(admin().public_key().as_ref(), "");
+        kith_store::run(&mut old, Command::MarkDrain).unwrap();
+        assert_eq!(feed(&mut old, &[ca_entry(&key, ask, 1, None)]), [false]);
+        assert!(old.ca_copies().is_empty());
+    }
+
+    #[test]
+    fn a_ca_copy_is_sent_on_as_the_entry_its_node_made() {
+        let record = |node| ca_record(&admin(), node, &"ab".repeat(32));
+        let relay = |path: &str| Relay {
+            method: "POST".into(),
+            path: path.into(),
+            body: axum::body::Bytes::new(),
+            who: Caller::Admin,
+            room: Arc::new(test_room()),
+        };
+        let asked = relay("/v1/ca/backup/birch");
+        assert!(asked.signs(&record("birch")) && !asked.carries(&record("birch")));
+        assert!(!asked.signs(&record("cedar")) && !asked.signs(&Command::MarkFields));
+        assert!(!relay("/v1/apply").signs(&record("birch")));
+        assert!(made_where_asked(&asked.path) && made_where_asked("/v1/identities/ann/certificate"));
+        assert!(!made_where_asked("/v1/apply") && !made_where_asked("/v1/store/backup/birch"));
+    }
+
+    /// The entry of the format 11 fixture, through the admission a started node asks of it.
+    #[tokio::test]
+    async fn format_eleven_replays_a_copy_of_the_ca_through_admission() {
+        use openraft::EntryPayload;
+        use openraft::storage::{RaftLogReader, RaftStateMachine};
+        let scratch = crate::scratch::Scratch::new("kith-format-eleven-copy");
+        for file in ["log.redb", "snapshot.json"] {
+            std::fs::copy(std::path::Path::new(CA_COPY).join(file), scratch.join(file)).unwrap();
+        }
+        let mut log = kith_store::Log::open(&scratch.join("log.redb")).unwrap();
+        let mut machine =
+            kith_store::Machine::open(&scratch, Arc::new(|_| {}), verifier(Some(CLUSTER.into()), None)).unwrap();
+        let after = machine.applied_state().await.unwrap().0.unwrap().index;
+        let tail = log.try_get_log_entries(after + 1..).await.unwrap();
+        let entries: Vec<_> = tail
+            .into_iter()
+            .filter(|entry| matches!(entry.payload, EntryPayload::Normal(_)))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        for reply in machine.apply(entries).await.unwrap() {
+            reply.unwrap();
+        }
+        let state = machine.state.lock().unwrap();
+        let [copy] = state.store.ca_copies() else {
+            panic!("one record")
+        };
+        assert_eq!(copy.signer, crate::pki::hex(admin().public_key().as_ref()));
+        assert_eq!(copy.recipient, "9a2db2e23f1504cd");
     }
 
     /// The entry the certificate route writes for `name`: the admin's signature over `POST

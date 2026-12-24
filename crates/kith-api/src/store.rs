@@ -113,6 +113,29 @@ pub const SIGNED_NONCES: usize = 4096;
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Signer(u64, BTreeMap<String, u64>);
 
+/// A sealed copy of the CA's key that may have left the node that holds it (T-1844): what the signed entry
+/// before it said ([`Store::ca_copied`]).
+#[cfg(feature = "signing")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaCopy {
+    /// Seconds since 1970, by the leader's clock.
+    pub at: u64,
+    /// Where in the log its entry is.
+    pub entry: u64,
+    /// The node that gave it.
+    pub node: String,
+    /// The print of the key it is sealed for: the first 16 hex digits of the SHA-256 of the key's bytes.
+    pub recipient: String,
+    /// The admin's key that signed for it, as a Cluster's `spec.adminKey` has it.
+    pub signer: String,
+    /// The SHA-256 of the sealed file. The node's own word: the admin signed before the file was made.
+    pub digest: String,
+}
+
+/// The most copies the book holds. None is ever dropped for a later one, so past it none is made.
+#[cfg(feature = "signing")]
+pub const CA_COPIES: usize = 256;
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Store {
     /// Revisions per resource key, oldest first. The last one is live.
@@ -168,6 +191,11 @@ pub struct Store {
     #[cfg(feature = "signing")]
     #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
     fields: bool,
+    /// Every copy of the CA's key that may have left, oldest first ([`Store::ca_copied`]). In no resource, so
+    /// that whoever may delete those cannot take one out. Not written while there is none.
+    #[cfg(feature = "signing")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ca_copies: Vec<CaCopy>,
     /// Where in the log the next changes are ([`Store::entry`]).
     #[serde(skip)]
     entry: u64,
@@ -192,7 +220,7 @@ impl PartialEq for Store {
                     store.fields,
                 )
             };
-            if self.signers != other.signers || marks(self) != marks(other) {
+            if self.signers != other.signers || marks(self) != marks(other) || self.ca_copies != other.ca_copies {
                 return false;
             }
         }
@@ -514,7 +542,24 @@ impl Store {
         self.signed_drain
     }
 
-    /// Keep the signers' books, format and entry time of `from`: what an
+    /// Write `copy` in the book, unless the book is full. Nothing takes one out again.
+    #[cfg(feature = "signing")]
+    pub fn ca_copied(&mut self, copy: CaCopy) -> Result<(), Error> {
+        if self.ca_copies.len() >= CA_COPIES {
+            return Err(Error::Invalid(format!(
+                "this cluster has a record of {CA_COPIES} copies of its CA's key, which is all it keeps: none is dropped, so no other is made"
+            )));
+        }
+        self.ca_copies.push(copy);
+        Ok(())
+    }
+
+    #[cfg(feature = "signing")]
+    pub fn ca_copies(&self) -> &[CaCopy] {
+        &self.ca_copies
+    }
+
+    /// Keep the signers' books, format and entry time of `from`, and its record of the CA's copies: what an
     /// import brings in is a store, not the cluster's record of what was signed.
     #[cfg(feature = "signing")]
     pub fn keep_signers(&mut self, from: Store) {
@@ -527,6 +572,7 @@ impl Store {
         self.registration = from.registration;
         self.signed_drain = from.signed_drain;
         self.fields = from.fields;
+        self.ca_copies = from.ca_copies;
     }
 
     /// From the format 7 mark on, keep the signed requests with the replicated state.

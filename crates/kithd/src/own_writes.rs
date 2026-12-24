@@ -372,6 +372,10 @@ fn rules(
             }
         }
         Command::DeleteVolume { key } => Err(refused(key, "a control node does not delete a volume")),
+        Command::CaCopy { .. } => Err(refused(
+            "a copy of the CA's key",
+            "it is made on the admin's signature alone",
+        )),
         // (Only the leader installs, and its own write is signed or local: [`signed`]. That a Release goes
         // without its delete hooks is a person's word alone.)
         Command::Install { release: key, .. } => Err(refused(key, "only the leader installs a Release")),

@@ -3694,3 +3694,24 @@ fn voter_backup_is_signed_directly_and_never_relayed() {
         assert!(!signed_over_tls("POST", other));
     }
 }
+
+#[test]
+fn a_copy_of_the_ca_is_signed_for_the_node_asked_and_never_relayed() {
+    let path = "/v1/ca/backup/elm";
+    assert_eq!(super::ca_copy(path), Some("elm"));
+    assert!(signed_over_tls("POST", path) && !signed_over_tls("GET", path));
+    assert!(!passed_on("POST", path));
+    for other in [
+        "/v1/ca/backup",
+        "/v1/ca/backup/",
+        "/v1/ca/backup/elm/more",
+        "/v1/ca/backup/elm?other",
+        "/v1/ca/backup/%65lm",
+        "/v1/ca/lan",
+    ] {
+        assert!(
+            super::ca_copy(other).is_none() && !signed_over_tls("POST", other),
+            "{other}"
+        );
+    }
+}

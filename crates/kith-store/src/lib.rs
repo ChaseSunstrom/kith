@@ -28,7 +28,7 @@ pub use machine::{Machine, State};
 pub use openraft;
 
 use kith_api::Resource;
-use kith_api::store::{Change, Error, Store};
+use kith_api::store::{CaCopy, Change, Error, Store};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::Path;
@@ -281,6 +281,15 @@ pub enum Command {
     /// Format 11. The fields that came with it are taken, and a Package's big file may be a blob, once
     /// every member knows them.
     MarkFields,
+    /// The node `node` gives a sealed copy of the CA's key to whoever holds the key `recipient` is the print of,
+    /// on the word of the admin's key `signer`: put in the log before a byte of it leaves, and only as a
+    /// signed entry. `digest` is the node's word alone. Format 11.
+    CaCopy {
+        node: String,
+        recipient: String,
+        signer: String,
+        digest: String,
+    },
     /// Admit signed drains once all members know the operation.
     MarkDrain,
     /// A new roaming Node with its initial status and public key print.
@@ -406,7 +415,7 @@ pub fn came_in(command: &Command) -> u32 {
         Command::MarkHooks | Command::Install { .. } | Command::DeleteNow { .. } => HOOKS_FORMAT,
         Command::MarkRegistration | Command::Register { .. } => REGISTRATION,
         Command::MarkDrain => SIGNED_DRAIN,
-        Command::MarkFields => FIELDS,
+        Command::MarkFields | Command::CaCopy { .. } => FIELDS,
     }
 }
 
@@ -710,6 +719,29 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
+        Command::CaCopy {
+            node,
+            recipient,
+            signer,
+            digest,
+        } => {
+            if format_of(store) < FIELDS {
+                return Err(Error::Invalid(
+                    "a copy of the CA's key before the store is in format 11".into(),
+                ));
+            }
+            // (The time of the signed entry it came in, by which its signature was in time too.)
+            let (at, entry) = (store.entry_time().unwrap_or_default(), store.entry_index());
+            store.ca_copied(CaCopy {
+                at,
+                entry,
+                node,
+                recipient,
+                signer,
+                digest,
+            })?;
+            Ok(Done::Nothing)
+        }
         Command::MarkFields => {
             run(store, Command::MarkDrain)?;
             store.mark_fields();
@@ -902,6 +934,8 @@ pub fn keys(command: &Command) -> Option<Vec<String>> {
             named(&mut statuses.iter().map(|(key, _)| key))
         }
         Command::Patch { statuses } => named(&mut statuses.iter().map(|(key, _)| key)),
+        // (No resource: whoever shows the book reads it again when a Cluster changed, so each of them did.)
+        Command::CaCopy { .. } => return None,
         // (What it makes is in its answer, as an Apply's is.)
         Command::Install { release, .. } => vec![release.clone()],
         // (The mark: what there is keeps the order it had, by its oldest kept revision.)

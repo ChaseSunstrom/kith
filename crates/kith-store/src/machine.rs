@@ -171,7 +171,7 @@ impl State {
     /// Refuse a bad snapshot before handing its membership or bytes to Raft. The
     /// state machine checks again when installing, against its then current state.
     pub fn check_snapshot(&self, snapshot: &Snapshot<TypeConfig>, check: &crate::Check) -> Result<(), String> {
-        if !crate::required(&self.store) {
+        if !crate::required(&self.store) && self.store.ca_copies().is_empty() {
             return Ok(());
         }
         let mut next: State =
@@ -185,6 +185,10 @@ impl State {
         next: &mut State,
         check: &crate::Check,
     ) -> Result<(), String> {
+        // Signing required or not: the record of the CA's copies only grows.
+        if !next.store.ca_copies().starts_with(self.store.ca_copies()) {
+            return Err("snapshot lacks a copy of the CA's key that this node has a record of".into());
+        }
         if !crate::required(&self.store) {
             return Ok(());
         }

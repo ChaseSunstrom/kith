@@ -140,15 +140,22 @@ pub fn store_copy(path: &str) -> bool {
         .is_some_and(|node| check_name(node).is_ok())
 }
 
+/// The node asked for a sealed copy of the cluster's CA (`/v1/ca/backup/NODE`, no query): the one that holds it.
+/// The admin signs the request wherever it is sent, so the node and, in its body, the recipient are signed.
+pub fn ca_copy(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/ca/backup/")
+        .filter(|node| check_name(node).is_ok())
+}
+
 /// Does the admin's signature go with `method` `path` over an Identity's connection (`kith --server`)?
 /// Only with a change that a log entry carries as it was signed, whose nonce every node then keeps, and
-/// with a restore or an encrypted backup bound to a voter. A signature is for every node,
+/// with a restore or an encrypted backup bound to a voter, or to the node with the CA. A signature is for every node,
 /// so on any other route a taken node that was sent one
 /// could send it again to another: a `kith run`, say, and hold what it runs. The one list for kithd,
 /// which refuses the signature elsewhere, and the CLI, which signs these: a route the log comes to
 /// carry signed is one line here, and one row in this list's test.
 pub fn signed_over_tls(method: &str, path: &str) -> bool {
-    if method == "POST" && (drain_request(path).is_some() || store_copy(path)) {
+    if method == "POST" && (drain_request(path).is_some() || store_copy(path) || ca_copy(path).is_some()) {
         return true;
     }
     let route = path.split('?').next().unwrap_or("");
