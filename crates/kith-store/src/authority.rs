@@ -32,11 +32,19 @@ pub(crate) struct Authority {
     /// that allowed them. Later learner and address updates do not change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     admission: Option<(u64, u64)>,
+    /// The signed request behind each copy of the CA's key in the store's book (T-1844), by its place in the
+    /// log. As the book, none is ever let go: a follower proves by them what it missed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    copies: BTreeMap<u64, (NodeId, Arc<Command>)>,
+}
+
+fn is_copy(command: &Command) -> bool {
+    matches!(crate::inner(command), Command::CaCopy { .. })
 }
 
 impl Authority {
     pub fn empty(&self) -> bool {
-        self.requests.is_empty() && self.withdrawn.is_none() && self.admission.is_none()
+        self.requests.is_empty() && self.withdrawn.is_none() && self.admission.is_none() && self.copies.is_empty()
     }
 
     fn pinned(&self, index: u64) -> bool {
@@ -67,6 +75,10 @@ impl Authority {
     }
 
     pub fn record(&mut self, index: u64, leader: NodeId, command: Arc<Command>) {
+        if is_copy(&command) {
+            self.copies.insert(index, (leader, command));
+            return;
+        }
         let mut replaced = BTreeSet::new();
         for key in protected(&command) {
             let deleted = matches!(crate::inner(&command), Command::Delete { .. });
@@ -102,8 +114,8 @@ impl Authority {
 /// Collect before the command moves into run, publish only on success. Ordinary status
 /// writes never copy a request. All variants must say whether they can change access.
 pub(crate) fn witness(store: &Store, command: &Command) -> Option<Arc<Command>> {
-    (store.witnessed() && matches!(command, Command::Signed { .. }) && !protected(command).is_empty())
-        .then(|| Arc::new(command.clone()))
+    let kept = is_copy(command) || !protected(command).is_empty();
+    (store.witnessed() && matches!(command, Command::Signed { .. }) && kept).then(|| Arc::new(command.clone()))
 }
 
 fn protected(command: &Command) -> Vec<String> {
@@ -205,7 +217,11 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         }
         Ok(())
     };
-    for (&index, (leader, request)) in &next.authority.requests {
+    // In the log's order, each copy of the CA's key among the requests that say whose key signed for it. (One
+    // signed by the key of a Cluster that came and went in more changes than are kept cannot be shown, and the
+    // snapshot is refused, as for an access change whose signer is gone.)
+    let requests = next.authority.requests.iter().chain(&next.authority.copies);
+    for (&index, (leader, request)) in requests.collect::<BTreeMap<_, _>>() {
         if index <= local.index() {
             continue;
         }
@@ -229,7 +245,7 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         else {
             return Err("snapshot needs a signed request".into());
         };
-        if crate::header(header)?.who != "local socket" || protected(request).is_empty() {
+        if crate::header(header)?.who != "local socket" || !is_copy(request) && protected(request).is_empty() {
             return Err("snapshot access changes need a signed admin request".into());
         }
         // The compatibility certificate route lets a node generate a key after
@@ -261,6 +277,9 @@ pub(crate) fn check_snapshot(local: &State, next: &mut State, check: &Check) -> 
         }
     }
     next.store.verify_access(&expected, &ACCESS_KINDS)?;
+    if next.store.ca_copies() != expected.ca_copies() {
+        return Err("snapshot has a record of a copy of the CA's key that no signed request in it makes".into());
+    }
     if let Some(at) = membership_at {
         admit(&mut verified, &expected, at, known_from)?;
     }

@@ -736,12 +736,17 @@ that holds it is lost.
 - **Each copy leaves a record.** It is a signed entry of the log, put there before a byte leaves: when, from
   which node, for which recovery key, which admin's key signed, and the file's SHA-256, which is the node's word.
   A copy that broke off on its way has one too, so it says that a copy *may* have left. Every control node says
-  it once on its console and in its audit log. `kith node status` on a control node, `kith get cluster` and
-  the UI show all of them. The record is in no resource, so nobody with the admin's key can take it out by an
+  it once on its console and in its audit log. `kith node status`, `kith get cluster` and the UI show all of
+  them, asked of a control node: a worker holds no record. The record is in no resource, so nobody with the admin's key can take it out by an
   import, a rollback or by deleting the Cluster. None is dropped for a later one: after 256 no copy is made.
 - **What the record does not tell.** The roads of the first point leave none. A copy made after a store copy is not in
-  that store copy. A node that was behind takes the record from a snapshot, on the word of the node that leads: a taken
-  leader can leave out one that this node never had, and never one that it has.
+  that store copy. Every node checks the admin's signature of a record before it takes it from the log. A node that
+  was behind, or has just joined, gets the store as a snapshot from the node that leads, and never takes one that lacks
+  a record it has. **With `spec.signing: required`** each other record in it has to come with the signed request for
+  it, checked against the admin's keys this node knows: so a taken leader can make none up. The SHA-256 is outside
+  that signature, and there it is the leader's word. **With signing open** (the default) nothing in a snapshot is
+  proved: a taken leader can put a made-up record in it. Either way it can keep a record from a node that never had
+  it, and a node that joins takes the first store it is sent as it is. So look at more than one control node.
 - **A second admin.** Each Cluster resource may have an admin's key, and each of those signs as the admin. Whoever
   has yours can add one of their own, and changing yours does not shut them out. `kith node status`, `kith get
   cluster` and `kith admin key` name every Cluster that has one, where there is more than one. Delete those that

@@ -719,29 +719,9 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             store.delete(&key).map(|gone| Done::Deleted(Box::new(gone)))
         }
         Command::Register { node, at } => register(store, *node, at),
-        Command::CaCopy {
-            node,
-            recipient,
-            signer,
-            digest,
-        } => {
-            if format_of(store) < FIELDS {
-                return Err(Error::Invalid(
-                    "a copy of the CA's key before the store is in format 11".into(),
-                ));
-            }
-            // (The time of the signed entry it came in, by which its signature was in time too.)
-            let (at, entry) = (store.entry_time().unwrap_or_default(), store.entry_index());
-            store.ca_copied(CaCopy {
-                at,
-                entry,
-                node,
-                recipient,
-                signer,
-                digest,
-            })?;
-            Ok(Done::Nothing)
-        }
+        Command::CaCopy { .. } => Err(Error::Invalid(
+            "a copy of the CA's key without the signed request for it".into(),
+        )),
         Command::MarkFields => {
             run(store, Command::MarkDrain)?;
             store.mark_fields();
@@ -797,7 +777,32 @@ pub fn run(store: &mut Store, command: Command) -> Reply {
             if let (Some(_), Some(time)) = (store.entry_time(), proposed_at) {
                 store.record_entry_time(time);
             }
-            run(store, *command)
+            match *command {
+                Command::CaCopy {
+                    node,
+                    recipient,
+                    signer,
+                    digest,
+                } => {
+                    if format_of(store) < FIELDS {
+                        return Err(Error::Invalid(
+                            "a copy of the CA's key before the store is in format 11".into(),
+                        ));
+                    }
+                    // (The time of this entry, not the latest of any: a node that proves the record from the
+                    // requests of a snapshot has seen fewer entries, and must come to the same one.)
+                    store.ca_copied(CaCopy {
+                        at: proposed_at.unwrap_or_default(),
+                        entry: store.entry_index(),
+                        node,
+                        recipient,
+                        signer,
+                        digest,
+                    })?;
+                    Ok(Done::Nothing)
+                }
+                command => run(store, command),
+            }
         }
     }
 }

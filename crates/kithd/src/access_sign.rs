@@ -3292,11 +3292,48 @@ mod tests {
         assert!(!made_where_asked("/v1/apply") && !made_where_asked("/v1/store/backup/birch"));
     }
 
+    /// A leader that was taken sends a snapshot with a record nobody signed for, or signed by a key that is no
+    /// admin's: refused where signing is required, by the admin's keys as this node has them.
+    #[tokio::test]
+    async fn a_snapshot_with_a_ca_copy_that_no_admin_signed_for_is_refused() {
+        use kith_store::openraft::storage::RaftStateMachine;
+        use kith_store::openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, RaftSnapshotBuilder};
+        let recipient = "ab".repeat(32);
+        let ask = ("*", "birch", recipient.as_str());
+        let other = Ed25519KeyPair::from_seed_unchecked(&[8; 32]).unwrap();
+        let taken: kith_store::Check = Arc::new(|_, _, _| Ok(()));
+        let verify = verifier(Some(CLUSTER.into()), None);
+        let mut required = required_store();
+        kith_store::run(&mut required, Command::MarkFields).unwrap();
+        let machine = |name: &str, check: &kith_store::Check| {
+            let dir = crate::scratch::Scratch::new(name);
+            let machine = kith_store::Machine::open(&dir, Arc::new(|_| {}), check.clone()).unwrap();
+            machine.state.lock().unwrap().store = required.clone();
+            (dir, machine)
+        };
+        let good = ca_entry(&admin(), ask, 1, None);
+        let forged = ca_entry(&other, ask, 2, None);
+        for (second, holds) in [(ca_entry(&admin(), ask, 3, None), true), (forged, false)] {
+            let (_a, mut leader) = machine("kith-ca-copy-leader", &taken);
+            let (_b, behind) = machine("kith-ca-copy-behind", &verify);
+            let entries = [good.clone(), second].into_iter().zip(1..).map(|(command, at)| Entry {
+                log_id: LogId::new(CommittedLeaderId::new(1, 1), at),
+                payload: EntryPayload::Normal(command),
+            });
+            for reply in leader.apply(entries.collect::<Vec<_>>()).await.unwrap() {
+                reply.unwrap();
+            }
+            let snapshot = leader.build_snapshot().await.unwrap();
+            let said = behind.state.lock().unwrap().check_snapshot(&snapshot, &verify);
+            assert_eq!(said.is_ok(), holds, "{said:?}");
+        }
+    }
+
     /// The entry of the format 11 fixture, through the admission a started node asks of it.
     #[tokio::test]
     async fn format_eleven_replays_a_copy_of_the_ca_through_admission() {
-        use openraft::EntryPayload;
-        use openraft::storage::{RaftLogReader, RaftStateMachine};
+        use kith_store::openraft::EntryPayload;
+        use kith_store::openraft::storage::{RaftLogReader, RaftStateMachine};
         let scratch = crate::scratch::Scratch::new("kith-format-eleven-copy");
         for file in ["log.redb", "snapshot.json"] {
             std::fs::copy(std::path::Path::new(CA_COPY).join(file), scratch.join(file)).unwrap();
@@ -3315,8 +3352,8 @@ mod tests {
             reply.unwrap();
         }
         let state = machine.state.lock().unwrap();
-        let [copy] = state.store.ca_copies() else {
-            panic!("one record")
+        let [_, copy] = state.store.ca_copies() else {
+            panic!("one of the snapshot, and this one")
         };
         assert_eq!(copy.signer, crate::pki::hex(admin().public_key().as_ref()));
         assert_eq!(copy.recipient, "9a2db2e23f1504cd");
