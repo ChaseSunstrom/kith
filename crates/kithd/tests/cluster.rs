@@ -1189,8 +1189,11 @@ fn forgotten_key_is_on_no_control_nodes_disk() {
         let body = format!("{{\"id\":\"{id}\"}}");
         ask_as_node(&node.address(), &pki(node), "POST", "/v1/unlock", Some(&body)).1
     };
-    wait_for("gamma to hand out its key", || {
+    // (Each from its own store: beta, where the code is typed, may have them a moment after the others.)
+    wait_for("gamma and beta to hand out the keys", || {
         handed(&nodes[2], &other).contains(&second)
+            && handed(&nodes[1], &one).contains(&first)
+            && handed(&nodes[1], &other).contains(&second)
     });
 
     // The cluster's code, made by the admin over every key, and typed at beta: beta is wiped and
@@ -1381,7 +1384,13 @@ fn a_packages_big_file_outlives_the_leader() {
         .stderr(Stdio::null())
         .status();
     let _ = alpha.child.wait();
-    let named = beta.ok(&["get", "package/web-1.0.0", "-o", "yaml"]);
+    // (beta may be the third, which has it from the next leader.)
+    let mut named = String::new();
+    wait_for("the package on beta", || {
+        let (code, said, _) = beta.kith(&["get", "package/web-1.0.0", "-o", "yaml"]);
+        named = said;
+        code == 0
+    });
     assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains("xxxxxxxx"));
     let release = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: r }\nspec: { package: { name: web } }\n";
     std::fs::write(beta.dir.join("release.yaml"), release).unwrap();
