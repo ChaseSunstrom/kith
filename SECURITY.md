@@ -725,6 +725,7 @@ that holds it is lost.
   node as its disk, or a Volume of `kith-system` on that path reads `ca.key` as root does. So whoever has the
   admin's passphrase, and a certificate or a socket to use it with, has the CA. What closes those roads is the node's own policy, which no API reaches: `--node-policy hardened` on the node
   that holds the CA. There `ca-copy` is off too, until the owner names it at the machine.
+  It closes these; nobody has shown yet that there is no other way for the admin's key to root on a hardened node.
 - **What a copy takes.** The admin's signature, always: at the local socket and where signing is open too. The
   signature names the node and the recovery key, so it serves for no other node, key or cluster, and once. The node
   must hold the CA, and its policy must have `ca-copy` on. No node relays the request.
