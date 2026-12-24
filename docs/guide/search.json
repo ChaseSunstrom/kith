@@ -182,6 +182,7 @@
 {"u":"adr-privilege.html#what-is-built","t":"kithd in two parts: what reads the network holds no root","h":"What is built"},
 {"u":"adr-privilege.html#the-requests","t":"kithd in two parts: what reads the network holds no root","h":"The requests"},
 {"u":"adr-privilege.html#hot-paths-what-crosses-how-often","t":"kithd in two parts: what reads the network holds no root","h":"Hot paths: what crosses, how often"},
+{"u":"adr-privilege.html#kithds-own-state-t-1847","t":"kithd in two parts: what reads the network holds no root","h":"kithd's own state (T-1847)"},
 {"u":"adr-privilege.html#the-nodes-own-policy","t":"kithd in two parts: what reads the network holds no root","h":"The node's own policy"},
 {"u":"adr-privilege.html#when-a-part-dies","t":"kithd in two parts: what reads the network holds no root","h":"When a part dies"},
 {"u":"adr-privilege.html#step-a-which-ships-by-itself","t":"kithd in two parts: what reads the network holds no root","h":"Step A, which ships by itself"},

@@ -3001,6 +3001,28 @@ fn public_key_checked(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+impl RemotePeerSpec {
+    /// What a new RemotePeer must meet beyond its shape (`Resource::submitted`, not `check`: replay runs
+    /// `check` again and takes one an older binary logged; the node leaves such a peer out).
+    pub fn submitted(&self) -> Result<(), String> {
+        match self.public_key.bytes().take(43).all(|b| b == b'A') {
+            true => Err("publicKey: all zeros, which is nobody's key".into()),
+            false => Ok(()),
+        }
+    }
+}
+
+impl AccessLevelSpec {
+    /// What a new AccessLevel must meet beyond its shape, as [`RemotePeerSpec::submitted`].
+    pub fn submitted(&self) -> Result<(), String> {
+        let dns = self.dns.as_deref().unwrap_or_default();
+        match dns.parse::<std::net::IpAddr>() {
+            Ok(at) if !one_machine(at) => Err(format!("dns: `{dns}` is not the address of one machine to ask")),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The IPv4 ranges a network may not lie over: the people's, and the pods' default (`--pod-range`
 /// moves the pods', and kithd checks that at start). Their IPv6 ranges are the cluster's own, and
 /// kithd refuses those in the AccessLevel's status.
@@ -3019,6 +3041,13 @@ fn taken_range(net: &str) -> Option<String> {
         let overlaps = (u32::from(address) & mask) == (u32::from(range) & mask);
         overlaps.then(|| format!("networks: `{net}` overlaps the {name} range {range}/{bits}"))
     })
+}
+
+/// Whether `at` can be one machine's address: not the unspecified one, nor a multicast group (nor one of
+/// those written as IPv6).
+pub fn one_machine(at: std::net::IpAddr) -> bool {
+    let at = at.to_canonical();
+    !at.is_unspecified() && !at.is_multicast()
 }
 
 impl Spec for AccessLevelSpec {

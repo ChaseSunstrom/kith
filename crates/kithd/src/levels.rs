@@ -10,10 +10,11 @@
 use crate::Shared;
 use crate::exits::Held;
 use kith_api::Resource;
-use kith_api::kinds::{AccessLevelSpec, Protocol, RemotePeerSpec, ServiceSpec};
+use kith_api::kinds::{AccessLevelSpec, Protocol, RemotePeerSpec, ServiceSpec, one_machine};
 use kith_api::store::Store;
 use kith_mesh::people::{Internet, Level, Person};
 use kith_mesh::{Key, Peer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -37,7 +38,12 @@ pub struct Config {
     pub api: u16,
     /// The pods' IPv4 range (`--pod-range`): no level's network lies over it, nor over the people's.
     pub pods: (Ipv4Addr, u8),
+    /// The public key of the people's device here, once it is up: nobody else's.
+    pub own: Option<Key>,
 }
+
+/// The public key of the people's device, set before [`DEVICE_UP`] is.
+pub static OWN_KEY: std::sync::Mutex<Option<Key>> = std::sync::Mutex::new(None);
 
 /// `--people-networks`: `ADDRESS/LENGTH`, IPv4 or IPv6, never `/0` (that is the internet's).
 pub fn network(text: &str) -> Result<(IpAddr, u8), String> {
@@ -93,6 +99,7 @@ pub fn reach(store: &Store, prefixes: (Ipv6Addr, Ipv6Addr), node: &str) -> Reach
         networks: Vec::new(),
         api: 0,
         pods: (Ipv4Addr::UNSPECIFIED, 32),
+        own: None,
     };
     // (No Exits either: a level's internet is not what a Service listener asks.)
     let asked = wanted(store, prefixes, node, &config, Vec::new(), &Held::new());
@@ -122,10 +129,35 @@ fn tcp_ports(service: &Resource) -> Vec<u16> {
     let ports: BTreeSet<u16> = spec
         .ports
         .iter()
-        .filter(|port| port.protocol != Some(Protocol::Udp))
+        .filter(|port| port.protocol != Some(Protocol::Udp) && port.port != 0)
         .map(|port| port.port)
         .collect();
     ports.into_iter().collect()
+}
+
+/// Why no level of this node reaches the network `parsed`, written `net`: it is over a range of the
+/// cluster's own, or in none of the networks this node was started with.
+fn not_reached(net: &str, parsed: (IpAddr, u8), prefixes: (Ipv6Addr, Ipv6Addr), config: &Config) -> Option<String> {
+    // (The store refuses these IPv4 ranges at the Apply; a status or a stored level of an older
+    // kithd is not trusted to have been through that.)
+    let taken = [
+        (Ipv4Addr::new(100, 89, 0, 0), 16),
+        (Ipv4Addr::new(100, 88, 0, 0), 16),
+        config.pods,
+    ]
+    .into_iter()
+    .map(|(address, bits)| (IpAddr::V4(address), bits))
+    .find(|taken| within(*taken, parsed) || within(parsed, *taken));
+    if let Some(why) = crate::people::over(net, prefixes.0, prefixes.1) {
+        return Some(why);
+    }
+    if let Some((range, bits)) = taken {
+        return Some(format!(
+            "network `{net}` overlaps the pods' or the people's range {range}/{bits}"
+        ));
+    }
+    let outside = !config.networks.iter().any(|outer| within(*outer, parsed));
+    outside.then(|| format!("network `{net}` is not in this node's --people-networks"))
 }
 
 /// One AccessLevel as the table has it, with what was left out of it: its `internet` too, which
@@ -177,34 +209,15 @@ fn level_of(
             notes.push(format!("level {name}: network `{net}` is not ADDRESS/LENGTH"));
             continue;
         };
-        // (The store refuses these IPv4 ranges at the Apply; a status or a stored level of an older
-        // kithd is not trusted to have been through that.)
-        let taken = [
-            (Ipv4Addr::new(100, 89, 0, 0), 16),
-            (Ipv4Addr::new(100, 88, 0, 0), 16),
-            config.pods,
-        ]
-        .into_iter()
-        .map(|(address, bits)| (IpAddr::V4(address), bits))
-        .find(|taken| within(*taken, parsed) || within(parsed, *taken));
-        if let Some(why) = crate::people::over(net, mesh, people64) {
-            notes.push(format!("level {name}: {why}"));
-        } else if let Some((range, bits)) = taken {
-            notes.push(format!(
-                "level {name}: network `{net}` overlaps the pods' or the people's range {range}/{bits}"
-            ));
-        } else if !config.networks.iter().any(|outer| within(*outer, parsed)) {
-            notes.push(format!(
-                "level {name}: network `{net}` is not in this node's --people-networks"
-            ));
-        } else {
-            networks.push(parsed);
+        match not_reached(net, parsed, (mesh, people64), config) {
+            Some(why) => notes.push(format!("level {name}: {why}")),
+            None => networks.push(parsed),
         }
     }
     let resolver = spec.dns.as_deref().and_then(|dns| {
-        let parsed = dns.parse::<IpAddr>().ok();
+        let parsed = dns.parse::<IpAddr>().ok().filter(|at| one_machine(*at));
         if parsed.is_none() {
-            notes.push(format!("level {name}: dns `{dns}` is not an address"));
+            notes.push(format!("level {name}: dns `{dns}` is not the address of one machine"));
         }
         parsed
     });
@@ -252,7 +265,18 @@ struct Candidate {
     peer: Peer,
 }
 
-fn candidate(resource: &Resource, node: &str, people64: Ipv6Addr, notes: &mut Vec<String>) -> Option<Candidate> {
+/// Whether `key` can be a person's: it is one, and not that of the device they come to (`own`).
+fn anothers(key: &Key, own: Option<Key>) -> bool {
+    *key != [0; 32] && own != Some(*key)
+}
+
+fn candidate(
+    resource: &Resource,
+    node: &str,
+    people64: Ipv6Addr,
+    own: Option<Key>,
+    notes: &mut Vec<String>,
+) -> Option<Candidate> {
     use base64::Engine as _;
     let spec = kith_yaml::from_value::<RemotePeerSpec>(&resource.spec).ok()?;
     let name = resource.metadata.name.clone();
@@ -270,13 +294,7 @@ fn candidate(resource: &Resource, node: &str, people64: Ipv6Addr, notes: &mut Ve
         return None;
     };
     let offset = u16::from_be_bytes([high, low]);
-    let six = u128::from(v6);
-    // (Not the first two addresses of the range, nor its last: docs/adr-people.md, Review 5.)
-    if !(2..0xffff).contains(&offset)
-        || six >> 64 != u128::from(people64) >> 64
-        || (six as u64) < 2
-        || six as u64 == u64::MAX
-    {
+    if !a_persons(people64, offset, v6) {
         notes.push(format!("peer {name}: {v4} and {v6} are not the people's to give"));
         return None;
     }
@@ -287,6 +305,10 @@ fn candidate(resource: &Resource, node: &str, people64: Ipv6Addr, notes: &mut Ve
         notes.push(format!("peer {name}: its public key is not 32 bytes"));
         return None;
     };
+    if !anothers(&key, own) {
+        notes.push(format!("peer {name}: its public key is all zeros, or this node's own"));
+        return None;
+    }
     Some(Candidate {
         name,
         level: spec.level.clone(),
@@ -320,7 +342,7 @@ pub fn wanted(
     let mut notes = Vec::new();
     let all: Vec<Candidate> = store
         .list(Some("RemotePeer"))
-        .filter_map(|resource| candidate(resource, node, people64, &mut notes))
+        .filter_map(|resource| candidate(resource, node, people64, config.own, &mut notes))
         .collect();
     let clash = |one: &Candidate| {
         all.iter().any(|other| {
@@ -344,6 +366,7 @@ pub fn wanted(
             continue;
         }
         let level = specs.entry(one.level.clone()).or_insert_with(|| {
+            kith_api::check_name(&one.level).ok()?;
             let resource = store.get(&format!("AccessLevel/{}", one.level))?;
             kith_yaml::from_value(&resource.spec).ok()
         });
@@ -351,6 +374,10 @@ pub fn wanted(
             notes.push(format!("peer {}: level {} is not there: left out", one.name, one.level));
             continue;
         };
+        if out.levels.len() >= MOST_LEVELS && !out.levels.iter().any(|(name, _)| *name == one.level) {
+            notes.push(format!("peer {}: more than {MOST_LEVELS} levels: left out", one.name));
+            continue;
+        }
         if !out.levels.iter().any(|(name, _)| *name == one.level) {
             let (level, said) = level_of(store, spec, &one.level, (mesh, people64), config, exits);
             notes.extend(said);
@@ -398,6 +425,307 @@ pub fn wanted_now(
             .push("the store is not current: no people's peers until it hears its leader again".into());
     }
     asked
+}
+
+/// Whether `v6` may be a person's: in the people's range, and neither the first two addresses nor the last of
+/// it (docs/adr-people.md, Review 5); and so the place `offset` in 100.89.0.0/16.
+fn a_persons(people64: Ipv6Addr, offset: u16, v6: Ipv6Addr) -> bool {
+    let six = u128::from(v6);
+    (2..0xffff).contains(&offset)
+        && six >> 64 == u128::from(people64) >> 64
+        && (six as u64) >= 2
+        && six as u64 != u64::MAX
+}
+
+/// [`Wanted`] as a serving part asks it of its root part (`--split`, T-1092): what is the store's to say, by
+/// names and numbers. The device, the marks, the chains, the addresses and the rules are made of it there
+/// ([`Asked::held_to`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    stale: bool,
+    levels: Vec<AskedLevel>,
+    people: Vec<AskedPerson>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedLevel {
+    name: String,
+    networks: Vec<(IpAddr, u8)>,
+    services: Vec<(Ipv6Addr, Vec<u16>)>,
+    /// Whether it reaches kithd's API here: on which port is the node's own to say.
+    api: bool,
+    resolver: Option<IpAddr>,
+    /// The home's. (An Exit's is on no node with a root part of its own.)
+    internet: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedPerson {
+    level: String,
+    offset: u16,
+    v6: Ipv6Addr,
+    key: Key,
+}
+
+impl Asked {
+    pub fn of(wanted: &Wanted) -> Asked {
+        let level = |(name, level): &(String, Level)| AskedLevel {
+            name: name.clone(),
+            networks: level.networks.clone(),
+            services: level.services.clone(),
+            api: level.api.is_some(),
+            resolver: level.resolver,
+            internet: level.internet == Internet::Home,
+        };
+        let person = |(person, peer): &(Person, Peer)| {
+            Some(AskedPerson {
+                level: person.level.clone(),
+                offset: person.offset,
+                v6: person.v6?,
+                key: peer.key,
+            })
+        };
+        Asked {
+            stale: wanted.stale,
+            levels: wanted.levels.iter().map(level).collect(),
+            people: wanted.people.iter().filter_map(person).collect(),
+        }
+    }
+
+    /// What the kernel is made to be of it, or why none of it is: anything the node would not have made of a
+    /// store itself ([`wanted`], which leaves out what is refused here: what it makes is always taken). `links`
+    /// are the node's own networks.
+    pub fn held_to(
+        self,
+        config: &Config,
+        (mesh, people64): (Ipv6Addr, Ipv6Addr),
+        links: Vec<(IpAddr, u8)>,
+    ) -> Result<Wanted, String> {
+        let mut out = Wanted {
+            stale: self.stale,
+            links,
+            ..Wanted::default()
+        };
+        if self.levels.len() > MOST_LEVELS {
+            return Err(format!("{} levels: at most {MOST_LEVELS}", self.levels.len()));
+        }
+        // (By name, whether each has the home's internet.)
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
+        for level in self.levels {
+            let name = level.name;
+            kith_api::check_name(&name).map_err(|e| format!("a level's name: {e}"))?;
+            if names.insert(name.clone(), level.internet).is_some() {
+                return Err(format!("level {name}: twice"));
+            }
+            for (address, length) in &level.networks {
+                let net = format!("{address}/{length}");
+                let parsed = network(&net).map_err(|e| format!("level {name}: network `{net}`: {e}"))?;
+                if let Some(why) = not_reached(&net, parsed, (mesh, people64), config) {
+                    return Err(format!("level {name}: {why}"));
+                }
+            }
+            for (address, ports) in &level.services {
+                // (No port is every port to the table.)
+                if !kith_mesh::is_service_address(mesh, *address) || ports.is_empty() || ports.contains(&0) {
+                    return Err(format!(
+                        "level {name}: {address}: no Service of the cluster's with its ports"
+                    ));
+                }
+            }
+            if level.resolver.is_some_and(|at| !one_machine(at)) {
+                return Err(format!("level {name}: its dns is no address to ask"));
+            }
+            let made = Level {
+                networks: level.networks,
+                services: level.services,
+                api: level.api.then_some(config.api),
+                resolver: level.resolver,
+                internet: if level.internet { Internet::Home } else { Internet::None },
+            };
+            out.levels.push((name, made));
+        }
+        let (mut offsets, mut sixes, mut keys) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for person in self.people {
+            let AskedPerson { level, offset, v6, key } = person;
+            if !a_persons(people64, offset, v6) {
+                return Err(format!("{v6} at {offset:#06x}: not the people's to give"));
+            }
+            if !anothers(&key, config.own) || !offsets.insert(offset) || !sixes.insert(v6) || !keys.insert(key) {
+                return Err(format!("{v6}: its address or key is another's, or the node's own"));
+            }
+            let Some(internet) = names.get(&level) else {
+                return Err(format!("{v6}: level {level} is not there"));
+            };
+            let [high, low] = offset.to_be_bytes();
+            let v4 = Ipv4Addr::new(100, 89, high, low);
+            if *internet {
+                out.internet.insert(v4, 254);
+            }
+            let peer = Peer {
+                key,
+                endpoint: None,
+                allowed: vec![(IpAddr::V4(v4), 32), (IpAddr::V6(v6), 128)],
+                keepalive: 0,
+            };
+            let person = Person {
+                level,
+                offset,
+                v4: Some(v4),
+                v6: Some(v6),
+            };
+            out.people.push((person, peer));
+        }
+        Ok(out)
+    }
+}
+
+/// The people's device of a node whose root part is a process of its own, as that has it.
+pub struct Part {
+    config: Config,
+    port: u16,
+    /// What makes the table (the tests' kernel has no masquerade).
+    table: Table,
+    /// The mesh's range and the people's, told once, with what is set of the device.
+    up: Option<((Ipv6Addr, Ipv6Addr), Tend)>,
+    /// When a pass was asked last, while anybody may be on the device.
+    asked: Option<Instant>,
+}
+
+/// The most levels one node holds.
+const MOST_LEVELS: usize = 8192;
+
+/// How long the people stay on the device with no pass asked: a serving part that serves asks one each
+/// [`EVERY`]. One that hangs would else keep in who was put out meanwhile.
+const LAPSED: Duration = Duration::from_secs(4 * EVERY.as_secs());
+
+impl Part {
+    /// For a node whose own arguments are these.
+    pub fn new(config: Config, port: u16) -> Part {
+        let table = kith_mesh::people::send;
+        Part {
+            config,
+            port,
+            table,
+            up: None,
+            asked: None,
+        }
+    }
+
+    /// The device up ([`crate::people::up`], `forward` first as there) for a cluster of these ranges: its
+    /// public key.
+    pub fn up(
+        &mut self,
+        state: &std::path::Path,
+        prefixes: (Ipv6Addr, Ipv6Addr),
+        forward: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Key, String> {
+        let (mesh, people64) = (u128::from(prefixes.0), u128::from(prefixes.1));
+        // (As both are made of the cluster's CA: `people::prefix`.)
+        let sane = people64 >> 120 == 0xfd && people64 as u64 == 0 && people64 >> 80 != mesh >> 80;
+        if !sane || self.up.as_ref().is_some_and(|(had, _)| *had != prefixes) {
+            return Err(format!(
+                "{}/64: not the people's range of this node's cluster",
+                prefixes.1
+            ));
+        }
+        // (A range of the home's own would send what this node has for it to whom the asker chose.)
+        if let Some(card) = card_in(prefixes.1)? {
+            return Err(format!("{}/64: {card} of this node has an address in it", prefixes.1));
+        }
+        let table = || {
+            forward()?;
+            (self.table)(prefixes.1, &[], &[], &self.config.interface, &[]).map_err(crate::people::no_masquerade)
+        };
+        let key = crate::people::up_with(state, self.port, prefixes.1, table).map_err(|e| e.to_string())?;
+        // (The device is made anew with nobody on it, whoever was: what is set of it begins anew too.)
+        self.asked = None;
+        let kernel = Kernel {
+            table: self.table,
+            ..Kernel::real()
+        };
+        let tend = Tend::new(kernel, prefixes.1, self.config.interface.clone());
+        self.up = Some((prefixes, tend));
+        self.config.own = Some(key);
+        Ok(key)
+    }
+
+    /// One pass for `asked`: what could not be done. An asker that asks what it may not has nobody on the
+    /// device: what was there is not left for it.
+    pub fn pass(&mut self, asked: Asked) -> Result<Vec<String>, String> {
+        let (prefixes, tend) = self.up.as_mut().ok_or("the people's device is not up")?;
+        let (wanted, refused) = match asked.held_to(&self.config, *prefixes, own_links()) {
+            Ok(wanted) => (wanted, None),
+            Err(why) => (nobody(), Some(format!("refused: {why}: no people"))),
+        };
+        let notes = tend_once(tend, &wanted).ok_or("the people's device is not up")?;
+        // (A refused one took everybody off, and is no sign of a part that serves.)
+        self.asked = refused.is_none().then(Instant::now).or(self.asked);
+        Ok(refused.into_iter().chain(notes).collect())
+    }
+
+    /// Takes everybody off the device where no good pass was asked for [`LAPSED`]. (Tried again at the next
+    /// look where it fails; the next pass puts back who is still let in.)
+    pub fn lapse(&mut self) {
+        let Some(at) = self.asked else { return };
+        if at.elapsed() < LAPSED {
+            return;
+        }
+        let long = format!("has said nothing of them for {} s", at.elapsed().as_secs());
+        self.let_nobody(&long);
+    }
+
+    /// Everybody off the device, because the serving part `does` what it does; back with its next pass.
+    pub fn let_nobody(&mut self, does: &str) {
+        let (Some((_, tend)), Some(_)) = (&mut self.up, self.asked) else {
+            return;
+        };
+        let notes = tend_once(tend, &nobody());
+        for note in notes.iter().flatten() {
+            eprintln!("kithd: people: {note}");
+        }
+        if notes.is_none() || tend.device.is_empty() {
+            self.asked = None;
+            eprintln!("kithd: people: nobody is let in: the serving part {does}");
+        }
+    }
+}
+
+/// Nobody wanted, for now: the store's list is not known.
+fn nobody() -> Wanted {
+    Wanted {
+        stale: true,
+        ..Wanted::default()
+    }
+}
+
+/// [`tend_once`] where the root part is a process of its own: it makes the pass.
+fn ask_once(w: &Wanted) -> Option<Vec<String>> {
+    let _tending = TENDING.lock().unwrap_or_else(|e| e.into_inner());
+    DEVICE_UP.load(Ordering::Acquire).then(|| {
+        let said = crate::root_part::more::people(&Asked::of(w));
+        let said = said.unwrap_or_else(|why| vec![why]);
+        w.notes.iter().cloned().chain(said).collect()
+    })
+}
+
+/// The card of this node, but for the people's device, that has an address in the /64 of `range`.
+fn card_in(range: Ipv6Addr) -> Result<Option<String>, String> {
+    let all = nix::ifaddrs::getifaddrs().map_err(|e| format!("{range}/64: this node's addresses: {e}"))?;
+    let of = |at: Ipv6Addr| u128::from(at) >> 64;
+    let found = all
+        .filter(|card| card.interface_name != kith_mesh::people::DEVICE)
+        .find(|card| {
+            let six = card
+                .address
+                .as_ref()
+                .and_then(|at| at.as_sockaddr_in6().map(|at| at.ip()));
+            six.is_some_and(|at| of(at) == of(range))
+        })
+        .map(|card| card.interface_name);
+    Ok(found)
 }
 
 /// The node's own IPv4 networks, but not the people's device's: what a level's `-out` never reaches.
@@ -694,13 +1022,20 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
         crate::people::prefix(&cluster.me.ca),
     );
     let node = format!("Node/{}", cluster.me.name);
+    let mut config = config;
     let mut tend = Tend::new(Kernel::real(), prefixes.1, config.interface.clone());
     let mut generation = shared.generation.subscribe();
     let mut last: Option<(Wanted, Instant)> = None;
     loop {
         let up = DEVICE_UP.load(Ordering::Acquire);
         if up {
-            let links = own_links();
+            config.own = *OWN_KEY.lock().unwrap_or_else(|e| e.into_inner());
+            // (The root part looks for itself, where it is a process of its own.)
+            let links = if crate::split::serving() {
+                Vec::new()
+            } else {
+                own_links()
+            };
             // (The exits before the store: neither lock is held with the other.)
             let held = shared.exits.lock().expect("nothing panics holding the exits").held();
             let current = crate::raft::current(&shared);
@@ -722,7 +1057,10 @@ pub async fn run(shared: Arc<Shared>, config: Option<Config>, mut stopping: watc
             if due {
                 // (Netlink, the nft batch and conntrack block: not on the runtime's threads.)
                 let work = tokio::task::spawn_blocking(move || {
-                    let notes = tend_once(&mut tend, &asked);
+                    let notes = match crate::split::serving() {
+                        true => ask_once(&asked),
+                        false => tend_once(&mut tend, &asked),
+                    };
                     (tend, asked, notes)
                 })
                 .await;
@@ -765,7 +1103,7 @@ pub(crate) mod tests {
     use base64::Engine as _;
     use kith_store::Command;
 
-    fn ids() -> (Ipv6Addr, Ipv6Addr) {
+    pub(crate) fn ids() -> (Ipv6Addr, Ipv6Addr) {
         (kith_mesh::prefix(b"a cluster"), crate::people::prefix("a cluster"))
     }
 
@@ -809,6 +1147,7 @@ pub(crate) mod tests {
             networks: networks.iter().map(|net| network(net).unwrap()).collect(),
             api: 7443,
             pods: (Ipv4Addr::new(172, 20, 0, 0), 16),
+            own: None,
         }
     }
 
@@ -1149,6 +1488,189 @@ pub(crate) mod tests {
         assert!(within(network("fd00::/8").unwrap(), network("fd12::/32").unwrap()));
     }
 
+    pub(crate) fn home() -> Config {
+        Config {
+            interface: "kith0".into(),
+            networks: vec![network("192.168.4.0/22").unwrap()],
+            api: 7443,
+            pods: (Ipv4Addr::new(100, 88, 0, 0), 16),
+            own: Some([9; 32]),
+        }
+    }
+
+    /// A root part's side whose kernel takes no table, so that no test makes one.
+    pub(crate) fn no_table() -> Part {
+        Part {
+            table: |_, _, _, _, _| Err(std::io::Error::other("no table")),
+            ..Part::new(home(), 51821)
+        }
+    }
+
+    /// What a serving part sends is what the store asks, and the root part makes the same of it: nothing is
+    /// lost on the way, and nothing but its numbers and names is taken from it.
+    #[test]
+    fn people_asked_of_the_root_part_are_the_stores() {
+        let mut store = Store::default();
+        let spec =
+            "{ services: ['default/web'], api: true, dns: '192.0.2.53', internet: true, networks: ['192.168.4.0/24'] }";
+        apply(&mut store, &level_yaml("family", spec));
+        apply(&mut store, &level_yaml("guests", "{ services: ['default/web'] }"));
+        apply(&mut store, &service_yaml("web", "[{ port: 80 }]"));
+        for (name, level, n) in [("phone", "family", 1), ("tablet", "family", 2), ("guest", "guests", 3)] {
+            apply(&mut store, &peer_yaml(name, "n1", level, n));
+        }
+        settle(&mut store);
+        let links = vec![network("10.1.0.0/16").unwrap()];
+        let asked = wanted(&store, ids(), "n1", &home(), links.clone(), &Held::new());
+        assert!(
+            asked.people.len() == 3 && asked.internet.len() == 2 && asked.notes.is_empty(),
+            "{asked:?}"
+        );
+        let sent = serde_json::to_vec(&Asked::of(&asked)).unwrap();
+        let read: Asked = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(read.held_to(&home(), ids(), links).unwrap(), asked);
+        // A field more is another version's, and is not read past.
+        let mut more: Value = serde_json::from_slice(&sent).unwrap();
+        more["people"][0]["endpoint"] = "192.0.2.1:1".into();
+        assert!(serde_json::from_value::<Asked>(more).is_err());
+    }
+
+    /// Whatever the store holds, what is asked of it is taken: one entry that is wrong costs itself, and
+    /// nobody else. (A store of an older kithd, or a status written by hand, may hold what no Apply takes.)
+    #[test]
+    fn people_one_wrong_entry_costs_nobody_else() {
+        let mut store = Store::default();
+        let good = "{ services: ['default/web', 'default/odd'], dns: '192.0.2.53', networks: ['192.168.4.0/24'] }";
+        for name in ["family", "zero", "group", "mapped", "wide"] {
+            apply(&mut store, &level_yaml(name, good));
+        }
+        apply(&mut store, &service_yaml("web", "[{ port: 80 }]"));
+        apply(&mut store, &service_yaml("odd", "[{ port: 81 }]"));
+        let levels = ["family", "zero", "group", "mapped", "wide", "family", "family"];
+        for (n, level) in levels.into_iter().enumerate() {
+            let n = n as u8 + 1;
+            apply(&mut store, &peer_yaml(&format!("phone-{n}"), "n1", level, n));
+        }
+        settle(&mut store);
+        // (Past the checks, which are of what is read, not of what is stored.)
+        let mut write = |key: &str, field: &str, value: Value| {
+            let mut whole = serde_json::to_value(&store).unwrap();
+            let spec = &mut whole["resources"][key].as_array_mut().unwrap().last_mut().unwrap()["resource"]["spec"];
+            assert!(spec.is_object(), "{key}");
+            spec[field] = value;
+            store = serde_json::from_value(whole).unwrap();
+        };
+        for (level, dns) in [("zero", "0.0.0.0"), ("group", "ff02::fb"), ("mapped", "::ffff:0.0.0.0")] {
+            write(&format!("AccessLevel/{level}"), "dns", dns.into());
+        }
+        let wide = serde_json::json!(["0.0.0.0/0", "fd00::/8", "10.0.0.0/8", "x"]);
+        write("AccessLevel/wide", "networks", wide);
+        write("Service/default/odd", "ports", serde_json::json!([{ "port": 0 }]));
+        write("RemotePeer/phone-6", "publicKey", key(0).into());
+        write("RemotePeer/phone-7", "publicKey", key(9).into());
+        let asked = wanted(&store, ids(), "n1", &home(), Vec::new(), &Held::new());
+        assert_eq!((asked.people.len(), asked.levels.len()), (5, 5), "{:?}", asked.notes);
+        for said in [
+            "phone-6",
+            "phone-7",
+            "zero: dns",
+            "group: dns",
+            "mapped: dns",
+            "wide: network",
+        ] {
+            assert!(
+                asked.notes.iter().any(|note| note.contains(said)),
+                "{said}: {:?}",
+                asked.notes
+            );
+        }
+        let resolvers = asked.levels.iter().filter(|(_, level)| level.resolver.is_some());
+        assert_eq!(resolvers.count(), 2);
+        let taken = Asked::of(&asked).held_to(&home(), ids(), Vec::new()).unwrap();
+        assert_eq!((&taken.people, &taken.levels), (&asked.people, &asked.levels));
+        // Of a store that is not current: nobody, and no error.
+        let old = wanted_now(false, &store, ids(), "n1", &home(), Vec::new(), &Held::new());
+        let taken = Asked::of(&old).held_to(&home(), ids(), Vec::new()).unwrap();
+        assert!(taken.people.is_empty() && taken.stale);
+    }
+
+    #[test]
+    fn people_are_given_no_range_this_node_is_in_already() {
+        let six = std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default();
+        if six
+            .lines()
+            .any(|line| line.starts_with("00000000000000000000000000000001 "))
+        {
+            assert_eq!(card_in("::".parse().unwrap()).unwrap().as_deref(), Some("lo"));
+        }
+        assert_eq!(card_in(ids().1), Ok(None));
+    }
+
+    #[test]
+    fn people_the_root_part_makes_nobody_of() {
+        let (mesh, people64) = ids();
+        let six = |id: u64| Ipv6Addr::from(u128::from(people64) | u128::from(id));
+        let one = |offset: u16, v6: Ipv6Addr, key: u8| AskedPerson {
+            level: "family".into(),
+            offset,
+            v6,
+            key: [key; 32],
+        };
+        let family = || AskedLevel {
+            name: "family".into(),
+            networks: vec![network("192.168.4.0/24").unwrap()],
+            services: vec![(kith_mesh::service_address(mesh, "default", "web"), vec![80])],
+            api: false,
+            resolver: None,
+            internet: false,
+        };
+        let asked = |levels: Vec<AskedLevel>, people: Vec<AskedPerson>| {
+            let stale = false;
+            Asked { stale, levels, people }.held_to(&home(), (mesh, people64), Vec::new())
+        };
+        assert!(asked(vec![family()], vec![one(2, six(2), 1), one(3, six(3), 2)]).is_ok());
+        for (why, people) in [
+            ("the node's own address", vec![one(1, six(2), 1)]),
+            ("the range's first", vec![one(0, six(2), 1)]),
+            ("the range's last", vec![one(0xffff, six(2), 1)]),
+            ("the node's own IPv6", vec![one(2, six(1), 1)]),
+            (
+                "the mesh's address",
+                vec![one(2, kith_mesh::node_address(mesh, "n2"), 1)],
+            ),
+            ("no key", vec![one(2, six(2), 0)]),
+            ("the node's own key", vec![one(2, six(2), 9)]),
+            ("one key twice", vec![one(2, six(2), 1), one(3, six(3), 1)]),
+            ("one address twice", vec![one(2, six(2), 1), one(2, six(3), 2)]),
+            ("one IPv6 twice", vec![one(2, six(2), 1), one(3, six(2), 2)]),
+            (
+                "a level that is not there",
+                vec![AskedPerson {
+                    level: "other".into(),
+                    ..one(2, six(2), 1)
+                }],
+            ),
+        ] {
+            assert!(asked(vec![family()], people).is_err(), "{why}");
+        }
+        let with = |change: &dyn Fn(&mut AskedLevel)| {
+            let mut level = family();
+            change(&mut level);
+            asked(vec![level], Vec::new()).is_err()
+        };
+        assert!(!with(&|_| {}));
+        for net in ["10.0.0.0/8", "192.168.0.0/16", "100.88.1.0/24", "100.89.0.0/24"] {
+            assert!(with(&|level| level.networks = vec![network(net).unwrap()]), "{net}");
+        }
+        assert!(with(&|level| level.networks = vec![("192.168.4.0".parse().unwrap(), 0)]));
+        assert!(with(&|level| level.networks = vec![(mesh.into(), 64)]));
+        assert!(with(&|level| level.services[0].1.clear()), "no port is every port");
+        assert!(with(&|level| level.services[0].0 = kith_mesh::node_address(mesh, "n2")));
+        assert!(with(&|level| level.resolver = Some("224.0.0.1".parse().unwrap())));
+        assert!(with(&|level| level.name = "a; drop".into()));
+        assert!(asked(vec![family(), family()], Vec::new()).is_err(), "a level twice");
+    }
+
     // The tests below set up kwg0 in a network namespace of their own (`KITH_E2E=1 unshare -Urn`),
     // one at a time.
     // (`people::tests::people_device` takes it too: it is in the same namespace.)
@@ -1229,6 +1751,61 @@ pub(crate) mod tests {
                 .collect(),
             ..Wanted::default()
         }
+    }
+
+    /// The root part's side whole, on a kernel: up for one cluster and no other, people on, and nobody left on
+    /// the device for an asker that asks what it may not.
+    #[test]
+    fn people_part_holds_the_device() {
+        let Some((_guard, state)) = alone() else { return };
+        let mut part = Part {
+            table: kith_mesh::people::send_without_masquerade,
+            ..Part::new(home(), 51821)
+        };
+        let asked = |offsets: &[u16]| Asked::of(&asks(offsets, Vec::new()));
+        assert!(part.pass(asked(&[2])).is_err(), "it is not up");
+        assert!(
+            part.up(&state, (ids().0, "2001:db8::".parse().unwrap()), || Ok(()))
+                .is_err()
+        );
+        assert!(
+            part.up(&state, (ids().0, ids().0), || Ok(())).is_err(),
+            "the mesh's own range"
+        );
+        let key = part.up(&state, ids(), || Ok(())).unwrap();
+        assert_eq!(part.up(&state, ids(), || Ok(())), Ok(key), "asked again it is the same");
+        let other = crate::people::prefix("another cluster");
+        assert!(part.up(&state, (ids().0, other), || Ok(())).is_err());
+        assert_eq!(part.pass(asked(&[2, 3])), Ok(Vec::new()));
+        assert_eq!((peers_on_device(), internet_rules().len()), (2, 2));
+        let mut wrong = asked(&[2, 3]);
+        wrong.people[1].key = key;
+        let said = part.pass(wrong).unwrap();
+        assert!(
+            said[0].contains("refused") && peers_on_device() == 0 && internet_rules().is_empty(),
+            "{said:?}"
+        );
+        assert_eq!(part.pass(asked(&[3])), Ok(Vec::new()));
+        assert_eq!(peers_on_device(), 1);
+        // Nothing asked for longer than a part that serves would leave it: nobody is on, and the next pass
+        // puts back who is still let in.
+        part.lapse();
+        assert_eq!(peers_on_device(), 1, "it was asked a moment ago");
+        part.asked = Instant::now().checked_sub(LAPSED);
+        part.lapse();
+        assert_eq!((peers_on_device(), internet_rules().len(), part.asked), (0, 0, None));
+        assert_eq!(part.pass(asked(&[3])), Ok(Vec::new()));
+        part.let_nobody("ended");
+        assert_eq!((peers_on_device(), part.asked), (0, None));
+        assert_eq!(
+            part.up(&state, ids(), || Ok(())),
+            Ok(key),
+            "the next serving part asks for it again"
+        );
+        assert_eq!(part.pass(asked(&[3])), Ok(Vec::new()));
+        assert_eq!(peers_on_device(), 1);
+        crate::people::take_away();
+        assert!(part.pass(asked(&[3])).is_err(), "nothing is made again once it is gone");
     }
 
     /// The device starts empty, but conntrack survives the previous daemon.

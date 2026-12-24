@@ -41,6 +41,7 @@ mod socket;
 mod unit;
 
 use more::{More, Rest, Said};
+pub(crate) use socket::late;
 use socket::{Facts, Limits, SPLIT, Socket};
 pub use unit::{Engine, Made};
 
@@ -54,7 +55,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -695,7 +696,19 @@ fn check_mount(mount: &Mount, ground: &Ground, id: &str) -> Result<(), String> {
         (Some(Source::Pod), false) => refused("the pod's own file, mounted read-only or not at all"),
         // (Where the node's policy lets the store name a path, it does: a directory of the host's
         // that an admin named is theirs, and given to no one.)
-        (None, false) if hostpaths => Ok(()),
+        // (Not what holds kithd's own state, or is in it: judged by what is mounted, held or opened here.)
+        (None, false) if hostpaths => match &ground.state {
+            None => Ok(()),
+            Some(state) => {
+                let opened = match &mount.held {
+                    Some(held) => held.fd().try_clone_to_owned(),
+                    None => crate::own_state::open(&real),
+                };
+                let opened = opened.map_err(|e| format!("mount of {}: {e}", host.display()))?;
+                let own = crate::own_state::Own::of(state);
+                own.refusal(&ground.policy, host, opened.as_fd()).map_or(Ok(()), Err)
+            }
+        },
         (Some(Source::Pod), true) => refused(given),
         (None, true) if hostpaths => refused(given),
         (None, _) => refused("not a directory a unit's mounts are made from"),
@@ -736,6 +749,11 @@ pub fn check_unit(id: &str, unit: &Unit, ground: &Ground, owns: &dyn Fn(&Path) -
                 "{}: no claim of this node's granted this device",
                 device.display()
             ));
+        }
+        if let Some(state) = &ground.state
+            && let Some(why) = crate::own_state::Own::of(state).refuses_node(policy, device)
+        {
+            return Err(why);
         }
     }
     match &unit.netns {
@@ -2329,20 +2347,30 @@ pub struct Holding {
 /// The root part of this node on its end of one of the sockets: serves until the serving part's end
 /// is closed.
 pub fn serve_split(holding: &Holding, end: OwnedFd) {
-    let root = Direct::with(
-        Today {
-            pods: Some(&holding.pods),
-            runtime: holding.runtime.as_ref().ok(),
-            units: Some(&holding.units),
-            rest: Some(&holding.rest),
-        },
-        &BOOK,
-    );
     let limits = Limits {
         confined: true,
         ..Limits::default()
     };
-    socket::serve_units(&root, end, &limits, &holding.units);
+    socket::serve_units(&holding.root(), end, &limits, &holding.units);
+}
+
+impl Holding {
+    fn root(&self) -> Direct<'_, Today<'_>> {
+        Direct::with(
+            Today {
+                pods: Some(&self.pods),
+                runtime: self.runtime.as_ref().ok(),
+                units: Some(&self.units),
+                rest: Some(&self.rest),
+            },
+            &BOOK,
+        )
+    }
+
+    /// kithd is told to stop while no serving part runs, which would end what it runs: done here.
+    pub fn end_all(&self) {
+        socket::end_all(&self.root(), &self.units);
+    }
 }
 
 /// An image unpacked from its `manifest` and the layer `files`, as the root part of this node
@@ -5814,13 +5842,14 @@ mod tests {
             let file = regular();
             let dir = std::fs::File::open(state.parent().unwrap()).unwrap();
             let device = null();
-            let (pipe, _held) = UnixStream::pair().unwrap();
+            let (socket, _held) = UnixStream::pair().unwrap();
+            let (_read, pipe) = std::io::pipe().unwrap();
             let create =
                 json!({"Create": {"id": "w_a_b_0_c", "image": Image::default(), "unit": plain(), "volumes": []}});
             let held =
                 json!({"Create": {"id": "w_a_b_0_c", "image": Image::default(), "unit": plain(), "volumes": [0]}});
             let exec = json!({"Exec": {"id": "w_a_b_0_x", "unit": plain()}});
-            let cases: [(Value, Vec<BorrowedFd>, &str); 11] = [
+            let cases: [(Value, Vec<BorrowedFd>, &str); 12] = [
                 // More files than the call takes is refused as it is read, before it is queued...
                 (
                     as_call(ask("127.0.0.1", 0, Proto::Tcp)),
@@ -5836,8 +5865,9 @@ mod tests {
                 // A held volume needs its directory beside the two, and a mount the unit has.
                 (held.clone(), vec![file.as_fd(); 2], "two files"),
                 (held.clone(), vec![file.as_fd(); 3], "has 0 mounts"),
-                (create.clone(), vec![dir.as_fd(), file.as_fd()], "not a file, a pipe"),
-                (exec.clone(), vec![file.as_fd(), device.as_fd()], "not a file, a pipe"),
+                (create.clone(), vec![dir.as_fd(), file.as_fd()], "not a file or a pipe"),
+                (exec.clone(), vec![file.as_fd(), device.as_fd()], "not a file or a pipe"),
+                (exec.clone(), vec![file.as_fd(), socket.as_fd()], "not a file or a pipe"),
                 // A layer that is no regular file would be read for ever.
                 (
                     as_call(unpack_ask(&sha(b"x"), "{}")),
@@ -5856,7 +5886,7 @@ mod tests {
             raw_ask(&end, 10, &create, &[file.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();
             assert_eq!(back["said"]["Ok"]["Made"]["pid"], 0, "{back}");
-            // A pipe and a socket are a unit's output too.
+            // A pipe is a unit's output too.
             let exec = json!({"Exec": {"id": "w_a_b_0_y", "unit": plain()}});
             raw_ask(&end, 11, &exec, &[pipe.as_fd(), file.as_fd()]);
             let (back, _) = raw_back(&end).unwrap();

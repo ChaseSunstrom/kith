@@ -1,6 +1,6 @@
 //! What the store asks of a node with `--split` and it does not do (`split::NOT_YET`), said on the object
 //! that asks it: a Backup that is due, a Volume it gives to other nodes or keeps copies of, a Source it
-//! would fetch, an update of its system. Else each would look as it last was, and nobody would know
+//! would fetch. Else each would look as it last was, and nobody would know
 //! that nothing is done. (What its arguments or its state directory ask, it is not split for at all:
 //! `split::unsplittable`; what a request asks is refused there.)
 //!
@@ -32,12 +32,7 @@ pub async fn run(shared: Arc<crate::Shared>, split: bool, mut stopping: tokio::s
             let held = shared.store.lock().expect("a handler panicked holding the store");
             let mut clusters = held.store.list(Some("Cluster"));
             let house = clusters.any(|cluster| cluster.spec["home"]["address"].is_string());
-            let system = crate::split::told().and_then(|told| told.system.as_ref());
-            let trial = crate::os::on_trial();
-            (
-                writes(&held.store, &me, split, leads, (checked, now), (trial, system)),
-                house,
-            )
+            (writes(&held.store, &me, split, leads, (checked, now)), house)
         };
         // (Held by the leader alone, and no object says who holds it but once somebody does.)
         if std::mem::replace(&mut homeless, split && leads && house) != homeless && homeless {
@@ -75,15 +70,8 @@ fn fields(value: Value) -> Map<String, Value> {
 }
 
 /// What is to be written for the node `me`: `leads`, it is the leader; `since` the instant the last look
-/// was for, and now; `system` as [`update`] has it.
-fn writes(
-    store: &Store,
-    me: &str,
-    split: bool,
-    leads: bool,
-    since: (u64, u64),
-    system: (bool, Option<&(String, char)>),
-) -> Vec<Write> {
+/// was for, and now.
+fn writes(store: &Store, me: &str, split: bool, leads: bool, since: (u64, u64)) -> Vec<Write> {
     let mut writes = volumes(store, me, split);
     if split {
         let why = crate::split::lacks("a backup of a Volume that is on this node");
@@ -95,7 +83,6 @@ fn writes(
         if leads {
             writes.extend(store.list(Some("Source")).filter_map(source));
         }
-        writes.extend(update(store, me, system));
     }
     writes
 }
@@ -162,59 +149,6 @@ fn source(source: &Resource) -> Option<Write> {
         .iter()
         .all(|field| *status(source, field) == said[*field]);
     (!same).then(|| (source.key(), fields(said)))
-}
-
-/// This node's turn in an UpdatePlan: that it failed is said at once, and the plan does not wait for it.
-/// (`update::node` says it of a node that is one process, and what else is in `os`.)
-///
-/// `system`: the one that runs is on trial, and its version and slot where they are known. A node that
-/// restarted into an update as one process and came up as two still says there that it is on trial (every
-/// other voter waits for the end of that), or, from a kithd that did not say so, that it runs the system
-/// before. Which one runs is said here once the trial is over, and nothing until then.
-fn update(store: &Store, me: &str, (trial, system): (bool, Option<&(String, char)>)) -> Option<Write> {
-    if trial {
-        return None;
-    }
-    let node = store.get(&format!("Node/{me}"))?;
-    let os = status(node, "os");
-    let mut said = os.as_object()?.clone();
-    if let Some((version, slot)) = system {
-        said.remove("trialVersion");
-        said.insert("version".into(), version.as_str().into());
-        said.insert("slot".into(), slot.to_string().into());
-        // (An update that was said to have failed, and is what runs.)
-        if said.get("failed").is_some_and(|failed| failed == version) {
-            said.remove("failed");
-            said.remove("why");
-        }
-    } else if said.contains_key("trialVersion") {
-        return None;
-    }
-    let turn = |plan: &&Resource| status(plan, "nodes")[me] == "updating";
-    let release = store
-        .list(Some("UpdatePlan"))
-        .find(turn)
-        .and_then(|plan| store.get(&format!("OSRelease/{}", plan.spec["release"].as_str()?)));
-    let named = store.list(Some("UpdatePlan")).any(|plan| {
-        ["updating", "failed"]
-            .iter()
-            .any(|state| status(plan, "nodes")[me] == *state)
-    });
-    let ours = os["why"].as_str().is_some_and(|why| why.contains(SPLIT));
-    match release.and_then(|release| release.spec["version"].as_str()) {
-        Some(wanted) if said.get("version").is_none_or(|version| version != wanted) => {
-            said.insert("failed".into(), wanted.into());
-            said.insert("why".into(), crate::split::lacks("an update of kith OS").into());
-        }
-        // (No plan speaks of this node any more.)
-        _ if ours && !named => {
-            said.remove("failed");
-            said.remove("why");
-        }
-        _ => {}
-    }
-    let said = Value::Object(said);
-    (said != *os).then(|| (node.key(), fields(json!({ "os": said }))))
 }
 
 #[cfg(test)]
@@ -304,126 +238,24 @@ mod tests {
             ),
         ]);
         let now = kith_api::store::now();
-        let said = writes(&store, "a", true, false, (0, now), (false, None));
+        let said = writes(&store, "a", true, false, (0, now));
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0].0, "Backup/default/nightly");
         assert!(said[0].1["message"].as_str().unwrap().contains("--split"));
         assert_eq!(said[0].1["tried"], now);
         carried_out(&mut store, &said);
         assert!(
-            writes(&store, "a", true, false, (now, now + 60), (false, None)).is_empty(),
+            writes(&store, "a", true, false, (now, now + 60)).is_empty(),
             "said every minute"
         );
         // (A Source is the leader's.)
-        let said = writes(&store, "a", true, true, (now, now + 60), (false, None));
+        let said = writes(&store, "a", true, true, (now, now + 60));
         assert_eq!((said.len(), said[0].0.as_str()), (1, "Source/default/site"));
         assert_eq!(said[0].1["state"], "error");
         carried_out(&mut store, &said);
-        assert!(writes(&store, "a", true, true, (now, now + 60), (false, None)).is_empty());
+        assert!(writes(&store, "a", true, true, (now, now + 60)).is_empty());
         // Neither is said by a node that does them, nor by one that has no part in them.
-        assert!(writes(&store, "a", false, true, (0, now), (false, None)).is_empty());
-        assert!(writes(&store, "b", true, false, (0, now), (false, None)).is_empty());
-    }
-
-    #[test]
-    fn a_split_nodes_turn_in_an_update_fails_at_once_and_is_forgotten_with_the_plan() {
-        let plan = object("UpdatePlan", "to-2", json!({ "release": "two" }));
-        let mut store = store(&[
-            (
-                object("Node", "a", json!({})),
-                json!({ "os": { "version": "1", "slot": "a" } }),
-            ),
-            (
-                object(
-                    "OSRelease",
-                    "two",
-                    json!({ "version": "2", "image": "https://example.org/two" }),
-                ),
-                json!({}),
-            ),
-            (plan.clone(), json!({ "nodes": { "a": "waiting" } })),
-        ]);
-        assert_eq!(update(&store, "a", (false, None)), None);
-        store
-            .set_status("UpdatePlan/to-2", Some(json!({ "nodes": { "a": "updating" } })))
-            .unwrap();
-        let said: Vec<_> = update(&store, "a", (false, None)).into_iter().collect();
-        let os = &said[0].1["os"];
-        assert_eq!(
-            (&os["failed"], &os["version"], &os["slot"]),
-            (&json!("2"), &json!("1"), &json!("a"))
-        );
-        assert!(os["why"].as_str().unwrap().contains("--split"), "{os}");
-        carried_out(&mut store, &said);
-        assert_eq!(update(&store, "a", (false, None)), None);
-        store
-            .set_status("UpdatePlan/to-2", Some(json!({ "nodes": { "a": "failed" } })))
-            .unwrap();
-        assert_eq!(update(&store, "a", (false, None)), None, "a plan still speaks of it");
-        store
-            .set_status("UpdatePlan/to-2", Some(json!({ "nodes": {} })))
-            .unwrap();
-        let said = update(&store, "a", (false, None)).unwrap();
-        assert_eq!(said.1["os"], json!({ "version": "1", "slot": "a" }));
-    }
-
-    /// The mark is `update::node`'s, left before the restart: it is no more there once the trial is over,
-    /// whichever of the two systems then runs, and stays until that is known.
-    #[test]
-    fn a_split_node_says_that_the_trial_it_restarted_into_is_over() {
-        let release = json!({ "version": "2", "image": "https://example.org/two" });
-        let marked = json!({ "version": "trial/2", "trialVersion": "2", "slot": "a", "releaseKeys": "kept" });
-        let store = store(&[
-            (object("Node", "a", json!({})), json!({ "os": marked })),
-            (object("OSRelease", "two", release), json!({})),
-            (
-                object("UpdatePlan", "to-2", json!({ "release": "two" })),
-                json!({ "nodes": { "a": "updating" } }),
-            ),
-        ]);
-        let (two, one) = (("2".to_string(), 'b'), ("1".to_string(), 'a'));
-        assert_eq!(update(&store, "a", (true, Some(&two))), None, "it is on trial");
-        assert_eq!(update(&store, "a", (false, None)), None, "nobody knows what runs");
-        let (_, said) = update(&store, "a", (false, Some(&two))).unwrap();
-        assert_eq!(
-            said["os"],
-            json!({ "version": "2", "slot": "b", "releaseKeys": "kept" })
-        );
-        // The boot loader went back to the system before: the update failed, and the plan hears it.
-        let (_, said) = update(&store, "a", (false, Some(&one))).unwrap();
-        let os = &said["os"];
-        assert_eq!(
-            (&os["failed"], &os["version"], &os["slot"], os.get("trialVersion")),
-            (&json!("2"), &json!("1"), &json!("a"), None)
-        );
-    }
-
-    /// A kithd from before the mark leaves the version it ran itself.
-    #[test]
-    fn a_split_node_says_which_system_runs_where_no_trial_was_marked() {
-        let release = json!({ "version": "2", "image": "https://example.org/two" });
-        let mut store = store(&[
-            (
-                object("Node", "a", json!({})),
-                json!({ "os": { "version": "1", "slot": "a" } }),
-            ),
-            (object("OSRelease", "two", release), json!({})),
-            (
-                object("UpdatePlan", "to-2", json!({ "release": "two" })),
-                json!({ "nodes": { "a": "updating" } }),
-            ),
-        ]);
-        let two = ("2".to_string(), 'b');
-        let runs = json!({ "version": "2", "slot": "b" });
-        assert_eq!(update(&store, "a", (true, Some(&two))), None, "it is on trial");
-        assert_eq!(update(&store, "a", (false, Some(&two))).unwrap().1["os"], runs);
-        // Nor does it stay failed, where that was said of it before what runs was known.
-        let failed: Vec<_> = update(&store, "a", (false, None)).into_iter().collect();
-        assert_eq!(failed[0].1["os"]["failed"], "2");
-        carried_out(&mut store, &failed);
-        let said: Vec<_> = update(&store, "a", (false, Some(&two))).into_iter().collect();
-        assert_eq!(said[0].1["os"], runs);
-        carried_out(&mut store, &said);
-        assert_eq!(update(&store, "a", (false, Some(&two))), None, "said again");
+        assert!(writes(&store, "a", false, true, (0, now)).is_empty());
+        assert!(writes(&store, "b", true, false, (0, now)).is_empty());
     }
 }

@@ -706,6 +706,16 @@ impl Resource {
                     spec.submitted()?;
                 }
             }
+            "RemotePeer" => {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::RemotePeerSpec>(&self.spec) {
+                    spec.submitted()?;
+                }
+            }
+            "AccessLevel" => {
+                if let Ok(spec) = kith_yaml::from_value::<kinds::AccessLevelSpec>(&self.spec) {
+                    spec.submitted()?;
+                }
+            }
             "KindDefinition" => {
                 if let Ok(spec) = kith_yaml::from_value::<kinds::KindDefinitionSpec>(&self.spec) {
                     spec.submitted()?;

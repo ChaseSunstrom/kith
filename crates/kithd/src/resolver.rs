@@ -84,7 +84,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 
 /// What `command` printed, killed (and an error) if it is still running after `limit`. The output is
 /// read after it ends: resolvectl's is far under a pipe's size, so it never blocks on a full one.
-fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
+pub(crate) fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

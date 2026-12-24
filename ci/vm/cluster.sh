@@ -65,7 +65,8 @@
         { vm_test_not_in "$test" access privilege devpod; } || base=$osdir
       if [ "$test" = vms ]; then
         # One node. Its state disk supplies the nested guest's kernel, not a hypervisor.
-        others='' base=$osdir
+        # (kithd's own state is given to no machine: the directory of the test's in it is named, and no other.)
+        others='' base=$osdir more='--node-policy own-state=tools'
         seed() {
             mkdir -p "$work/seed/tools"
             cp "$base/vmlinuz" "$work/seed/tools/guest"
@@ -384,6 +385,8 @@
         # (KITH_NODE_POLICY: the nodes' policy, so that an update is taken by nodes that have
         # cut their bounding set: no-exec-units,no-vm-paths,no-run.)
         [ -z "${KITH_NODE_POLICY:-}" ] || lan="$lan --node-policy $(printf '%s' "$KITH_NODE_POLICY" | sed 's/,/,,/g')"
+        # (KITH_NODE_SPLIT: the nodes are two processes, and what is confined of them fetches the update.)
+        [ -z "${KITH_NODE_SPLIT:-}" ] || lan="$lan --split"
         # Two releases, both signed: one that runs, and one whose root is not the one its
         # verity tree was made for. The nodes fetch them from this machine.
         mkdir "$work/www"

@@ -266,12 +266,8 @@ pub fn make_images(state: &Path, images: &[Image]) -> Result<(), String> {
         }
         // The file itself, never what a link there names (O_NOFOLLOW), and not opened (O_PATH: a
         // FIFO put there would block it): the descriptor is what is checked and what is linked.
-        let flags = nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_NOFOLLOW;
-        let found = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(flags.bits())
-            .open(&at)
-            .map_err(|e| said(&e))?;
+        let found = kith_dm_sys::open_path(&at, nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        let found = std::fs::File::from(found.map_err(|e| said(&e))?);
         if !found.metadata().is_ok_and(|kind| kind.is_file()) {
             return Err(said(&"it is not a regular file"));
         }
@@ -437,6 +433,154 @@ fn forwards(ports: &[kith_api::kinds::VmPort]) -> String {
     ports.iter().map(forward).collect()
 }
 
+/// What a line of [`command`] begins with, by hypervisor: another exec unit's does not. (Of QEMU's, once its
+/// control sockets are in front: [`control`], [`tells`].)
+const BEGINS: [&[&str]; 2] = [
+    &["-nodefaults", "-no-user-config", "-display", "none", "-no-reboot"],
+    &["--cpus"],
+];
+
+/// The files of the node in `line`, one that [`command`] made: which word has each, and where in it. (Nothing
+/// of another line: an exec unit is the node's root, and opens what it likes.)
+fn opens(line: &[String]) -> Vec<(usize, std::ops::Range<usize>)> {
+    let Some(what) = machine(line) else { return Vec::new() };
+    let mut found = Vec::new();
+    let mut at = 1;
+    while let [flag, value, ..] = &line[at.min(line.len())..] {
+        let whole = 0..value.len();
+        // (Of an option with parts: from after `file=` to the comma, which no path has.)
+        let part = |name: &str| {
+            let from = value.starts_with(name).then_some(name.len())?;
+            Some(from..value[from..].find(',').map_or(value.len(), |comma| from + comma))
+        };
+        let file = match (&what, flag.as_str()) {
+            (Hypervisor::Qemu, "-bios" | "-kernel" | "-initrd") => Some(whole),
+            (Hypervisor::Qemu, "-drive") => part("file="),
+            (Hypervisor::CloudHypervisor, "--kernel" | "--initramfs") => Some(whole),
+            (Hypervisor::CloudHypervisor, "--disk") => part("path="),
+            // (The kernel's own line is text of the store's, which may say any of the others.)
+            (_, "-append" | "--cmdline") => {
+                at += 2;
+                continue;
+            }
+            _ => None,
+        };
+        match file {
+            Some(range) => {
+                found.push((at + 1, range));
+                at += 2;
+            }
+            None => at += 1,
+        }
+    }
+    found
+}
+
+/// The hypervisor of `line`, if [`command`] made it.
+fn machine(line: &[String]) -> Option<Hypervisor> {
+    let (first, rest) = line.split_first()?;
+    let has = |with: &[&str]| rest.windows(with.len()).position(|words| words == with);
+    match first.as_str() {
+        "qemu-system-x86_64" | "qemu-system-aarch64" if has(BEGINS[0]).is_some() => Some(Hypervisor::Qemu),
+        "cloud-hypervisor" if has(BEGINS[1]) == Some(0) => Some(Hypervisor::CloudHypervisor),
+        _ => None,
+    }
+}
+
+/// The machine of `unit` held to files that are given to workloads: each file of the node it names is opened
+/// here, judged ([`crate::own_state`]: never kithd's own state, nor the disk that is on), and handed to the
+/// hypervisor open, so what has the name by then changes nothing. `images` are its Volumes' images, which
+/// kithd made in its state for it. A unit that is no machine is as it was.
+pub fn hold(unit: &mut kith_runtime::Unit, images: &[Image], state: &Path) -> Result<(), String> {
+    let policy = crate::policy::get();
+    hold_under(unit, images, state, &policy)?;
+    said_raw(&mut unit.command, &takes_image_type)
+}
+
+/// Each disk of Cloud Hypervisor's `line` said to be raw, as it is (QEMU's line says so itself). Not said, it
+/// looks at how the disk begins: a machine, or a container that has the Volume the disk is a file of, could
+/// write there that it is a layer over another file, and be given any file of the node. One that cannot be
+/// told (`takes`) is given no disk.
+fn said_raw(line: &mut [String], takes: &dyn Fn(&str) -> Result<bool, String>) -> Result<(), String> {
+    if machine(line) != Some(Hypervisor::CloudHypervisor) {
+        return Ok(());
+    }
+    let disks: Vec<usize> = (1..line.len())
+        .filter(|at| line[at - 1] == "--disk" && line[*at].starts_with("path="))
+        .collect();
+    if disks.is_empty() || takes(&line[0])? {
+        disks.into_iter().for_each(|at| line[at].push_str(",image_type=raw"));
+        return Ok(());
+    }
+    Err("this node's cloud-hypervisor has no `image_type`: it cannot be told that a disk is raw, and a machine could have it read other files of the node. Use qemu, or a cloud-hypervisor that has it".into())
+}
+
+/// Whether the hypervisor `program` takes what kind of image a disk is, as its own help says.
+fn takes_image_type(program: &str) -> Result<bool, String> {
+    let mut command = std::process::Command::new(program);
+    // (Looked for where the unit's own is: `Runtime::exec`.)
+    command.arg("--help").env("PATH", kith_runtime::DEFAULT_PATH);
+    let said = crate::resolver::output_within(&mut command, std::time::Duration::from_secs(5));
+    let said = said.map_err(|e| format!("{program}: {e}"))?;
+    Ok(said
+        .stdout
+        .windows(b"image_type".len())
+        .any(|part| part == b"image_type"))
+}
+
+fn hold_under(
+    unit: &mut kith_runtime::Unit,
+    images: &[Image],
+    state: &Path,
+    policy: &crate::policy::Policy,
+) -> Result<(), String> {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::FileTypeExt;
+    if machine(&unit.command).is_none() {
+        return Ok(());
+    }
+    // (As `resolve` has it.)
+    let state = state.canonicalize().unwrap_or_else(|_| state.to_path_buf());
+    let own = crate::own_state::Own::of(&state);
+    let made: Vec<PathBuf> = images
+        .iter()
+        .map(|image| Ok(crate::volumes::images(&state, &image.dir)?.join(&image.file)))
+        .collect::<Result<_, String>>()?;
+    for (word, range) in opens(&unit.command) {
+        let path = PathBuf::from(&unit.command[word][range.clone()]);
+        if made.contains(&path) {
+            continue;
+        }
+        let said = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+        let file = crate::own_state::open(&path).map_err(|e| said(&e))?;
+        let kind = std::fs::File::from(file.try_clone().map_err(|e| said(&e))?).metadata();
+        let kind = kind.map_err(|e| said(&e))?.file_type();
+        if !kind.is_file() && !kind.is_block_device() {
+            return Err(said(&"a machine is given a file or a disk, and it is neither"));
+        }
+        let refused = own.refusal(policy, &path, file.as_fd());
+        if let Some(why) = refused.or_else(|| crate::own_state::in_use(&path, file.as_fd())) {
+            return Err(why);
+        }
+        let open = format!("/proc/self/fd/{}", file.as_raw_fd());
+        unit.command[word].replace_range(range, &open);
+        unit.files.push(kith_runtime::Held::new(file));
+    }
+    let given = unit.command.iter().filter_map(|word| {
+        let qemu = word.strip_prefix("vfio-pci,host=");
+        qemu.or_else(|| {
+            word.strip_prefix("path=")?
+                .strip_prefix(PCI)?
+                .strip_prefix('/')?
+                .strip_suffix('/')
+        })
+    });
+    given
+        .filter_map(|address| own.refuses_pci(policy, address))
+        .next()
+        .map_or(Ok(()), Err)
+}
+
 /// The first port of the node that the machine of `line` would have (`forwards`) and that something has
 /// already: its QEMU would end at once, and say why in its log alone.
 pub fn port_taken(line: &[String]) -> Option<kith_api::kinds::NodePort> {
@@ -563,6 +707,138 @@ mod tests {
 
     fn vm(unit: serde_json::Value) -> VmUnit {
         serde_json::from_value(unit).unwrap()
+    }
+
+    /// Every file of the node that a machine is given is found in its line, whichever hypervisor's: one that
+    /// were not would be opened by its name, unjudged (T-1847).
+    #[test]
+    fn a_machines_files_are_all_found_in_its_line() {
+        for hypervisor in ["qemu", "cloudHypervisor"] {
+            let unit = vm(json!({ "name": "vm", "hypervisor": hypervisor, "memory": "1Gi",
+                "kernel": "/k", "initrd": "/i", "cmdline": "-kernel",
+                "disks": [{ "path": "/d1" }, { "path": "/d 2", "readOnly": true }] }));
+            let line = command(&unit, &["0000:01:00.0".into()], None);
+            let found: Vec<&str> = opens(&line).into_iter().map(|(at, range)| &line[at][range]).collect();
+            assert_eq!(found, ["/k", "/i", "/d1", "/d 2"], "{hypervisor}: {line:?}");
+            let unit = vm(json!({ "name": "vm", "hypervisor": hypervisor, "memory": "1Gi",
+                "firmware": "/fw", "disks": [{ "path": "/d" }] }));
+            let line = command(&unit, &[], None);
+            assert_eq!(opens(&line).len(), 2, "{line:?}");
+        }
+        let line = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert!(
+            opens(&line(&["qemu-system-x86_64", "-kernel", "/k"])).is_empty(),
+            "an exec unit's own"
+        );
+        assert!(opens(&line(&["sleep", "1"])).is_empty() && opens(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_disk_is_said_to_be_raw_or_not_given() {
+        let unit = |hypervisor: &str| {
+            let disks = json!([{ "path": "/d" }, { "path": "/e", "readOnly": true }]);
+            let unit = json!({ "name": "vm", "hypervisor": hypervisor, "memory": "1Gi", "kernel": "/k",
+                "cmdline": "--disk", "disks": disks });
+            command(&vm(unit), &[], None)
+        };
+        let mut line = unit("cloudHypervisor");
+        said_raw(&mut line, &|_| Ok(true)).unwrap();
+        let disks: Vec<&String> = line.iter().filter(|word| word.starts_with("path=")).collect();
+        assert!(
+            disks.len() == 2 && disks.iter().all(|disk| disk.ends_with(",image_type=raw")),
+            "{line:?}"
+        );
+        assert!(
+            said_raw(&mut unit("cloudHypervisor"), &|_| Ok(false))
+                .unwrap_err()
+                .contains("image_type")
+        );
+        assert!(said_raw(&mut unit("cloudHypervisor"), &|_| Err("gone".into())).is_err());
+        // QEMU's line says it already, and is not asked.
+        let mut line = unit("qemu");
+        said_raw(&mut line, &|_| panic!("asked")).unwrap();
+        assert_eq!(line, unit("qemu"));
+        assert!(
+            line.iter()
+                .filter(|word| word.starts_with("file="))
+                .all(|disk| disk.contains(",format=raw"))
+        );
+        assert_eq!(takes_image_type("true"), Ok(false));
+        assert!(takes_image_type("/nowhere/hypervisor").is_err());
+    }
+
+    #[test]
+    fn a_machine_is_given_open_files_and_none_of_kithds_own_state() {
+        let dir = crate::scratch::Scratch::canonical("kithd-vm-hold");
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("pki")).unwrap();
+        std::fs::write(state.join("pki/ca.key"), "secret").unwrap();
+        std::fs::write(dir.join("disk"), "x").unwrap();
+        std::os::unix::fs::symlink(state.join("pki/ca.key"), dir.join("link")).unwrap();
+        let held = |field: &str, at: &Path, images: &[Image], policy: &str| {
+            let mut spec = json!({ "name": "vm", "memory": "1Gi", "firmware": dir.join("disk"), "disks": [] });
+            match field {
+                "disks" => spec["disks"] = json!([{ "path": at }]),
+                field => spec[field] = json!(at),
+            }
+            let mut unit = kith_runtime::Unit {
+                command: command(&vm(spec), &[], None),
+                ..kith_runtime::Unit::default()
+            };
+            // (As the controller has it by then: with its control sockets.)
+            tells(&mut unit.command, Path::new("/run/r"), "vm").unwrap();
+            control(&mut unit.command, Path::new("/run/r/qmp.sock"), true).unwrap();
+            hold_under(&mut unit, images, &state, &policy.parse().unwrap()).map(|()| unit)
+        };
+        // A file of the node's: open, and by no name.
+        let unit = held("disks", &dir.join("disk"), &[], "").unwrap();
+        assert_eq!(unit.files.len(), 2);
+        assert!(
+            !unit.command.iter().any(|word| word.contains(dir.to_str().unwrap())),
+            "{:?}",
+            unit.command
+        );
+        for field in ["disks", "kernel", "firmware"] {
+            for at in ["state/pki/ca.key", "link"] {
+                let why = held(field, &dir.join(at), &[], "")
+                    .map(|unit| unit.command)
+                    .unwrap_err();
+                assert!(why.contains("own-state"), "{field} {at}: {why}");
+            }
+        }
+        assert!(held("disks", &dir.join("link"), &[], "own-state").is_ok());
+        let why = |at: &str| {
+            held("disks", &dir.join(at), &[], "")
+                .map(|unit| unit.command)
+                .unwrap_err()
+        };
+        assert!(why("state").contains("neither") && why("none").contains("No such file"));
+        // Its own Volume's image is one kithd made for it in the state; asked for by another, it is the state's.
+        let image = Image {
+            dir: Dir {
+                namespace: "shop".into(),
+                name: "db".into(),
+                path: "db".into(),
+                node: "a".into(),
+                encrypted: false,
+            },
+            file: "disk.img".into(),
+            size: 1,
+        };
+        let at = state.join("vm-images/shop/db/disk.img");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, "x").unwrap();
+        assert!(held("disks", &at, &[], "").is_err());
+        let unit = held("disks", &at, &[image], "").unwrap();
+        assert!(unit.command.iter().any(|word| word.contains(at.to_str().unwrap())));
+        // An exec unit is not looked at.
+        let mut other = kith_runtime::Unit {
+            command: vec!["cat".into(), state.join("pki/ca.key").to_str().unwrap().into()],
+            ..kith_runtime::Unit::default()
+        };
+        let was = other.command.clone();
+        hold_under(&mut other, &[], &state, &"".parse().unwrap()).unwrap();
+        assert!(other.command == was && other.files.is_empty());
     }
 
     /// A machine that waits for a migration is started paused (`-S`): QEMU would otherwise run it the moment the

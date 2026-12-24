@@ -486,6 +486,14 @@ impl Keeper {
     }
 }
 
+impl Keeper {
+    /// The state's key sealed ahead for the system an update has put in the other slot; none where there is no
+    /// seal. (Asked by the root part itself, which wrote the update.)
+    pub fn ahead(&mut self, boots: crate::os::Boots) -> Result<Option<String>, String> {
+        self.change(Change::Ahead(boots))
+    }
+}
+
 /// Where the [`Keeper`] is.
 #[derive(Clone)]
 pub enum Side {

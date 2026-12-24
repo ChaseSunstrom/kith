@@ -14,15 +14,12 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// The directory at `path`, whose way there is root's alone.
 pub fn open(path: &Path) -> io::Result<File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlag::O_PATH | OFlag::O_DIRECTORY).bits())
-        .open(path)
+    kith_dm_sys::open_path(path, OFlag::O_DIRECTORY.bits()).map(File::from)
 }
 
 /// `name` is one step in a directory, and not a way out of it.

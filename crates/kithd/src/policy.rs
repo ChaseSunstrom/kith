@@ -225,6 +225,12 @@ pub struct Policy {
     low_ports: BTreeSet<u16>,
     /// kithd is two processes (`--split`), and `vms` is off for that ([`Policy::apart`]).
     apart: bool,
+    /// Whether a workload may be given kithd's own state, or what holds it (`own-state`). Off where
+    /// nothing is said, unlike the keys: it is the cluster's keys ([`crate::own_state`]).
+    own_state: bool,
+    /// The directories right under the state directory that hold nothing of kithd's, and that a workload may
+    /// be given (`own-state=tools+firmware`): none by default.
+    own_dirs: BTreeSet<String>,
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -261,12 +267,18 @@ impl Policy {
             devices: Some(BTreeSet::from(["gpu"])),
             low_ports: BTreeSet::new(),
             apart: false,
+            own_state: false,
+            own_dirs: BTreeSet::new(),
         }
     }
 
     /// The policy as the next kithd reads it: what it takes back was started under this one.
     pub fn record(&self) -> serde_json::Value {
-        serde_json::json!({ "off": self.off, "devices": self.devices, "low": self.low_ports })
+        let own = match self.own_state {
+            true => serde_json::Value::Bool(true),
+            false => serde_json::json!(self.own_dirs),
+        };
+        serde_json::json!({ "off": self.off, "devices": self.devices, "low": self.low_ports, "own": own })
     }
 
     /// Does it refuse anything that the policy with the record `was` allowed? (Of a kithd that left none,
@@ -280,9 +292,26 @@ impl Policy {
         });
         let low = was["low"].as_array().into_iter().flatten();
         let mut low = low.filter_map(|port| u16::try_from(port.as_u64()?).ok());
+        let mut dirs = was["own"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str());
+        let own = was["own"] == true || dirs.any(|name| !self.own_dirs.contains(name));
         self.off.iter().any(|key| !has("off", (*key).into()))
             || devices
             || low.any(|port| !self.low_ports.contains(&port))
+            || (own && !self.own_state)
+    }
+
+    /// The directories of the node's owner in kithd's state directory, which are not kithd's own.
+    pub fn own_dirs(&self) -> &BTreeSet<String> {
+        &self.own_dirs
+    }
+
+    /// Whether a workload may be given kithd's own state on this node.
+    pub fn own_state(&self) -> bool {
+        self.own_state
     }
 
     /// The ports below 1024 this policy lists (`low-ports=`): the ones a pod may publish there.
@@ -351,6 +380,14 @@ impl Policy {
         };
         said.insert("devices".into(), devices.into());
         said.insert("capabilities".into(), held().into());
+        if self.own_state {
+            said.insert("ownState".into(), true.into());
+        } else if !self.own_dirs.is_empty() {
+            said.insert(
+                "ownState".into(),
+                self.own_dirs.iter().cloned().collect::<Vec<_>>().into(),
+            );
+        }
         said.into()
     }
 
@@ -372,6 +409,8 @@ impl Policy {
             devices: None,
             low_ports: BTreeSet::new(),
             apart: false,
+            own_state: false,
+            own_dirs: BTreeSet::new(),
         }
     }
 }
@@ -429,7 +468,9 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
 /// key off and leaves a GPU the only Device handed out; `no-KEY` turns one off and `KEY`
 /// turns it on again; `devices=gpu+input` names the classes of Device a claim may hand out
 /// (`devices=all`, or `devices=` for none); `low-ports=25+53` names the ports below 1024 a pod
-/// may publish (none by default, and none under `hardened`). An unknown word is an error: a
+/// may publish (none by default, and none under `hardened`); `own-state` lets a workload be given kithd's
+/// own state, and `own-state=tools` a directory of the owner's in it (neither by default, nor under
+/// `hardened`). An unknown word is an error: a
 /// policy that was half read would allow what its owner meant to refuse.
 impl std::str::FromStr for Policy {
     type Err = String;
@@ -440,6 +481,23 @@ impl std::str::FromStr for Policy {
             let key = |word: &str| KEYS.iter().find(|(known, _, _)| *known == word).map(|(_, key, _)| *key);
             if word == "hardened" {
                 policy = Policy::hardened();
+            } else if let Some(on) = match word {
+                "own-state" => Some(true),
+                "no-own-state" => Some(false),
+                _ => None,
+            } {
+                policy.own_state = on;
+                policy.own_dirs = BTreeSet::new();
+            } else if let Some(names) = word.strip_prefix("own-state=") {
+                let names = names.split('+').filter(|name| !name.is_empty());
+                policy.own_dirs = names
+                    .map(|name| match name.contains('/') || matches!(name, "." | "..") || crate::split::kithds(name) {
+                        true => Err(format!(
+                            "--node-policy: '{name}' is no directory of yours right under the state directory (own-state=NAME+NAME)"
+                        )),
+                        false => Ok(name.to_string()),
+                    })
+                    .collect::<Result<_, _>>()?;
             } else if let Some(ports) = word.strip_prefix("low-ports=") {
                 policy.low_ports = ports
                     .split('+')
@@ -473,7 +531,7 @@ impl std::str::FromStr for Policy {
             } else {
                 let words: Vec<&str> = KEYS.iter().map(|(word, _, _)| *word).collect();
                 return Err(format!(
-                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, low-ports=PORT+PORT, or one of these, or no- before it: {}",
+                    "--node-policy: '{word}' is not a word of the policy: hardened, devices=CLASS+CLASS, low-ports=PORT+PORT, own-state=NAME+NAME, or one of these, or no- before it: {}, own-state",
                     words.join(", ")
                 ));
             }
@@ -507,6 +565,40 @@ mod tests {
                 .contains(&53)
         );
         assert!(!"low-ports=".parse::<Policy>().unwrap().low_ports().contains(&53));
+        // kithd's own state is given to no workload unless the node's owner says so, and `hardened` takes it
+        // back; it is said in the status only where it is on.
+        let own = |text: &str| text.parse::<Policy>().unwrap().own_state();
+        assert!(!own("") && !own("hardened") && !own("own-state,hardened") && !own("own-state,no-own-state"));
+        assert!(own("own-state") && own("hardened,own-state"));
+        assert_eq!("own-state".parse::<Policy>().unwrap().status()["ownState"], true);
+        assert!(Policy::hardened().status().get("ownState").is_none());
+        let dirs = |text: &str| {
+            text.parse::<Policy>()
+                .unwrap()
+                .own_dirs()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(dirs("own-state=tools+firmware"), ["firmware", "tools"]);
+        assert!(!own("own-state=tools") && dirs("own-state=tools,hardened").is_empty());
+        assert!(dirs("own-state=tools,no-own-state").is_empty());
+        for kithds in [
+            "pki",
+            "raft",
+            "volumes",
+            "runtime",
+            "store.json",
+            "os",
+            "os-release-keys",
+            "..",
+            "a/b",
+        ] {
+            assert!(
+                format!("own-state=tools+{kithds}").parse::<Policy>().is_err(),
+                "{kithds}"
+            );
+        }
         for wrong in ["low-ports=0", "low-ports=53+x", "low-ports=65536", "low-ports"] {
             assert!(wrong.parse::<Policy>().is_err(), "{wrong}");
         }
@@ -623,6 +715,13 @@ mod tests {
             ("", "devices=gpu", true),
             ("low-ports=53", "low-ports=53+443", false),
             ("low-ports=53+443", "low-ports=53", true),
+            ("own-state", "own-state", false),
+            ("own-state=tools", "own-state=tools+firmware", false),
+            ("own-state=tools", "own-state", false),
+            ("", "own-state", false),
+            ("own-state", "", true),
+            ("own-state", "own-state=tools", true),
+            ("own-state=tools+firmware", "own-state=tools", true),
         ] {
             let said = serde_json::from_str(&policy(was).record().to_string()).unwrap();
             assert_eq!(policy(now).stricter_than(&said), stricter, "{was:?}, then {now:?}");

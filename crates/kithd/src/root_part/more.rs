@@ -17,6 +17,8 @@ const MOST_FILES: u64 = 8 << 20;
 const MOST_NAMES: usize = 8192;
 /// The most a job to render is (a package and its values), as JSON.
 const MOST_JOB: u64 = 64 << 20;
+/// The most the people of a node are, as JSON: as many as its range has addresses, and their levels.
+const MOST_PEOPLE: u64 = 64 << 20;
 /// The most programs entered with at once (each a process and a thread of root's): far more than a node's
 /// probes and shells come to.
 const MOST_ENTERED: usize = 1024;
@@ -100,9 +102,23 @@ pub enum More {
     Entered { token: u64, how: Leave },
     /// A package's templates rendered: the job comes beside the request with where to write the answer.
     Render,
+    /// The people's device up, for the cluster whose mesh is `mesh` and whose people are `people`; this node is
+    /// `name` in it. The port, the key, the table and the rules are the root part's own.
+    PeopleUp {
+        mesh: Ipv6Addr,
+        people: Ipv6Addr,
+        name: String,
+    },
+    /// The people on that device and what each reaches (`levels::Asked`, which comes beside the request).
+    People,
+    /// The people's device, its table and its rules taken away.
+    PeopleGone,
     /// What the lock record of the encrypted state is asked (`crypt::Keeper`): the state's key and the
     /// record's secret are the root part's, and in no answer.
     Lock(crate::crypt::Lock),
+    /// What an update of kith OS asks of the slots, the release keys and the floor (`update::system`): one that
+    /// is taken comes beside the request.
+    System(crate::update::system::Ask),
 }
 
 /// What the root part is told of the cluster and the store. (A second telling that differs is
@@ -183,8 +199,13 @@ pub enum Said {
     Rendered {
         ended: Option<i32>,
     },
+    /// The people's device's public key.
+    Key(kith_mesh::Key),
+    /// What could not be done of what was asked.
+    Notes(Vec<String>),
     /// What the keeper of the lock record says.
     Locked(crate::crypt::Locked),
+    System(crate::update::system::Told),
 }
 
 /// One pod as it was counted (`storage::Pod`'s numbers).
@@ -206,7 +227,10 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
         false => Err(format!("{n} {what}: at most {MOST_NAMES}")),
     };
     match more {
-        More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) => kith_api::check_name(name),
+        More::Tell(Tell::Mesh { name, .. } | Tell::Node { name, .. }) | More::PeopleUp { name, .. } => {
+            kith_api::check_name(name)
+        }
+        More::People | More::PeopleGone => Ok(()),
         More::Tell(Tell::Claim(devices)) => few("devices", devices.len()),
         More::Tell(_) | More::RemoveGone | More::Address | More::Leases | More::Beat | More::Render | More::Lock(_) => {
             Ok(())
@@ -267,13 +291,14 @@ pub fn check(more: &More, own: &BTreeSet<u16>) -> Result<(), String> {
             }
         }
         More::Entered { .. } => Ok(()),
+        More::System(ask) => crate::update::system::check(ask),
     }
 }
 
 /// How many files come beside a [`More`].
 pub fn files_of(more: &More) -> usize {
     match more {
-        More::Files { .. } => 1,
+        More::Files { .. } | More::People | More::System(crate::update::system::Ask::Take { .. }) => 1,
         More::Render => 2,
         _ => 0,
     }
@@ -320,6 +345,15 @@ pub struct Rest {
     node: Mutex<Option<(Ipv6Addr, String)>>,
     /// The lock record and the key of an encrypted state.
     pub lock: Option<Mutex<crate::crypt::Keeper>>,
+    /// The system of kith OS this node runs, and the slot for the next.
+    pub system: Option<Mutex<crate::update::system::System>>,
+    /// The people's device, on a node started with `--people`.
+    pub people: Option<Mutex<crate::levels::Part>>,
+    /// How many serving parts there were before this one.
+    pub before: std::sync::atomic::AtomicUsize,
+    /// This serving part tells the node's own facts otherwise than the first did, which are told once: one of
+    /// them lied, and which is not known. Both parts end ([`crate::split::attend`]).
+    pub at_odds: std::sync::atomic::AtomicBool,
     /// When the serving part last said that it runs.
     pub beat: Mutex<Option<std::time::Instant>>,
     /// kithd stops: what takes as long as a tree is big ends where it is.
@@ -338,6 +372,39 @@ impl Rest {
             events: Some(events),
             ..Rest::default()
         }
+    }
+
+    /// What was the serving part's that ended is let go, for the next to begin as the first did. What runs, the
+    /// pods, the mesh and what was told once stay.
+    pub fn again(&self) {
+        self.before.fetch_add(1, Ordering::Relaxed);
+        self.stopping.store(false, Ordering::Relaxed);
+        // (What it took an update for, a restart or a hand-over, it did not come to.)
+        if let Some(system) = &self.system {
+            system.lock().unwrap_or_else(|e| e.into_inner()).asker_ended();
+        }
+        *self.beat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // (Programs run for somebody who was on the other end: nobody is.)
+        let entered = std::mem::take(&mut *self.entered.lock().unwrap_or_else(|e| e.into_inner()));
+        entered.into_values().for_each(|held| held.kill());
+    }
+
+    /// An error once the serving part ended, or is told to: what it asked before that and is done only now is not
+    /// to undo what was taken away with it. (Asked with the lock held of what it is about.)
+    fn serves(&self) -> Result<(), String> {
+        match self.stopping.load(Ordering::Relaxed) {
+            true => Err("kithd stops, or the part that asked has ended".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// `told`, which is refused where it differs from what was told before: by a later serving part that is
+    /// for both parts to end over.
+    fn once(&self, told: Result<(), String>) -> Result<(), String> {
+        if told.is_err() && self.before.load(Ordering::Relaxed) > 0 {
+            self.at_odds.store(true, Ordering::Relaxed);
+        }
+        told
     }
 
     /// Why a pod is not made as asked, or `Ok`: its network on the mesh is this node's own, worked out
@@ -380,7 +447,8 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
         Ok(today.pods()?.lock().expect("nothing panics holding the pods"))
     };
     match more {
-        More::Tell(tell) => done(tell.tell(book, rest, &state)),
+        More::Tell(claim @ Tell::Claim(_)) => done(claim.tell(book, rest, &state)),
+        More::Tell(tell) => done(rest.once(tell.tell(book, rest, &state))),
         More::Open { address, port, proto } => {
             let at = SocketAddr::new(address, port);
             let made = match proto {
@@ -579,6 +647,72 @@ pub fn act(today: &Today, book: &Book, more: More, mut files: Vec<File>) -> Resu
             let ended = crate::releases::render_here(job, to)?;
             Ok((Said::Rendered { ended }, Vec::new()))
         }
+        More::PeopleUp { mesh, people, name } => {
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            rest.once(rest.told(mesh, name))?;
+            let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
+            rest.serves()?;
+            // (With no pod here too: the guard and the forwarding are the people's as well.)
+            let forward = || pods().map_err(std::io::Error::other)?.pass_on();
+            let key = part.up(&state, (mesh, people), forward);
+            drop(part);
+            // (Up or not: the tables of the pods are of a node with the people's table, or without.)
+            pods()?.served_again();
+            Ok((Said::Key(key?), Vec::new()))
+        }
+        More::People => {
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            let asked: crate::levels::Asked = read_whole(files.remove(0), MOST_PEOPLE)?;
+            let mut part = part.lock().unwrap_or_else(|e| e.into_inner());
+            rest.serves()?;
+            let notes = part.pass(asked)?;
+            Ok((Said::Notes(notes), Vec::new()))
+        }
+        More::PeopleGone => {
+            let part = rest.people.as_ref().ok_or("this node was started without --people")?;
+            let part = part.lock().unwrap_or_else(|e| e.into_inner());
+            crate::people::take_away();
+            drop(part);
+            pods()?.served_again();
+            done(Ok(()))
+        }
+        More::System(ask) => {
+            let system = rest.system.as_ref().ok_or("this node does not run kith OS")?;
+            // (One asks at a time: the lane of what is done at once does not wait for an update that is written,
+            // but a moment for this part's own look at it.)
+            let long = super::socket::Lane::is_long(&ask);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut system = loop {
+                match system.try_lock() {
+                    Ok(system) => break system,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) if long || std::time::Instant::now() < until => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => return Err("an update is being written".into()),
+                }
+            };
+            let (release, back) = match ask {
+                crate::update::system::Ask::Take { release, back } => (release, back),
+                ask => return Ok((Said::System(system.act(ask)?), Vec::new())),
+            };
+            let mut file = files.remove(0);
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err("an update is not a regular file".into());
+            }
+            std::io::Seek::rewind(&mut file).map_err(text)?;
+            let _walks = rest.walking.read().unwrap_or_else(|e| e.into_inner());
+            let (told, boots) = system.take(&mut file, &release, back)?;
+            if let Some(boots) = boots {
+                let ahead = |boots| match &rest.lock {
+                    Some(keeper) => keeper.lock().unwrap_or_else(|e| e.into_inner()).ahead(boots),
+                    None => Ok(None),
+                };
+                let version = release["version"].as_str().unwrap_or_default();
+                crate::update::system::sealed(version, boots.and_then(ahead));
+            }
+            Ok((Said::System(told), Vec::new()))
+        }
         More::Lock(lock) => {
             let keeper = rest.lock.as_ref().ok_or("the state of this node is not encrypted")?;
             let locked = keeper.lock().unwrap_or_else(|e| e.into_inner()).act(lock);
@@ -765,10 +899,34 @@ pub fn nvidia(address: &str) -> Result<Option<u32>, String> {
     })
 }
 
+/// The people's device up, as the root part makes it: its public key.
+pub fn people_up(mesh: Ipv6Addr, people: Ipv6Addr, name: String) -> Result<kith_mesh::Key, String> {
+    said(More::PeopleUp { mesh, people, name }, Vec::new(), |said| match said {
+        Said::Key(key) => Some(key),
+        _ => None,
+    })
+}
+
+/// The people `asked` for put on the device: what could not be done.
+pub fn people(asked: &crate::levels::Asked) -> Result<Vec<String>, String> {
+    said(More::People, vec![carried(asked)?], |said| match said {
+        Said::Notes(notes) => Some(notes),
+        _ => None,
+    })
+}
+
 /// `lock` asked of the keeper of the lock record.
 pub fn lock(lock: crate::crypt::Lock) -> Result<crate::crypt::Locked, String> {
     said(More::Lock(lock), Vec::new(), |said| match said {
         Said::Locked(locked) => Some(locked),
+        _ => None,
+    })
+}
+
+/// `ask` of this node's system, by the root part: an update to take is in `file`.
+pub fn system(ask: crate::update::system::Ask, file: Option<File>) -> Result<crate::update::system::Told, String> {
+    said(More::System(ask), file.into_iter().collect(), |said| match said {
+        Said::System(told) => Some(told),
         _ => None,
     })
 }

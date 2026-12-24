@@ -134,6 +134,22 @@ pub(crate) fn test_pods() -> Pods {
     }
 }
 
+/// The same, whose tables are made in no kernel: [`Pods::laid`] says how often they were asked for.
+#[cfg(test)]
+pub(crate) fn laid_pods() -> Pods {
+    Pods {
+        laid: Some(Default::default()),
+        ..test_pods()
+    }
+}
+
+#[cfg(test)]
+impl Pods {
+    pub(crate) fn laid(&self) -> usize {
+        self.laid.as_ref().unwrap().lock().unwrap().len()
+    }
+}
+
 /// Where each pod made is written down (its number, its exit's tunnel, its address) for a
 /// kithd started again ([`Pods::adopt`]); gone when the machine restarts, as the pods are.
 const RECORDS: &str = "/run/kith/pods";
@@ -227,8 +243,8 @@ impl Pods {
         Ok(())
     }
 
-    /// The first step of `--people` ([`pass_on`]).
-    fn pass_on(&mut self) -> std::io::Result<()> {
+    /// The first step of `--people` ([`pass_on`]), by whichever process makes the tables.
+    pub fn pass_on(&mut self) -> std::io::Result<()> {
         if !self.awaited() {
             self.begin()?;
         }
@@ -969,13 +985,6 @@ fn asked(more: crate::root_part::more::More) -> bool {
 }
 
 impl Pods {
-    /// The tables made again where there are any to keep ([`serve_again`]).
-    fn again(&mut self) {
-        if self.kept() {
-            self.remake();
-        }
-    }
-
     /// Make the tables again; one that could not be sent is tried again by `hold_again`.
     fn remake(&mut self) {
         self.unsent = match self.serve() {
@@ -985,6 +994,13 @@ impl Pods {
                 true
             }
         };
+    }
+
+    /// Made again, where there are any to keep, for the people's table, which was made or taken away.
+    pub fn served_again(&mut self) {
+        if self.kept() {
+            self.remake();
+        }
     }
 }
 
@@ -1035,7 +1051,11 @@ fn people_changed(served: bool, present: Option<bool>) -> bool {
 /// Make the node's tables for its pods again, for the people's table made or taken away (the guard
 /// passes kwg0 only while it is there: T-0987).
 pub fn serve_again(shared: &Shared) {
-    shared.pods.lock().expect("nothing panics holding the pods").again();
+    shared
+        .pods
+        .lock()
+        .expect("nothing panics holding the pods")
+        .served_again();
 }
 
 /// What `--people` needs of the node before its table and its device (docs/adr-people.md, "Between
@@ -1981,14 +2001,14 @@ mod tests {
             laid: Some(Default::default()),
             ..test_pods()
         };
-        pods.again();
+        pods.served_again();
         assert!(
             !pods.kept() && laid(&pods) == 0,
             "no people and no pod: no tables, no forwarding"
         );
         pods.pass_on().unwrap();
         assert_eq!(laid(&pods), 1, "the guard and forwarding, before any pod");
-        pods.again();
+        pods.served_again();
         assert_eq!(laid(&pods), 2, "and again once the people's table is there, or is gone");
         assert!(pods.kept(), "looked after now and then (`guard`)");
     }
@@ -2004,7 +2024,7 @@ mod tests {
         let record = pods.records_dir().join("p_default_web_0");
         std::fs::write(&record, "1 - 100.88.0.2\n").unwrap();
         pods.pass_on().unwrap();
-        pods.again();
+        pods.served_again();
         assert!(pods.laid.as_ref().unwrap().lock().unwrap().is_empty() && !pods.kept());
         std::fs::remove_file(record).unwrap();
         assert!(pods.kept(), "the pod went instead: the tables are kept for the people");

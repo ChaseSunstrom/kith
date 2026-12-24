@@ -3087,6 +3087,38 @@ fn an_access_level_is_checked() {
     }
 }
 
+/// What is refused of a new level and a new peer is not of one that an older kithd logged: every node takes the
+/// log's entry as the others do, or their stores are two.
+#[test]
+fn a_new_level_and_a_new_peer_meet_more_than_a_logged_one() {
+    let read = |kind: &str, spec: &str| {
+        let text = format!("apiVersion: kith.dev/v1\nkind: {kind}\nmetadata: {{ name: one }}\nspec: {spec}\n");
+        Resource::from_source(&text).unwrap().remove(0).unwrap()
+    };
+    for dns in ["0.0.0.0", "::", "224.0.0.251", "ff02::fb", "::ffff:0.0.0.0"] {
+        let level = read("AccessLevel", &format!("{{ dns: '{dns}' }}"));
+        store::Store::default().apply(level.clone()).unwrap();
+        for why in [level.submitted(), level.submitted_by_node()] {
+            let why = why.unwrap_err();
+            assert_eq!(why, format!("dns: `{dns}` is not the address of one machine to ask"));
+        }
+    }
+    let peer = |key: &str| {
+        let spec = format!("{{ node: n1, level: family, publicKey: '{key}' }}");
+        read("RemotePeer", &spec)
+    };
+    let zeros = peer("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    store::Store::default().apply(zeros.clone()).unwrap();
+    assert!(zeros.submitted().unwrap_err().contains("nobody's key"));
+    for fine in [
+        read("AccessLevel", "{ dns: 192.0.2.53 }"),
+        read("AccessLevel", "{}"),
+        peer("AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+    ] {
+        fine.submitted().unwrap();
+    }
+}
+
 /// A RemotePeer names its node, its level and its WireGuard public key: 32 bytes in base64,
 /// 44 characters with one `=` at the end whose last data character has no bits set past the
 /// 256th. Its private key is never given to kith.

@@ -779,6 +779,22 @@ pub fn open_entry(dir: std::os::fd::RawFd, name: &std::ffi::CStr) -> Result<Owne
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// What is at `path`, opened as a path (`O_PATH`, with `flags`): held, and not opened as what it is, so that a
+/// FIFO there blocks nobody, a device does nothing and a socket's file is no error. Not by `OpenOptions`: where
+/// kithd is built for musl, as a node's is, `std` takes `O_PATH` for a part of the access mode and drops it from
+/// `custom_flags`.
+pub fn open_path(path: &Path, flags: i32) -> Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: open reads `name`, which lives through the call.
+    let fd = unsafe { libc::open(name.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | flags) };
+    if fd < 0 {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: opened just now, and nobody else's.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// `prctl(PR_CAPBSET_DROP, cap)`: takes capability number `cap` out of the bounding set of
 /// the calling thread (and so of what it starts afterwards). The set is per thread: a thread
 /// made before this keeps its own. Needs CAP_SETPCAP.
@@ -2172,20 +2188,26 @@ fn attached(tree: BorrowedFd, to: &Path, users: Option<BorrowedFd>, flags: u64) 
 /// is made (as Kubernetes makes a subPath), on the step opened before it.
 /// A directory it makes is its parent's user's and group's, with its parent's mode.
 pub fn beneath(dir: &Path, part: &str) -> Result<OwnedFd> {
-    walk(dir, part, true, None)
+    walk(dir, part, true, None, false)
 }
 
 /// As [`beneath`], but a directory it makes has the mode `mode`, whatever its parent's is: for what is
 /// kithd's own, where a parent opened for one thing in it says nothing of another.
 pub fn beneath_as(dir: &Path, part: &str, mode: u32) -> Result<OwnedFd> {
-    walk(dir, part, true, Some(mode))
+    walk(dir, part, true, Some(mode), false)
+}
+
+/// As [`beneath`], but what it makes is this process's own, for others to read and enter (0755), whoever has
+/// the directory it is in: for a directory of the node's, beneath one that anybody may write to.
+pub fn own_beneath(dir: &Path, part: &str) -> Result<OwnedFd> {
+    walk(dir, part, true, Some(0o755), true)
 }
 
 /// As [`beneath`], but a step may enter a mount, which `beneath` refuses: for the directory a
 /// Volume is, whose root may be one (an encrypted Volume's is). What is below that root is then
 /// taken with `beneath_as`, from the root's own descriptor. A directory it makes has the mode `mode`.
 pub fn beneath_across(dir: &Path, part: &str, mode: u32) -> Result<OwnedFd> {
-    walk(dir, part, false, Some(mode))
+    walk(dir, part, false, Some(mode), false)
 }
 
 /// What is at `part` beneath the directory `dir`, a file or a directory, open (`O_PATH`): with no link
@@ -2222,9 +2244,9 @@ pub fn opened_beneath(dir: BorrowedFd, name: &std::ffi::CStr, flags: i32, mode: 
     }
 }
 
-/// `mode`: what a directory made here has; its parent's where that is `None`.
-fn walk(dir: &Path, part: &str, xdev: bool, mode: Option<u32>) -> Result<OwnedFd> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// `mode`: what a directory made here has; its parent's where that is `None`. `own`: it is this process's
+/// user's and group's, and not its parent's.
+fn walk(dir: &Path, part: &str, xdev: bool, mode: Option<u32>, own: bool) -> Result<OwnedFd> {
     let steps: Vec<&str> = part
         .split('/')
         .filter(|step| !step.is_empty() && *step != ".")
@@ -2232,12 +2254,7 @@ fn walk(dir: &Path, part: &str, xdev: bool, mode: Option<u32>) -> Result<OwnedFd
     if part.starts_with('/') || steps.is_empty() || steps.contains(&"..") {
         return Err(Error::other(format!("`{part}` is not a path under the directory")));
     }
-    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let mut at: OwnedFd = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(dir)?
-        .into();
+    let mut at = open_path(dir, libc::O_DIRECTORY)?;
     for step in steps {
         let name = std::ffi::CString::new(step).map_err(Error::other)?;
         at = match one_step(&at, &name, xdev, false) {
@@ -2248,6 +2265,10 @@ fn walk(dir: &Path, part: &str, xdev: bool, mode: Option<u32>) -> Result<OwnedFd
                     return Err(Error::last_os_error());
                 }
                 parent.st_mode = mode.unwrap_or(parent.st_mode);
+                if own {
+                    // SAFETY: these only read who this process is.
+                    (parent.st_uid, parent.st_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+                }
                 make_step(&at, &name, &parent, xdev)?
             }
             other => other.map_err(|e| Error::new(e.kind(), format!("`{step}` of `{part}`: {e}")))?,
@@ -2352,6 +2373,22 @@ pub fn relro_ranges(headers: impl Iterator<Item = (u32, usize, usize)> + Clone, 
         .collect()
 }
 
+/// Leaves the descriptors `fds` open in `command`'s child, by the numbers they have here: they close on
+/// exec in every other. They have to be open here still when it is spawned.
+pub fn leave_open(command: &mut std::process::Command, fds: &[BorrowedFd]) {
+    use std::os::unix::process::CommandExt;
+    let fds: Vec<i32> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+    // SAFETY: the closure makes only an async-signal-safe call, on memory made before the fork.
+    unsafe {
+        command.pre_exec(
+            move || match fds.iter().all(|fd| libc::fcntl(*fd, libc::F_SETFD, 0) == 0) {
+                true => Ok(()),
+                false => Err(Error::last_os_error()),
+            },
+        );
+    }
+}
+
 /// Makes `command`'s child join the cgroup whose `cgroup.procs` is `procs` between the fork and
 /// the exec: from its first instruction, so nothing it forks can be outside. The child writes
 /// `0` (itself) with raw `open`, `write` and `close` (nothing that allocates, as a forked
@@ -2381,6 +2418,111 @@ mod tests {
     use super::*;
     use std::os::fd::AsFd;
     use std::time::Duration;
+
+    /// Held and not opened: a FIFO with nobody at its other end does not wait, and a socket's file is no error.
+    #[test]
+    fn what_is_opened_as_a_path_is_not_opened_as_what_it_is() {
+        let dir = std::env::temp_dir().join(format!("kith-open-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _listens = std::os::unix::net::UnixListener::bind(dir.join("s")).unwrap();
+        let name = std::ffi::CString::new(dir.join("f").to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads `name`, which lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("f", dir.join("l")).unwrap();
+        for (at, flags) in [("s", 0), ("f", 0), ("l", 0), ("l", libc::O_NOFOLLOW)] {
+            let held = open_path(&dir.join(at), flags).unwrap();
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", held.as_raw_fd())).unwrap();
+            let had = info.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+            let had = i32::from_str_radix(had.trim(), 8).unwrap();
+            assert_eq!(had & libc::O_PATH, libc::O_PATH, "{at}");
+            assert_eq!(had & libc::O_CLOEXEC, libc::O_CLOEXEC, "{at}");
+            let is = File::from(held).metadata().unwrap();
+            assert_eq!(is.file_type().is_symlink(), flags != 0, "{at}");
+        }
+        assert!(open_path(&dir.join("f"), libc::O_DIRECTORY).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `O_PATH` given to `custom_flags` is there on this machine and gone in the kithd a node runs, which is built
+    /// for musl ([`open_path`]). No test of this machine's shows that, so the source is read for it.
+    #[test]
+    fn nothing_is_opened_as_a_path_by_custom_flags() {
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => sources(&path, found),
+                    false if path.extension().is_some_and(|its| its == "rs") => found.push(path),
+                    false => {}
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut files = Vec::new();
+        for one in std::fs::read_dir(crates).unwrap() {
+            let src = one.unwrap().path().join("src");
+            if src.is_dir() {
+                sources(&src, &mut files);
+            }
+        }
+        let mut seen = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for at in (0..lines.len()).filter(|at| lines[*at].contains(".custom_flags(")) {
+                seen += 1;
+                let said = lines[at.saturating_sub(5)..=at]
+                    .iter()
+                    .filter(|line| !line.trim().starts_with("//"));
+                let path = said
+                    .into_iter()
+                    .any(|line| line.contains("O_PATH") || line.contains("0o10_000_000"));
+                // (`confine.rs` looks for such descriptors, and makes one on this machine to find.)
+                let own = file.ends_with("kithd/src/confine.rs");
+                assert!(
+                    !path || own,
+                    "{}:{}: use kith_dm_sys::open_path",
+                    file.display(),
+                    at + 1
+                );
+            }
+        }
+        assert!(seen > 5, "the places were not found: {seen}");
+    }
+
+    #[test]
+    fn what_is_made_for_the_node_is_its_own_under_a_directory_of_everybodys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kith-own-beneath-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let mode = |at: &str| std::fs::metadata(dir.join(at)).unwrap().permissions().mode() & 0o7777;
+        own_beneath(&dir, "a/b").unwrap();
+        beneath(&dir, "c").unwrap();
+        assert_eq!((mode("a"), mode("a/b"), mode("c")), (0o755, 0o755, 0o1777));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_child_has_the_descriptors_it_is_left_and_no_others() {
+        let (left, kept) = (
+            File::open("/proc/self/status").unwrap(),
+            File::open("/dev/null").unwrap(),
+        );
+        let has = |fd: &File| format!("test -e /proc/self/fd/{}", fd.as_raw_fd());
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", &format!("{} && ! {}", has(&left), has(&kept))]);
+        leave_open(&mut command, &[left.as_fd()]);
+        assert!(command.status().unwrap().success());
+        // Here it closes on exec as before.
+        assert!(
+            !std::process::Command::new("sh")
+                .args(["-c", &has(&left)])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 
     #[test]
     fn a_child_writes_zero_to_the_cgroup_file_before_it_execs_or_does_not_start() {

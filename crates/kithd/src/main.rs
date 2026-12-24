@@ -66,6 +66,7 @@ mod metrics;
 mod modules;
 mod netboot;
 mod os;
+mod own_state;
 mod own_writes;
 mod people;
 mod pki;
@@ -1306,6 +1307,7 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .map_err(|e| fail("resolving the state directory", &e))?;
     // The root part's own word for where a mount may be (`root_part::check_create`).
     root_part::set_state(state.clone());
+    own_state::keep_socket(socket.clone());
     // What a serving part of before left is looked through before anything here is read or made: a link
     // it put where a directory was is not one of the node's. Where that cannot be done, nothing here goes
     // on: the machine's first process says why, waits and tries again, and any other ends.
@@ -1315,7 +1317,7 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     {
         let why = format!("the files of the serving part that ran on this node: {e}");
         return match first_process {
-            true => again_later(&why, &rt),
+            true => again_later(&why, &rt, None),
             false => Err(why),
         };
     }
@@ -1377,6 +1379,17 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
     serve(args, rt, opened)
 }
 
+/// What the arguments say of the people's levels on this node.
+fn people_config(args: &Args) -> levels::Config {
+    levels::Config {
+        interface: args.mesh_interface.clone(),
+        networks: args.people_networks.clone(),
+        api: args.listen.map_or(7443, |at| at.port()),
+        pods: args.pod_range.network(),
+        own: None,
+    }
+}
+
 /// `--split`: the rest of kithd is a process of its own, and this one the root part, until that ends.
 /// Where the node cannot be split, or the serving part does not get as far as being confined, kithd
 /// ends and says why.
@@ -1407,12 +1420,11 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
                     "--split: {why}. A serving part has run on this node, and what is in the way may be its doing: nothing is served until both parts start. Taking --split out of the node's config is what makes it one process again"
                 );
                 eprintln!("kithd: WARNING: {why}");
-                again_later(&why, rt).map(|()| None)
+                again_later(&why, rt, None).map(|()| None)
             }
         }
     };
     let flags = [
-        ("--people", args.people.is_some()),
         ("--mdns", args.mdns),
         // (The interface is taken over from the root part before the node is a member.)
         (
@@ -1435,36 +1447,46 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
     if first_process {
         init::reserve_for(confine::SERVING_ID);
     }
-    let made = (|| {
-        split::begins(&opened.state)
-            .and_then(|()| split::settle(&opened.state, Some(confine::SERVING_ID)))
+    let (state, socket, follows_lease, dmem) = (
+        opened.state.clone(),
+        opened.socket.clone(),
+        opened.follows_lease,
+        opened.dmem,
+    );
+    let no_runtime = opened.runtime.as_ref().err().cloned();
+    let lock = opened.sealed.as_ref().map(|((record, _), _)| record.id());
+    // (Asked again for each serving part: all it is given is made or read anew.)
+    let mut start = move || {
+        split::begins(&state)
+            .and_then(|()| split::settle(&state, Some(confine::SERVING_ID)))
             .map_err(|e| failed("giving it its files", &e))?;
-        let admin =
-            std::os::unix::net::UnixListener::bind(&opened.socket).map_err(|e| failed("binding the socket", &e))?;
-        std::fs::set_permissions(&opened.socket, std::fs::Permissions::from_mode(0o600))
+        // (One that a serving part before had is not handed on: it goes, and with it who waits there.)
+        let _ = std::fs::remove_file(&socket);
+        let admin = std::os::unix::net::UnixListener::bind(&socket).map_err(|e| failed("binding the socket", &e))?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
             .and_then(|()| admin.set_nonblocking(true))
             .map_err(|e| failed("securing the socket", &e))?;
         let told = split::Told {
             words: GIVEN.get().cloned().unwrap_or_default(),
-            state: opened.state.clone(),
+            state: state.clone(),
             first: first_process,
-            follows_lease: opened.follows_lease,
+            follows_lease,
             services: pods::service_range().map(|range| range.to_string()),
             cut: policy::was_cut(),
-            dmem: opened.dmem,
-            held: controller::storage::held_at_write(&opened.state),
-            no_runtime: opened.runtime.as_ref().err().cloned(),
+            dmem,
+            held: controller::storage::held_at_write(&state),
+            no_runtime: no_runtime.clone(),
             modules: modules::status(),
             trial: os::on_trial(),
+            lock: lock.clone(),
             system: update::system(),
-            lock: opened.sealed.as_ref().map(|((record, _), _)| record.id()),
         };
         split::start(split::Start {
             told,
             admin: admin.into(),
         })
-    })();
-    let running = match made {
+    };
+    let running = match start() {
         Ok(running) => running,
         Err(why) => {
             let _ = std::fs::remove_file(&opened.socket);
@@ -1493,7 +1515,7 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         own_ports(&args)
             .into_iter()
             // (One under 1024 is asked of this part by the server it is for.)
-            .filter(|(port, what)| ["API", "registry", "mesh"].contains(what) && *port >= 1024)
+            .filter(|(port, what)| ["API", "registry", "mesh", "people"].contains(what) && *port >= 1024)
             .map(|(port, _)| port)
             .collect(),
         args.mesh_interface.clone(),
@@ -1503,13 +1525,19 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
         let keys = update::keys(args.release_key.clone(), &opened.state);
         Mutex::new(crypt::Keeper::new(record, config, key, keys))
     });
-    let holding = root_part::Holding {
+    rest.system = update::system::System::new(args.release_key.clone(), &opened.state, true).map(Mutex::new);
+    // (The device and what it may reach are of this node's own arguments, never of what is asked.)
+    match args.people {
+        Some(port) => rest.people = Some(Mutex::new(levels::Part::new(people_config(&args), port))),
+        None => people::left_over(),
+    }
+    let holding = Arc::new(root_part::Holding {
         pods: Mutex::new(pods),
         runtime,
         units: Default::default(),
         rest,
-    };
-    let over = split::attend(running, holding, told, tell, &rt, opened.early);
+    });
+    let over = split::attend(running, &mut start, &holding, told, tell, &rt, opened.early);
     let _ = std::fs::remove_file(&opened.socket);
     match over? {
         // (It stopped its units: no Secret stays behind in memory.)
@@ -1523,17 +1551,22 @@ fn split_or_serve(args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Re
             eprintln!("kithd: {why} before it had stopped: what it left running goes on");
             Ok(())
         }
-        split::Over::Failed(why) => again_later(&why, &rt),
+        split::Over::Failed(why) => again_later(&why, &rt, Some((holding.as_ref(), &opened.state))),
     }
 }
 
 /// There is no serving part, for `why`: kithd ends as after a crash of the one process, for both parts
 /// to be started again. What runs goes on for the next kithd to take back, and the machine is not
 /// started again for it. Before that it waits, longer each time, by this part's own count; it comes back
-/// from here only where kithd is told to stop meanwhile.
-fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
+/// from here only where kithd is told to stop meanwhile, and then what it is `holding` on its state directory is
+/// ended first.
+fn again_later(
+    why: &str,
+    rt: &tokio::runtime::Runtime,
+    holding: Option<(&root_part::Holding, &std::path::Path)>,
+) -> Result<(), String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let count = std::path::Path::new("/run/kith/serving-ends");
+    let count = std::path::Path::new(split::COUNTED);
     // (On trial, none: a system whose serving part cannot run is not to be found good for the
     // time its root part waits.)
     let wait = match os::on_trial() {
@@ -1547,6 +1580,10 @@ fn again_later(why: &str, rt: &tokio::runtime::Runtime) -> Result<(), String> {
         );
         // (A stop that comes meanwhile is a stop: the serving part is gone already.)
         if rt.block_on(split::stopped_within(wait))? {
+            if let Some((holding, state)) = holding {
+                holding.end_all();
+                memory::end(state);
+            }
             return Ok(());
         }
     }
@@ -1842,12 +1879,8 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             };
             let controllers = controllers::run(shared.clone(), stopping.clone());
             let plans = update::run(shared.clone(), stopping.clone());
-            let system = async {
-                if !serving {
-                    let keys = args.release_key.clone();
-                    update::node(shared.clone(), state.clone(), keys, args.lan_releases, stopping.clone()).await;
-                }
-            };
+            let keys = args.release_key.clone();
+            let system = update::node(shared.clone(), state.clone(), keys, args.lan_releases, stopping.clone());
             let key = async {
                 let keeper = match split::told() {
                     Some(told) => told.lock.clone().map(|id| (crypt::Side::There, id)),
@@ -1916,15 +1949,7 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
         });
         // (Its own leftovers too, with no --people: see `people::device`.)
         let device = async {
-            if serving {
-                return;
-            }
-            let held = args.people.map(|_| levels::Config {
-                interface: args.mesh_interface.clone(),
-                networks: args.people_networks.clone(),
-                api: args.listen.map_or(7443, |at| at.port()),
-                pods: args.pod_range.network(),
-            });
+            let held = args.people.map(|_| people_config(&args));
             let device = people::device(
                 shared.clone(),
                 state.clone(),

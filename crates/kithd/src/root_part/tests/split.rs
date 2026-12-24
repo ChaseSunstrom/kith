@@ -157,17 +157,12 @@ fn written() -> File {
 /// The output is given to the unit's user by root, so it is not whatever the peer could open to read.
 #[test]
 fn a_confined_peers_output_is_what_it_may_write_and_no_file_it_can_only_read() {
-    use std::os::unix::fs::OpenOptionsExt;
     let (book, state) = book("confined-output");
     stored(&state.canonicalize().unwrap(), DIGEST);
     let root = Direct::with(Fake::default(), &book).under(policy(""));
     let (read, write) = std::io::pipe().unwrap();
     let (read, write) = (File::from(OwnedFd::from(read)), File::from(OwnedFd::from(write)));
-    let path_only = File::options()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_PATH.bits())
-        .open("/etc/passwd")
-        .unwrap();
+    let path_only = File::from(kith_dm_sys::open_path(Path::new("/etc/passwd"), 0).unwrap());
     over_socket(&root, &confined(), |socket| {
         let image = lying(DIGEST);
         let ask = |id: &str, out: File, err: File| {
@@ -381,6 +376,110 @@ fn a_unit_made_by_one_lane_is_held_for_the_others_and_outlives_none_of_them() {
         assert!(!units.has(id));
     });
     assert_eq!(root.hands.reached(), ["create", "start", "kill", "delete"]);
+}
+
+/// A serving part that ended is followed by another (T-0568): what runs is told to it by what it was started
+/// as and is a unit still, and so is what ended meanwhile, with how: a Job that is done is not run again. What
+/// was not started is gone. A stop that finds no serving part ends them all.
+#[test]
+fn the_next_serving_part_takes_back_what_runs_and_what_ended() {
+    let (book, state) = book("taken-again");
+    stored(&state.canonicalize().unwrap(), DIGEST);
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
+    root.hands.adopting(["w_old_b_0_c"]);
+    let units = socket::Units::default();
+    let life = |then: &dyn Fn(&Socket)| {
+        let (socket, end) = Socket::pair(Duration::from_secs(30)).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| socket::serve_units(&root, end, &confined(), &units));
+            then(&socket);
+            drop(socket);
+        });
+    };
+    let image = lying(DIGEST);
+    let made = |socket: &Socket, id: &str| {
+        let (unit, out, err) = (&plain(), written(), written());
+        let (id, image) = (id, &image);
+        socket
+            .create(Create {
+                id,
+                image,
+                unit,
+                out,
+                err,
+            })
+            .unwrap()
+    };
+    life(&|socket| {
+        assert_eq!(socket.adopt().into_keys().collect::<Vec<_>>(), ["w_old_b_0_c"]);
+        for id in ["w_runs_b_0_c", "w_ends_b_0_c"] {
+            socket.start(made(socket, id), id, "ab12").unwrap();
+        }
+        made(socket, "w_half_b_0_c");
+    });
+    root.hands.adopting([]);
+    // (As the thread that collects each end says it, whether or not a serving part hears.)
+    units.each(|id, _| {
+        if id == "w_ends_b_0_c" {
+            units.over(id, 3);
+        }
+    });
+    for _ in 0..2 {
+        life(&|socket| {
+            let mut taken = socket.adopt();
+            let marks: Vec<(&str, &str)> = taken.iter().map(|(id, (_, mark))| (&**id, &**mark)).collect();
+            assert_eq!(
+                marks,
+                [
+                    ("w_ends_b_0_c", "ab12"),
+                    ("w_old_b_0_c", "mark"),
+                    ("w_runs_b_0_c", "ab12")
+                ]
+            );
+            assert_eq!(socket.facts("w_ends_b_0_c").ended, Some(3));
+            assert_eq!(socket.facts("w_runs_b_0_c").ended, None);
+            assert!(socket.remains().is_empty());
+            // It is a unit made here: one that is asked for again is refused, and it is killed as before.
+            let (mut held, _) = taken.remove("w_runs_b_0_c").unwrap();
+            assert_eq!(socket.kill(&mut held, "w_runs_b_0_c"), Ok(()));
+        });
+    }
+    assert!(!units.has("w_half_b_0_c") && units.has("w_ends_b_0_c") && units.has("w_runs_b_0_c"));
+    let deleted = || root.hands.reached().iter().filter(|call| **call == "delete").count();
+    let before = deleted();
+    socket::end_all(&root, &units);
+    assert!(
+        ["w_ends_b_0_c", "w_old_b_0_c", "w_runs_b_0_c"]
+            .iter()
+            .all(|id| !units.has(id))
+    );
+    assert_eq!((before, deleted()), (1, 4));
+}
+
+/// What a node is is told once. A later serving part that tells it otherwise may be the honest one, after
+/// one that lied: neither is believed, and both parts end.
+#[test]
+fn a_later_serving_part_that_tells_another_node_ends_both() {
+    let (book, _state) = book("at-odds");
+    let held = Held3::default();
+    let root = held.root(&book);
+    let node = |name: &str| {
+        more(More::Tell(Tell::Node {
+            prefix: "fd12:3456:789a::".parse().unwrap(),
+            name: name.into(),
+        }))
+    };
+    let odds = || held.rest.at_odds.load(Ordering::Relaxed);
+    assert!(root.request(node("desk")).is_ok());
+    assert!(
+        root.request(node("other")).is_err() && !odds(),
+        "the first one is only refused"
+    );
+    held.rest.stopping.store(true, Ordering::Relaxed);
+    held.rest.again();
+    assert!(!held.rest.stopping.load(Ordering::Relaxed), "it does not begin stopped");
+    assert!(root.request(node("desk")).is_ok() && !odds());
+    assert!(root.request(node("other")).is_err() && odds());
 }
 
 /// The five sockets of a serving part, each served by `root` in a thread of its own while `then` runs.
@@ -1045,6 +1144,64 @@ fn a_pods_network_on_the_mesh_is_this_nodes_own_and_told_once() {
             .contains("not this node's")
     );
     assert!(rest.own_pod(Some(ours), true).unwrap_err().contains("--split"));
+}
+
+#[test]
+fn a_node_started_without_people_makes_no_device_for_them() {
+    let (book, _state) = book("no-people");
+    let held = Held3::default();
+    let root = held.root(&book);
+    let up = More::PeopleUp {
+        mesh: "fd12:3456:789a::".parse().unwrap(),
+        people: "fd98:7654:3210::".parse().unwrap(),
+        name: "desk".into(),
+    };
+    assert!(root.request(more(up)).unwrap_err().contains("without --people"));
+    assert!(
+        root.request(more(More::PeopleGone))
+            .unwrap_err()
+            .contains("without --people")
+    );
+    assert!(root.request(more(More::People)).is_err(), "it comes with what is asked");
+}
+
+/// `--people` on a node with no pod has the guard and the forwarding made, and before the people's table:
+/// whether the root part is asked for the device, or the one process makes it.
+#[test]
+fn people_on_a_node_with_no_pod_have_the_guard_and_forwarding_first_in_both_modes() {
+    let (book, state) = book("people-no-pod");
+    std::fs::create_dir_all(state.join("pki")).unwrap();
+    let (mesh, people) = crate::levels::tests::ids();
+    // Two processes. (No table is made here, so what is made before it is all there is.)
+    let mut held = Held3 {
+        pods: Mutex::new(crate::pods::laid_pods()),
+        ..Held3::default()
+    };
+    held.rest.people = Some(Mutex::new(crate::levels::tests::no_table()));
+    let up = |people| {
+        more(More::PeopleUp {
+            mesh,
+            people,
+            name: "desk".into(),
+        })
+    };
+    let root = held.root(&book);
+    let laid = || held.pods.lock().unwrap().laid();
+    assert!(root.request(up(mesh)).is_err(), "no range of the people's");
+    assert_eq!(laid(), 0, "refused: this node passes nothing on for it");
+    let why = root.request(up(people)).unwrap_err();
+    assert!(why.contains("no table"), "{why}");
+    assert_eq!(laid(), 2, "before the table, and again after it");
+    let no_guard = || Err(std::io::Error::other("no guard"));
+    let why = crate::levels::tests::no_table()
+        .up(&state, (mesh, people), no_guard)
+        .unwrap_err();
+    assert_eq!(why, "no guard");
+    // One process.
+    let mut pods = crate::pods::laid_pods();
+    let forward = || pods.pass_on().and(Err(std::io::Error::other("no further")));
+    let why = crate::people::up(&state, 51821, "kith0", people, forward).unwrap_err();
+    assert_eq!((why.to_string().as_str(), pods.laid()), ("no further", 1));
 }
 
 /// The keeper of the lock record behind the socket: every answer it has, as the bytes that cross.

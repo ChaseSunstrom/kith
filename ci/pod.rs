@@ -49,7 +49,8 @@
 //!                              ("memory: PID COMM VmRSS RssAnon", kB)
 //!   pod kill N SECONDS [NAME]  run on a node (an exec unit): N times, SECONDS apart, kill
 //!                              (SIGKILL) the process named kithd (or NAME) that is not
-//!                              process 1, saying each pid
+//!                              process 1, saying each pid; `hang` for `kill`: SIGSTOP
+//!   pod once FILE ...          the rest of the line, the first time only: FILE, which it makes, is there then
 //!   pod plant PATH TARGET      run on a node started with --split: what a serving part of kithd's
 //!                              that was taken could do before it ends itself: PATH moved away
 //!                              and a link to TARGET put there, both the user 4100's, and the
@@ -557,7 +558,15 @@ fn quota(step: &str, held: &mut Vec<std::fs::File>) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // (`once FILE ...`: what follows, the first time only.)
+    if args.get(1) == Some(&"once") && args.len() > 3 {
+        if let Err(why) = std::fs::OpenOptions::new().write(true).create_new(true).open(args[2]) {
+            println!("once: not again: {why}");
+            return;
+        }
+        args.drain(1..3);
+    }
     match &args[1..] {
         ["serve", keeps @ ..] if keeps.len() < 2 => {
             std::fs::write("/made-here", "a pod's root takes a file").expect("a file in the root");
@@ -974,7 +983,9 @@ fn main() {
                 println!("memory: {pid} {} {} {}", comm.trim(), kb("VmRSS:"), kb("RssAnon:"));
             }
         }
-        ["kill", times, gap, named @ ..] if named.len() < 2 => {
+        [how @ ("kill" | "hang"), times, gap, named @ ..] if named.len() < 2 => {
+            // (SIGKILL, or SIGSTOP: a process that is there and does nothing.)
+            let signal = if *how == "kill" { 9 } else { 19 };
             let (times, gap): (u32, u64) = (times.parse().expect("N"), gap.parse().expect("SECONDS"));
             let name = named.first().copied().unwrap_or("kithd");
             for _ in 0..times {
@@ -984,9 +995,9 @@ fn main() {
                     (pid != 1 && comm.trim() == name).then_some(pid)
                 });
                 match kithd {
-                    // (62: kill, 9: SIGKILL.)
-                    Some(pid) => println!("kill: {name} {pid}: {}", syscall(62, [pid as u64, 9, 0, 0, 0])),
-                    None => println!("kill: no {name}"),
+                    // (62: kill.)
+                    Some(pid) => println!("{how}: {name} {pid}: {}", syscall(62, [pid as u64, signal, 0, 0, 0])),
+                    None => println!("{how}: no {name}"),
                 }
                 std::thread::sleep(Duration::from_secs(gap));
             }
@@ -1002,8 +1013,7 @@ fn main() {
                     println!("plant: {path} -> {target}, and {pid} killed: {}", syscall(62, [pid, 9, 0, 0, 0]));
                 }
             }
-            // (One that ended while no kithd ran is run again.)
-            std::thread::sleep(Duration::from_secs(600));
+            // (It ends while no serving part runs, and is not run again: another would plant another link.)
         }
         ["status", name] => {
             let of = |pid: &str, file: &str| std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();

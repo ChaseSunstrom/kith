@@ -516,7 +516,8 @@ Only the newest version is fixed. There are no security releases of older ones.
   500,000 steps, nested 3,000 deep and 1 MB of output or is refused, and it can read
   the package's own `templates/` and nothing else (no file of the node, no time, no
   network).
-- **kith OS updates** are taken only with a signature, and never to an older version.
+- **kith OS updates** are taken only with a signature, and never to an older version. A node started with
+  `--split` fetches them in the part that has no root, and takes none before it has a release key.
 - **The node's own registry** (`127.0.0.1:5000`, the cluster's Images) answers that
   node's kithd and nothing else on the node, though every process and container of the
   node can connect to it. For each start kithd makes a password and, when the registry
@@ -655,8 +656,9 @@ before it reads an argument or opens a listener (`confine.rs`): a mount namespac
 directory (no exec) and, read only, `/etc`, `/usr`, `/nix`, `/dev`, `/sys` and seven files of the node's
 `/proc`; a PID namespace and a `/proc` that shows its own process alone; user and group 4100, no
 capability in any set, `no_new_privs`, and a seccomp allow-list last, under which it makes threads and no
-process. Where a step of it fails nothing is served by it. It ends with the part that has root, and that
-part ends whatever is left of it before it looks at its files again. What stays open:
+process. Where a step of it fails nothing is served by it. It ends with the part that has root. Where it ends by
+itself that part starts another, once whatever was left of it is gone and its files are looked at again; what it
+had asked to run runs on, so this is no cure for a break-in. What stays open:
 
 - **At the default node policy a hole in it is one request from root**: the store may ask for a container
   that is. `--node-policy hardened` is what makes the split a boundary.
@@ -766,6 +768,12 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   next apply needs the right. Do not give them to someone you would not give a shell on
   the node.
 
+  **kithd gives its own state to no workload, whoever signs** (T-1847): the state
+  directory, a part of it, what contains it and the disk it is on are no Volume, no mount and no VM's file or
+  disk, unless the node's own policy says `own-state`. That is no boundary against the rights above: an `exec`
+  unit, `POST /v1/run` and a writable `/etc` or `/usr` are the node's root on a default node, and root reads
+  the state itself. What it does not see is in docs/adr-privilege.md ("kithd's own state").
+
   **A node's owner can refuse them for that node, whatever the cluster says.** The
   cluster's store is what tells a node what to run, so whoever holds an admin's
   credential, a control node, or a hole in what serves the store, has every node's root
@@ -781,7 +789,7 @@ These are how kith is today. Each is a decision or a gap that is known; plan aro
   (`no-node-network`); VMs (`no-vms`), a VM's kernel, firmware or disks as paths on the
   node or another hypervisor than qemu (`no-vm-paths`), PCI devices handed to a VM
   (`no-passthrough`); a Volume of `kith-system`, which is a directory anywhere on the
-  node (`no-host-paths`); `POST /v1/run` (`no-run`); the cluster wiping this node or
+  node but kithd's own state (`no-host-paths`); `POST /v1/run` (`no-run`); the cluster wiping this node or
   setting its duress codes (`no-wipe`: a wipe from the cluster then leaves its lock
   record, and it opens next with its recovery key alone); and the classes of Device a
   DeviceClaim hands out (`devices=gpu+input`). Where the classes are named, a Device is
