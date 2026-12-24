@@ -2853,7 +2853,12 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();
-                let text = text.split("#[cfg(test)]\nmod ").next().unwrap();
+                let tests = ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "];
+                let text = &text[..tests
+                    .iter()
+                    .filter_map(|begin| text.find(begin))
+                    .min()
+                    .unwrap_or(text.len())];
                 for (at, _) in text.match_indices("state.join(") {
                     let named = text[at + "state.join(".len()..].trim_start();
                     let named = named.strip_prefix("format!(").unwrap_or(named);

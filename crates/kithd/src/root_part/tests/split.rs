@@ -559,7 +559,7 @@ fn a_delete_that_was_not_begun_leaves_the_unit_with_who_holds_it() {
     let (book, state) = book("late-delete");
     stored(&state.canonicalize().unwrap(), DIGEST);
     let hands = Fake {
-        took: Some(Duration::from_millis(500)),
+        took: Some(Duration::from_millis(900)),
         ..Fake::default()
     };
     let root = Direct::with(hands, &book).under(policy(""));
@@ -574,8 +574,9 @@ fn a_delete_that_was_not_begun_leaves_the_unit_with_who_holds_it() {
             err,
         })
     };
+    // (A call has to wait longer than this behind another, and on a busy machine less where none is before it.)
     let limits = Limits {
-        wait: Duration::from_millis(100),
+        wait: Duration::from_millis(400),
         queue: 1,
         ..confined()
     };
