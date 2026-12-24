@@ -115,11 +115,13 @@ if vm_test_in "$test" \
     }
     up() { heard 'serving other nodes on '; }
     # Who answers on the node's port, through the VM's network card: its certificate,
-    # into $who.
+    # its print into $shown, and the key it is for into $who. (The key is the node. Its certificate is made
+    # again soon after a first start, for the same key: renew.rs.)
     who() {
         tries=0
         until timeout 10 openssl s_client -connect "127.0.0.1:$port" </dev/null 2>/dev/null >"$work/hello" \
-            && who=$(openssl x509 -noout -fingerprint -sha256 <"$work/hello" 2>/dev/null); do
+            && shown=$(openssl x509 -noout -fingerprint -sha256 <"$work/hello" 2>/dev/null) \
+            && who=$(openssl x509 -noout -pubkey <"$work/hello" | openssl dgst -sha256 -r | cut -c1-64); do
             tries=$((tries + 1))
             [ "$tries" -lt 100 ] || fail "nobody answered TLS on the node's port"
             sleep 0.2
@@ -182,7 +184,7 @@ if vm_test_in "$test" \
     said 'kithd: init: the state partition now ends where its disk does: '"$want"'[0-9][0-9] MB' || fail "the state partition was not made to end where its disk does"
     said "kithd: init: the state's file system grown to ${want}[0-9][0-9] MB" || fail "the state's file system was not grown to its partition"
     who
-    first=$who
+    first=$who first_shown=$shown
     said 'by DHCP' || fail "the network card got no address by DHCP"
     restart
     cp "$work/log" "$work/log.first"
@@ -198,6 +200,7 @@ if vm_test_in "$test" \
     who
     second=$who
     restart
+    [ "$first_shown" = "$shown" ] || echo "vm.sh: the node's certificate was made again between the two starts"
     [ "$first" = "$second" ] || fail "the node came back as another: its state did not survive ($first, then $second)"
 
     # One block of the root changed: the kernel must refuse it, and kithd never run.

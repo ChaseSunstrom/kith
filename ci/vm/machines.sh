@@ -64,10 +64,11 @@
             machine_said "$work/$1.log" "kithd: install: kith OS is on $2" || fail "$1 did not install on $2"
             machine_said "$work/$1.log" 'kithd: init: powering off' || fail "$1 did not power off"
         }
-        print() { # PORT: who answers TLS there, into $who
+        print() { # PORT: the key of who answers TLS there, into $who (its certificate is made again, for the same key)
             tries=0
             until openssl s_client -connect "127.0.0.1:$1" </dev/null 2>/dev/null >"$work/hello" \
-                && who=$(openssl x509 -noout -fingerprint -sha256 <"$work/hello" 2>/dev/null); do
+                && openssl x509 -noout <"$work/hello" 2>/dev/null \
+                && who=$(openssl x509 -noout -pubkey <"$work/hello" | openssl dgst -sha256 -r | cut -c1-64); do
                 tries=$((tries + 1))
                 [ "$tries" -lt 100 ] || fail "nobody answered TLS on port $1"
                 sleep 0.2
