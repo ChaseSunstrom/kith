@@ -768,18 +768,38 @@ Where that matters, keep the host with its Namespace's `hosts` before updating.
   Older markers omit it. An update keeps existing trees, including those in use by containers.
   Going back is sure only while every file is in a format that release reads: a kithd that
   refuses a file says which, and the one that wrote it, or a newer, reads it.
-- The leader checks the receiving node's advertised store format before sending a marked
-  snapshot. Each chunk carries the leader's current store format in `x-kith-snapshot-format`.
-  A node refuses a chunk above its advertised limit before reading the body. On a trial boot
-  this limit stays at the local store's format so the previous slot can still read it. During
-  a rolling update a node still accepts chunks from earlier releases that omit the header.
-  The number checks compatibility. It does not authenticate the snapshot's contents.
-- Forwarded requests have no format number. A node that
-  passes a request on (`kith logs` of a replica elsewhere, `kith volume put` and `get`, `kith
-  node passphrase`, a restore) now says who asked, and a node told nothing refuses it: mid-update,
-  ask the node that has the thing.
-- A field a newer kithd takes is unreadable to an older one: say `trust` on a Node or a Secret
-  only once every node runs the kithd that knows it.
+
+#### How nodes check snapshots
+
+The leader sends a snapshot of a store in format 2 or later only to a node
+that says it reads that format.
+
+`x-kith-snapshot-format` carries the leader's current store format on each chunk.
+The receiver rejects an invalid number or a format above its limit before
+reading the body. The format check cannot authenticate the contents.
+
+**During a trial boot**, the receiver advertises only its local store's current
+format. This keeps the store readable if the node returns to its previous slot.
+
+**During a rolling update**, the receiver still accepts chunks from older
+releases that omit the header.
+
+#### Forwarded requests
+
+A forwarded request carries the caller's identity and has no format number.
+If an older node forwards a request without saying who asked, the receiver
+refuses it. During the update, contact the responsible node directly.
+
+- For `kith logs`, contact the node running the replica.
+- For `kith volume put` or `get`, use the node holding the volume.
+- For a restore, use the node holding the **destination** volume.
+- For `kith node passphrase`, contact the node whose passphrase you are changing.
+
+#### When to use new fields
+
+Kith refuses a field that came with a newer store format until every node
+can read it. Older fields have no such guard. Set `trust` on a Node or Secret
+only once every node knows it.
 
 ### Rolling a release through the cluster
 
