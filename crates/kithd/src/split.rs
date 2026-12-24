@@ -413,8 +413,8 @@ const ROOTS: [&str; 12] = [
 
 /// Whether `name`, right under the state directory, is one kithd keeps something of its own by.
 pub fn kithds(name: &str) -> bool {
-    let whole = ["runtime", "image-keys"];
-    let begins = ["os-release-", "volume-gone", "store.", "view."];
+    let whole = ["runtime", "image-keys", "backup-pieces", "os-update.json"];
+    let begins = ["os-release-", "volume-gone", "volume-keys", "store.", "view."];
     serving_owns(name) || ROOTS.contains(&name) || whole.contains(&name) || begins.iter().any(|b| name.starts_with(b))
 }
 
@@ -2833,6 +2833,60 @@ mod tests {
         assert!(serde_json::from_value::<Told>(told.clone()).is_ok());
         told["more"] = 1.into();
         assert!(serde_json::from_value::<Told>(told).is_err());
+    }
+
+    /// What the code joins to the state directory is known to be kithd's, or a workload could be given it as its
+    /// owner's (`own-state=NAME`). The source is read for it: a new name is easily forgotten.
+    #[test]
+    fn what_kithd_keeps_in_its_state_directory_is_known_as_its_own() {
+        let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let (mut seen, mut unknown) = (BTreeSet::new(), Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                // (`confine.rs` has a state directory of its own to try, and the tests have theirs.)
+                if path.is_dir() {
+                    dirs.extend((!path.ends_with("tests")).then_some(path));
+                    continue;
+                }
+                if path.extension().is_none_or(|its| its != "rs") || path.ends_with("src/confine.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let text = text.split("#[cfg(test)]\nmod ").next().unwrap();
+                for (at, _) in text.match_indices("state.join(") {
+                    let named = text[at + "state.join(".len()..].trim_start();
+                    let named = named.strip_prefix("format!(").unwrap_or(named);
+                    let word = |text: &str, end: &[char]| text.split(end).next().unwrap_or_default().to_string();
+                    let name = match named.strip_prefix('"') {
+                        Some(text) => word(text, &['"', '/', '{']),
+                        // (A constant: of this file, or of the module that is named before it.)
+                        None => {
+                            let name = word(named, &[')', '.', ',']);
+                            let (module, name) = name.rsplit_once("::").unwrap_or(("", &name));
+                            let module = module.rsplit("::").next().filter(|module| !module.is_empty());
+                            let theirs = module.map(|module| path.with_file_name(format!("{module}.rs")));
+                            let theirs = theirs.map(|path| std::fs::read_to_string(path).unwrap_or_default());
+                            let said = format!("const {name}: &str = \"");
+                            let Some((_, said)) = theirs.as_deref().unwrap_or(text).split_once(&said) else {
+                                continue;
+                            };
+                            word(said, &['"', '/'])
+                        }
+                    };
+                    if !kithds(&name) {
+                        unknown.push(format!("{}: {name}", path.display()));
+                    }
+                    seen.insert(name);
+                }
+            }
+        }
+        assert!(unknown.is_empty(), "not in `kithds`: {unknown:#?}");
+        let all = ["backup-pieces", "volume-copies", "pki", "seats", "policy.json"];
+        assert!(
+            all.iter().all(|name| seen.contains(*name)),
+            "the places were not found: {seen:?}"
+        );
     }
 
     #[test]
