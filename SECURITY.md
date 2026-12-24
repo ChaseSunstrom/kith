@@ -747,6 +747,9 @@ that holds it is lost.
   that signature, and there it is the leader's word. **With signing open** (the default) nothing in a snapshot is
   proved: a taken leader can put a made-up record in it. Either way it can keep a record from a node that never had
   it, and a node that joins takes the first store it is sent as it is. So look at more than one control node.
+  A node that was away while a copy was made on the key of a Cluster that is gone again, and through more than a
+  hundred changes of access after it, can prove that copy no more: it refuses the store it is sent and says why. Delete
+  its Node and join it again.
 - **A second admin.** Each Cluster resource may have an admin's key, and each of those signs as the admin. Whoever
   has yours can add one of their own, and changing yours does not shut them out. `kith node status`, `kith get
   cluster` and `kith admin key` name every Cluster that has one, where there is more than one. Delete those that

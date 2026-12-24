@@ -131,6 +131,15 @@ fn hindered(
         };
         return Some((StatusCode::FORBIDDEN, why.into()));
     }
+    // (Asked before the CA is read, and in words of its own: what the log says of it depends on which node leads.)
+    let signed = access_sign::current();
+    let signed = signed
+        .as_ref()
+        .and_then(|signed| kith_store::header(&signed.header).ok());
+    if signed.is_none_or(|header| header.target != "*") {
+        let why = "a copy of the CA's key has to be signed for every node (*), as its record is every node's to check";
+        return Some((StatusCode::FORBIDDEN, why.into()));
+    }
     let me = access_sign::me(shared);
     let holds = shared.cluster.as_ref().is_some_and(|cluster| cluster.ca.is_some());
     if !holds || name != me {
