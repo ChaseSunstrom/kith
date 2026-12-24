@@ -4640,14 +4640,19 @@ pub(crate) mod pinned_peer {
         tokens.say(mac, "22222222").unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!has("machine") && !has("thief"));
-        let code = SHOWN
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(name, _)| name == "machine")
-            .unwrap()
-            .1
-            .clone();
+        // (Shown once the machine has read that it is to wait, which is after it was counted as one that asked.)
+        let shown = || {
+            let all = SHOWN.lock().unwrap();
+            let of = all.iter().find(|(name, _)| name == "machine");
+            of.map(|(_, code)| code.clone())
+        };
+        for _ in 0..200 {
+            if shown().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let code = shown().expect("the machine's code on its console");
         tokens.say(mac, &code).unwrap();
         let joined = tokio::time::timeout(Duration::from_secs(20), machine)
             .await

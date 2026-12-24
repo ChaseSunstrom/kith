@@ -686,12 +686,9 @@ fn a_big_volume_is_given_beside_the_other_units_and_before_its_own_is_made() {
     let state = state.canonicalize().unwrap();
     stored(&state, DIGEST);
     let data = on_disk(state.join("volumes/shop/data"));
-    let hands = Fake {
-        took: Some(Duration::from_millis(600)),
-        ..Fake::default()
-    };
-    let root = Direct::with(hands, &book).under(policy(""));
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
     root.hands.fail("gives_long", true);
+    root.hands.fail("give_held", true);
     over_lanes(&root, |socket| {
         let create = |id: &str, mounts: Vec<Mount>| {
             let (image, unit) = (&lying(DIGEST), &Unit { mounts, ..plain() });
@@ -717,6 +714,7 @@ fn a_big_volume_is_given_beside_the_other_units_and_before_its_own_is_made() {
             }
             assert_eq!(create("w_a_b_1_c", Vec::new()), Ok(()));
             assert!(!long.is_finished(), "the other unit waited for the volume");
+            root.hands.fail("give_held", false);
             assert_eq!(long.join().unwrap(), Ok(()));
         });
         // What may not be made is given nothing either.
@@ -735,12 +733,8 @@ fn a_big_volume_is_given_beside_the_other_units_and_before_its_own_is_made() {
 fn a_program_is_run_in_a_container_while_another_is_made() {
     let (book, state) = book("enter-lane");
     stored(&state.canonicalize().unwrap(), DIGEST);
-    let hands = Fake {
-        took: Some(Duration::from_millis(600)),
-        ..Fake::default()
-    };
-    let root = Direct::with(hands, &book).under(policy(""));
-    root.hands.fail("create_late", true);
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
+    root.hands.fail("create_held_open", true);
     over_lanes(&root, |socket| {
         std::thread::scope(|scope| {
             let made = scope.spawn(|| {
@@ -767,6 +761,7 @@ fn a_program_is_run_in_a_container_while_another_is_made() {
             });
             assert!(socket.request(enter).is_err());
             assert!(!made.is_finished(), "it waited for the container that is being made");
+            root.hands.fail("create_held_open", false);
             assert_eq!(made.join().unwrap(), Ok(()));
         });
     });
@@ -787,12 +782,8 @@ fn nothing_is_collected_as_nobodys_while_a_unit_is_in_hand() {
     // And each call that takes or makes one has it in hand.
     let (book, state) = book("in-hand");
     stored(&state.canonicalize().unwrap(), DIGEST);
-    let hands = Fake {
-        took: Some(Duration::from_millis(300)),
-        ..Fake::default()
-    };
-    let root = Direct::with(hands, &book).under(policy(""));
-    root.hands.fail("create_late", true);
+    let root = Direct::with(Fake::default(), &book).under(policy(""));
+    root.hands.fail("create_held_open", true);
     let units = socket::Units::default();
     let (socket, end) = Socket::pair(Duration::from_secs(30)).unwrap();
     std::thread::scope(|scope| {
@@ -814,6 +805,7 @@ fn nothing_is_collected_as_nobodys_while_a_unit_is_in_hand() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(units.still().is_none(), "a unit that is being made is in no list");
+        root.hands.fail("create_held_open", false);
         assert_eq!(making.join().unwrap(), Ok(()));
     });
     assert!(units.still().is_some());

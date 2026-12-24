@@ -15,6 +15,8 @@ mod common;
 mod inside;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/serves.rs"]
+mod serves;
 use common::unique;
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -56,7 +58,7 @@ impl Node {
                     node.dir.join("kithd.sock").display()
                 );
             }
-            node.dir.join("kithd.sock").exists()
+            serves::serves(&node.dir)
         });
         node
     }
@@ -195,7 +197,7 @@ fn in_namespaces(name: &str) -> bool {
         return false;
     }
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--quiet", "-p", "kith-cli"])
+        .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
         .status();
     assert!(built.unwrap().success());
     // (One test at a time: their nodes have the same names, and so the same directories,
@@ -238,7 +240,7 @@ fn the_api_answers_as_fast_with_the_proxy_busy() {
         return;
     }
     let a = Node::start("a", "10.1.0.1", &["--dns", "127.0.0.1:5353"]);
-    wait_for("a to lead", || a.kith(&["get", "node"]).0);
+    wait_for("a to list itself", || a.kith(&["get", "node/a"]).0);
     std::fs::write(a.dir.join("flood.py"), FLOOD).unwrap();
     let name = unique("web");
     let web = format!(
@@ -325,7 +327,7 @@ fn a_service_spreads_connections() {
         "10.1.0.1",
         &["--ingress", "--acme", "http://10.1.0.1:14000/directory"],
     );
-    wait_for("a to lead", || a.kith(&["get", "node"]).0);
+    wait_for("a to list itself", || a.kith(&["get", "node/a"]).0);
     let token = a.ok(&["node", "token"]);
     let b = Node::start("b", "10.1.0.2", &["--join", "10.1.0.1:7443", "--token", token.trim()]);
     wait_for("two ready nodes on the mesh", || {
@@ -375,11 +377,21 @@ fn a_service_spreads_connections() {
     // Then one on each core, up to kithd's bound of four, on each node.
     let cores = std::thread::available_parallelism().unwrap().get().min(4);
     wait_for("a thread on each core", || (a.proxies(), b.proxies()) == (cores, cores));
+    // (Each node by what it has heard itself: b may know of the second replica a moment after a does. Then of forty
+    // asked each replica has its part, all of them answered.)
+    let spreads = |who: &str, ask: &dyn Fn() -> String| {
+        let both = ["kith0 lo toa", "kith0 lo tob"];
+        let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        wait_for(&format!("both replicas to answer {who}"), || {
+            seen.borrow_mut().insert(ask());
+            both.iter().all(|replica| seen.borrow().contains(*replica))
+        });
+        let answers: Vec<String> = (0..40).map(|_| ask()).collect();
+        let of = both.map(|replica| answers.iter().filter(|answer| *answer == replica).count());
+        assert!(of[0] + of[1] == 40 && of.iter().all(|n| *n >= 5), "{who}: {answers:?}");
+    };
     for from in ["a", "b"] {
-        let mut answers: Vec<String> = (0..6).map(|_| ask(from)).collect();
-        answers.sort();
-        answers.dedup();
-        assert_eq!(answers, ["kith0 lo toa", "kith0 lo tob"], "asked from {from}");
+        spreads(&format!("who asks from {from}"), &|| ask(from));
     }
 
     // From outside (b's plain address will do): HTTPS for the Service's host on node a,
@@ -402,11 +414,7 @@ fn a_service_spreads_connections() {
     };
     let ca = authority.join("ca.pem");
     let https = || outside(&["--cacert", ca.to_str().unwrap(), "https://web.example.test/"]);
-    wait_for("HTTPS to answer", || !https().is_empty());
-    let mut answers: Vec<String> = (0..6).map(|_| https()).collect();
-    answers.sort();
-    answers.dedup();
-    assert_eq!(answers, ["kith0 lo toa", "kith0 lo tob"]);
+    spreads("over HTTPS", &https);
     let moved = outside(&[
         "-o",
         "/dev/null",
@@ -435,10 +443,21 @@ fn a_service_spreads_connections() {
     std::fs::write(a.dir.join("web.yaml"), one).unwrap();
     a.ok(&["apply", "-f", "web.yaml"]);
     wait_for("one backend", || a.status(&format!("service/{name}"))["backends"] == 1);
-    let mut answers: Vec<String> = (0..4).map(|_| ask("b")).collect();
-    answers.dedup();
-    assert_eq!(answers.len(), 1, "{answers:?}");
-    assert!(answers[0].starts_with("kith0 lo to"), "{answers:?}");
+    // (Asked of b, which hears of it a moment after a does. Then of forty none goes to the one that is gone.)
+    let mut left = String::new();
+    wait_for(
+        "twelve asked from b in a row to be answered by the one that is left",
+        || {
+            let mut answers: Vec<String> = (0..12).map(|_| ask("b")).collect();
+            left = answers.pop().unwrap();
+            left.starts_with("kith0 lo to") && answers.iter().all(|answer| *answer == left)
+        },
+    );
+    let answers: Vec<String> = (0..40).map(|_| ask("b")).collect();
+    assert!(
+        answers.iter().all(|answer| *answer == left),
+        "not all by {left}: {answers:?}"
+    );
 
     // A NetworkPolicy that lets only node a in: b gets no answer any more, wherever the
     // replica is; a still does.
@@ -447,10 +466,12 @@ fn a_service_spreads_connections() {
         .replace("{name}", &name);
     std::fs::write(a.dir.join("policy.yaml"), &policy).unwrap();
     a.ok(&["apply", "-f", "policy.yaml"]);
-    wait_for("the policy to keep b out", || {
-        a.status(&format!("networkpolicy/{name}"))["state"] == "enforced" && ask("b").is_empty()
+    wait_for("the policy to keep b out, and a not", || {
+        a.status(&format!("networkpolicy/{name}"))["state"] == "enforced"
+            && ask("b").is_empty()
+            && ask("a").starts_with("kith0 lo to")
     });
-    assert!(ask("a").starts_with("kith0 lo to") && ask("b").is_empty());
+    assert!(ask("b").is_empty());
 
     // One that lets neither in: the node without the replica asks the other on a
     // connection the two kept from before, and is told no on that one too.

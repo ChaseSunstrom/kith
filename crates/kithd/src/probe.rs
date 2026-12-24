@@ -377,8 +377,9 @@ mod tests {
     #[tokio::test]
     async fn exec_liveness_ends_the_container_after_a_first_pass() {
         let dir = crate::scratch::Scratch::new("kith-probe");
-        let file = dir.join("live");
-        let check = exec_check(&["test", "-f", file.to_str().unwrap()], 1);
+        let (file, passed) = (dir.join("live"), dir.join("passed"));
+        let script = r#"test -f "$1/live" && : > "$1/passed""#;
+        let check = exec_check(&["sh", "-c", script, "probe", dir.to_str().unwrap()], 1);
         let (tx, mut health) = watch::channel(Health {
             live: true,
             ready: true,
@@ -391,7 +392,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(2500)).await;
             assert!(health.borrow().live, "ended before it ever passed");
             std::fs::write(&file, "").unwrap();
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // (Failures count once a probe has passed: wait for that, however slow the machine is.)
+            within_secs(20, async {
+                while !passed.exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
             std::fs::remove_file(&file).unwrap();
             within_secs(5, health.wait_for(|h| !h.live)).await.unwrap();
         };
@@ -431,7 +438,17 @@ mod tests {
             assert!(health.borrow().live);
             std::fs::remove_file(&ok_file).unwrap();
             within_secs(20, health.wait_for(|h| !h.live)).await.unwrap();
-            let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            // (An attempt can be ended before its shell has got as far as its pid: the next one writes it.)
+            let pid: i32 = within_secs(20, async {
+                loop {
+                    let said = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                    match said.strip_suffix('\n') {
+                        Some(pid) => return pid.parse().unwrap(),
+                        None => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                }
+            })
+            .await;
             // (The probe is called failed when its timeout passes on the runtime's side, a moment before the
             // blocking thread's own deadline kills the process: it is gone within a few seconds, not at once.)
             let gone = within_secs(20, async {
@@ -467,9 +484,19 @@ mod tests {
         let watching = watch_one(None, &stuck, Some(check), &tx, &changed, false, |health, ok| {
             health.ready = ok
         });
+        // (Counted from when the first attempt runs, not from when it was asked for.)
+        let two_ticks_later = async {
+            within_secs(20, async {
+                while runs.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        };
         tokio::select! {
             _ = watching => unreachable!(),
-            _ = tokio::time::sleep(Duration::from_millis(2500)) => {}
+            _ = two_ticks_later => {}
         }
         assert_eq!(
             runs.load(Ordering::SeqCst),

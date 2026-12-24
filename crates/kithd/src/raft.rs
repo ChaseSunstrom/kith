@@ -3369,6 +3369,10 @@ mod tests {
         let refilled = (begun.elapsed().as_secs_f64() * WORKER_RATE).ceil() as usize;
         assert!(waited > 0, "a burst twice the bound was all taken");
         assert!(taken <= WORKER_BURST as usize + refilled, "{taken} taken");
+        // (The count moves a moment after a write is answered. One that should not be there has time to come.)
+        let all = Some(before + taken as u64);
+        let wait = shared.raft.wait(Some(Duration::from_secs(20)));
+        wait.applied_index_at_least(all, "what was taken").await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(logged(), before + taken as u64, "a refused write is in the log");
         let refusals = shared.audit.tail(200).unwrap();
@@ -3422,9 +3426,9 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(30), call.send())
         };
-        // One that says it is 1 MiB, with a write left: it counts for 17, so it is answered
-        // 429 at once, unread.
-        left(1.0);
+        // One that says it is 1 MiB, with less left than the 17 it counts for: it is answered 429 at once, unread.
+        // (Far less: it gets ten back each second, and a busy machine may take some to ask.)
+        left(-10.0 * WORKER_BURST);
         let reply = unsent(Some(WORKER_WRITE)).await.expect("answered unread").unwrap();
         assert_eq!(reply.status().as_u16(), 429, "{:?}", reply.text().await);
         // One that does not say, and stalls: refused once its time is up, and in the audit log.

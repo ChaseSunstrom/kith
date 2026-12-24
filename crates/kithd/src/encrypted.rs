@@ -2605,7 +2605,9 @@ mod tests {
         let started = std::time::Instant::now();
         let mut made = fresh_fs(&device, None, bin.as_os_str(), limit);
         for _ in 0..40 {
-            if !made.as_ref().is_err_and(|why| why.contains("executable file busy")) {
+            // (Again too where the limit was up before the script had got as far as its pid.)
+            let busy = made.as_ref().is_err_and(|why| why.contains("executable file busy"));
+            if !busy && std::fs::read_to_string(&pidfile).is_ok_and(|pid| pid.ends_with('\n')) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));

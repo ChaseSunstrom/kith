@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/serves.rs"]
+mod serves;
 use common::unique;
 
 struct Daemon {
@@ -37,7 +39,8 @@ impl Daemon {
     fn start_in(name: &str, args: &'static [&'static str], runtime: Option<&Path>) -> Daemon {
         // `kith` is another package's binary: cargo only builds it when asked.
         let built = Command::new(env!("CARGO"))
-            // (With `remote`: a context test calls kithd's TLS port with it; it is the same kith otherwise.)
+            // (With `remote`: a context test calls kithd's TLS port with it; it is the same kith otherwise. So every
+            // test builds it: the two would be one file, and take each other's place under a test that runs.)
             .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
             .status()
             .unwrap();
@@ -61,7 +64,7 @@ impl Daemon {
                     daemon.dir.join("kithd.sock").display()
                 );
             }
-            daemon.dir.join("kithd.sock").exists()
+            serves::serves(&daemon.dir)
         });
         daemon
     }
@@ -94,7 +97,19 @@ impl Daemon {
     fn restart(&mut self) {
         self.stop();
         self.child = Daemon::spawn(&self.dir, self.args, self.runtime.as_deref());
-        wait_for("kithd to serve again", || self.dir.join("kithd.sock").exists());
+        wait_for("kithd to serve again", || serves::serves(&self.dir));
+    }
+
+    /// Every process that kithd started and that has ended is collected, and none left as its zombie. (One that ends
+    /// as this is asked is one for a moment: it is asked again.)
+    fn leaves_no_zombies(&self) {
+        wait_for("kithd to collect every child that ended", || {
+            let ps = Command::new("ps")
+                .args(["--ppid", &self.child.id().to_string(), "-o", "stat="])
+                .output()
+                .unwrap();
+            !String::from_utf8_lossy(&ps.stdout).contains('Z')
+        });
     }
 
     /// The output so far of a unit, by its id.
@@ -190,9 +205,16 @@ fn a_second_signal_ends_a_stopping_kithd() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for("kithd to serve", || dir.join("kithd.sock").exists());
+    wait_for("kithd to serve", || serves::serves(&dir));
     let mut held = connect(&dir);
     held.write_all(b"GET /v1/resources HTTP/1.1\r\nHost: x\r\n").unwrap();
+    // (kithd takes connections in order: once it has answered one made after it, it has this one. It reads what
+    // was sent on it a moment later.)
+    let mut after = connect(&dir);
+    after
+        .write_all(b"GET /v1/resources HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    after.read_to_string(&mut String::new()).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     let mut told = |wait: Duration| {
         Command::new("kill").arg(kithd.id().to_string()).status().unwrap();
@@ -419,8 +441,11 @@ spec:
     });
     let logs = daemon.dir.join("state/logs");
     let log = |id: &str| std::fs::read_to_string(logs.join(format!("{id}.out"))).unwrap_or_default();
-    wait_for("the container's output", || {
-        log(&format!("w_default_{hello_name}_1_main")).contains(&format!("hello from w_default_{hello_name}_1_main"))
+    wait_for("the output of each container", || {
+        ["0", "1"].iter().all(|replica| {
+            let id = format!("w_default_{hello_name}_{replica}_main");
+            log(&id).contains(&format!("hello from {id}"))
+        })
     });
     assert!(daemon.ok(&["get", "Workload"]).contains("2/2 ready"));
 
@@ -440,14 +465,7 @@ spec:
         daemon.status(&format!("Workload/{hello_name}"))["replicas"] == 2
     });
     // Stopped containers are collected, not left as zombies of kithd.
-    let ps = Command::new("ps")
-        .args(["--ppid", &daemon.child.id().to_string(), "-o", "stat="])
-        .output()
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&ps.stdout).contains('Z'),
-        "kithd has zombie children"
-    );
+    daemon.leaves_no_zombies();
 
     // A container that exits is restarted, and the status says so.
     daemon.apply(&workload(&flaky_name, "sleep 1; exit 3", "always"));
@@ -571,7 +589,7 @@ fn readme_first_run_is_what_happens() {
         assert!(said, "`{seen}` says nothing that can be looked for");
     }
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--quiet", "-p", "kith-cli"])
+        .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
         .status()
         .unwrap();
     assert!(built.success());
@@ -582,12 +600,17 @@ fn readme_first_run_is_what_happens() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-run");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // (By this process's fd of the folder, as in `connect`: `kith` runs in another folder, so the socket's name has to
+    // be whole, and the target folder's may be longer than a Unix socket's can be.)
+    let folder = std::fs::File::open(&dir).unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&folder);
+    let socket = format!("/proc/{}/fd/{fd}/kithd.sock", std::process::id());
     let kith = |args: &[&str]| {
         let mut command = Command::new(kithd.with_file_name("kith"));
         command
             .args(args)
             .current_dir(&root)
-            .env("KITH_SOCKET", dir.join("kithd.sock"))
+            .env("KITH_SOCKET", &socket)
             .env_remove("KITH_STORE");
         command
     };
@@ -970,6 +993,10 @@ spec:
     wait_for("the unit's child to be gone", || !alive(child));
 
     // Stopping kithd stops exec units too, children and cgroup included.
+    // (It runs before it has written its two lines, under those of the first.)
+    wait_for("the second run's output", || {
+        daemon.log(&format!("w_default_{tool}_0_run")).lines().count() >= 4
+    });
     let out = daemon.log(&format!("w_default_{tool}_0_run"));
     let second: Vec<&str> = out.lines().rev().nth(1).unwrap().split(' ').collect();
     assert!(alive(second[1]) && alive(second[2]));
@@ -979,14 +1006,7 @@ spec:
         daemon.log(&format!("w_default_{forker}_0_main")) == "forked\n"
     });
     std::thread::sleep(Duration::from_millis(600));
-    let ps = Command::new("ps")
-        .args(["--ppid", &daemon.child.id().to_string(), "-o", "stat="])
-        .output()
-        .unwrap();
-    assert!(
-        !String::from_utf8_lossy(&ps.stdout).contains('Z'),
-        "kithd has zombie children"
-    );
+    daemon.leaves_no_zombies();
     daemon.stop();
     // (kithd is gone; what it had not collected yet is init's to collect, any moment now.)
     wait_for("the unit and its child to be gone", || {
@@ -1347,18 +1367,35 @@ fn probes_gate_ready_and_restart() {
     let unit = |name: &str| daemon.status(&format!("Workload/{name}"))["containers"][0].clone();
 
     let web_name = unique("web");
-    // Readiness: running is not ready until the probe passes, and not ready again when it stops passing.
-    let port = free_port();
-    let serve = format!(
-        "mkdir /tmp/www; echo ok > /tmp/www/ok; sleep 3; httpd -p {port} -h /tmp/www; sleep 5; rm /tmp/www/ok; sleep 300"
-    );
+    // Readiness: running is not ready until the probe passes, and not ready again when it stops passing. (The test is
+    // what answers here, so it decides when that is, and no step is over before it was looked at.)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let answer = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let says = answer.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut asked in listener.incoming().flatten() {
+            // (The liveness probe only connects.)
+            let _ = asked.set_read_timeout(Some(Duration::from_secs(1)));
+            if asked.read(&mut [0; 1024]).is_ok_and(|read| read > 0) {
+                let code = says.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = write!(
+                    asked,
+                    "HTTP/1.1 {code} -\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        }
+    });
+    let answers = |code: u16| answer.store(code, std::sync::atomic::Ordering::SeqCst);
     let probes = format!(
         "        readiness: {{ http: {{ path: /ok, port: {port} }}, intervalSeconds: 1, failureThreshold: 1 }}
         liveness: {{ tcp: {{ port: {port} }}, intervalSeconds: 1, failureThreshold: 3 }}
 "
     );
-    daemon.apply(&boxed(&web_name, 1, "rolling", &serve, &probes));
+    daemon.apply(&boxed(&web_name, 1, "rolling", "sleep 300", &probes));
     wait_for("web to run, not ready yet", || unit(&web_name)["state"] == "running");
+    std::thread::sleep(Duration::from_secs(3));
     assert_eq!(
         (
             unit(&web_name)["ready"].clone(),
@@ -1366,6 +1403,7 @@ fn probes_gate_ready_and_restart() {
         ),
         (false.into(), 0.into())
     );
+    answers(200);
     wait_for("web to be ready", || {
         daemon.status(&format!("Workload/{web_name}"))["ready"] == 1
     });
@@ -1374,6 +1412,7 @@ fn probes_gate_ready_and_restart() {
             .ok(&["get", &format!("Workload/{web_name}"), "-o", "table"])
             .contains("1/1 ready")
     );
+    answers(404);
     wait_for("web to stop being ready", || {
         daemon.status(&format!("Workload/{web_name}"))["ready"] == 0
     });
@@ -1565,7 +1604,8 @@ fn rolling_updates_keep_replicas_ready() {
     // Nothing answers the probe: the first new replica never becomes ready, and the update stops there.
     drop(listener);
     daemon.apply(&version("v2", "rolling"));
-    wait_for("the first replica to be replaced", || on("v2") == 1);
+    // (Its log is there before its status is.)
+    wait_for("the first replica to be replaced", || (on("v2"), ready()) == (1, 2));
     let until = Instant::now() + Duration::from_secs(4);
     while Instant::now() < until {
         assert_eq!(
@@ -1587,8 +1627,9 @@ fn rolling_updates_keep_replicas_ready() {
     // strategy: recreate replaces everything at once, ready or not.
     drop(listener);
     daemon.apply(&version("v3", "recreate"));
-    wait_for("all replicas to be replaced", || on("v3") == 3);
-    assert_eq!(ready(), 0);
+    wait_for("all replicas to be replaced, and none to be ready", || {
+        on("v3") == 3 && ready() == 0
+    });
 }
 
 #[test]
@@ -1613,7 +1654,9 @@ fn config_changes_restart() {
         };
         (0..2).filter(|replica| has(*replica)).count()
     };
-    wait_for("greeter to greet", || greeted("hello") == 2);
+    wait_for("greeter to greet, and the other to be there", || {
+        greeted("hello") == 2 && !daemon.log(&format!("w_default_{bystander}_0_main")).is_empty()
+    });
 
     // The value changes: the containers that read it are restarted with the new one.
     daemon.apply(&CONFIG.replace("hello", "goodbye"));
@@ -1708,7 +1751,10 @@ fn dns_answers_from_the_store() {
     wait_for("the name to resolve", || {
         resolve(port, "nas.home.example") == Ok([192, 168, 1, 20])
     });
-    assert_eq!(daemon.status("dnsrecord/nas")["state"], "served");
+    // (It is answered with first, and said to be after.)
+    wait_for("the record to be said to be served", || {
+        daemon.status("dnsrecord/nas")["state"] == "served"
+    });
     // No such name in our zone (3); a name that is not ours is what the other resolver says.
     assert_eq!(resolve(port, "printer.home.example"), Err(3));
     assert_eq!(resolve(port, "example.org"), Ok([198, 51, 100, 7]));
@@ -1772,6 +1818,8 @@ fn dns_block_lists_from_the_store() {
         "{status}"
     );
     // A listed name and every name under it: not there (3), though it was answered and kept before.
+    // (The list goes to what answers by itself, beside what is said of it; all of it at once.)
+    wait_for("the list to be answered by", || resolve(port, "ads.example") == Err(3));
     for name in ["ads.example", "a.b.ads.example", "tracker.example"] {
         assert_eq!(resolve(port, name), Err(3), "{name}");
         assert_eq!(resolve_over(true, port, name), Err(3), "{name}");
@@ -2066,7 +2114,10 @@ fn repository_supplies_releases() {
             .ok(&["get", "ConfigMap/mine-maps", "-o", "yaml"])
             .contains("colour: green")
     );
-    assert_eq!(daemon.status("Repository/ours")["state"], "ok");
+    // (Said once what was fetched is in the store.)
+    wait_for("the repository to say that it was read", || {
+        daemon.status("Repository/ours")["state"] == "ok"
+    });
 
     // A newer one in its range: left alone until the Release follows (autoUpgrade).
     daemon.ok(&[
@@ -2193,9 +2244,11 @@ fn source_syncs_git_and_oci() {
         (code == 0).then(|| serde_json::from_str::<serde_json::Value>(&out).unwrap()["spec"]["data"]["colour"].clone())
     };
     daemon.apply(&source(""));
-    wait_for("the source to be applied", || colour("a") == Some("red".into()));
+    // (Said to be once it is.)
+    wait_for("the source to be applied, and to say so", || {
+        colour("a") == Some("red".into()) && daemon.status("Source/repo")["state"] == "synced"
+    });
     let status = daemon.status("Source/repo");
-    assert_eq!(status["state"], "synced");
     assert!(
         status["skipped"][0].as_str().unwrap().contains("conf/link.yaml"),
         "{status}"
@@ -2745,11 +2798,11 @@ fn wasm_controller_makes_what_its_resource_needs() {
         serde_json::json!({ "map": "dust", "players": "4" })
     );
     wait_for("the server's status", || {
-        daemon.status("gameserver/one")["state"] == "ready"
+        let status = daemon.status("gameserver/one");
+        status["state"] == "ready" && status["controller"]["state"] == "ok"
     });
     let status = daemon.status("gameserver/one");
     assert_eq!(status["resources"], serde_json::json!(["ConfigMap/default/one-config"]));
-    assert_eq!(status["controller"]["state"], "ok");
     let config = json_of(&daemon, "configmap/one-config").unwrap();
     assert_eq!(
         config["metadata"]["annotations"]["kith.dev/owned-by"],

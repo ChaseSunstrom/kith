@@ -933,7 +933,9 @@ mod tests {
             comes(replica, "ConfigMap/default/weeks-later", true).await;
         }
         // (What is asked here is of a follower: a leader's currency is its voters' answers anyway.)
+        // (And it stays one: it calls no election.)
         let (asked, asking) = (followers[0].shared.clone(), leader.shared.clone());
+        asked.raft.runtime_config().elect(false);
         let at = {
             let state = asked.store.lock().unwrap();
             let node = state.store.get(&format!("Node/{}", asked.members.me()));

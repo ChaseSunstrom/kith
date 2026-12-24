@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 mod common;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/serves.rs"]
+mod serves;
 use common::unique;
 
 /// One kithd, an Identity that may do everything, and a kubeconfig that is that Identity.
@@ -63,7 +65,7 @@ impl Cluster {
     fn boot_with(test: &str, host: bool) -> Cluster {
         let kubectl = std::env::var("KITH_KUBECTL").unwrap_or("kubectl".into());
         let built = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "-p", "kith-cli"])
+            .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
             .status();
         assert!(built.unwrap().success());
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -106,10 +108,15 @@ impl Cluster {
             config,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !cluster.dir.join("kithd.sock").exists() {
+        while !serves::serves(&cluster.dir) {
             assert!(Instant::now() < deadline, "timed out waiting for kithd to serve");
             std::thread::sleep(Duration::from_millis(50));
         }
+        // (The node writes itself down, and that it is ready, by itself: before a test counts what is held, or asks
+        // where a replica is.)
+        eventually("the node to be ready", 60, || {
+            cluster.kith(&["get", "node"]).contains("ready at")
+        });
         cluster.kith(&["identity", "cert", "alice", "--out", "."]);
         let roles = "apiVersion: kith.dev/v1\nkind: Role\nmetadata: { name: all }\nspec:\n  rules:\n    - kinds: ['*']\n      verbs: [get, list, watch, apply, delete]\n---\napiVersion: kith.dev/v1\nkind: RoleBinding\nmetadata: { name: alice-all }\nspec:\n  role: all\n  subjects: [alice]\n";
         cluster.write("roles.yaml", roles);
@@ -647,6 +654,9 @@ fn workflows_kubectl_by_hand() {
     assert_eq!(cluster.ok(&["diff", "-f", "shop.yaml"]), "");
 
     // Read every way kubectl reads: tables, a label, every namespace, a path, a description.
+    // (A replica is a pod once it is placed, a moment after the Deployment is taken.)
+    let pods = || cluster.ok(&["get", "pods", "-l", "app=shop", "-o", "name"]);
+    eventually("the two replicas are pods", 30, || pods() == "pod/shop-0\npod/shop-1\n");
     let listed = cluster.ok(&["get", "deployments,services,configmaps,secrets"]);
     let rows = [
         "deployment.apps/shop   0/2     2",
@@ -656,8 +666,6 @@ fn workflows_kubectl_by_hand() {
         "secret/shop-secret   Opaque   1",
     ];
     says(&listed, &rows);
-    let pods = cluster.ok(&["get", "pods", "-l", "app=shop", "-o", "name"]);
-    assert_eq!(pods, "pod/shop-0\npod/shop-1\n");
     assert_eq!(cluster.ok(&["get", "pods", "-l", "app=other", "-o", "name"]), "");
     let everything = cluster.ok(&["get", "all", "-A", "-o", "wide"]);
     says(
@@ -823,7 +831,9 @@ fn workflows_kubectl_by_hand() {
     cluster.ok(&["delete", "deployment", "made", "-n", "team"]);
     cluster.ok(&["delete", "namespace", "team"]);
     assert_eq!(cluster.ok(&["get", "namespaces", "-o", "name"]), "namespace/default\n");
-    assert_eq!(cluster.holds(), empty, "kith holds what it held before any of it");
+    eventually("kith holds what it held before any of it", 30, || {
+        cluster.holds() == empty
+    });
 }
 
 #[test]
@@ -862,6 +872,7 @@ fn workflows_kubectl_delete_pod_restarts_that_replica() {
 /// does not restart it, as it does the pod of a Workload).
 #[track_caller]
 fn bare_pod_round_trip(cluster: &Cluster, name: &str, sent: &serde_json::Value, held: &str) {
+    eventually("the pod is there", 30, || cluster.kubectl(&["get", "pod", name]).0);
     let got = cluster.got(&["pod", name]);
     assert_eq!(got["kind"], "Pod", "{got}");
     assert_eq!(got["spec"]["restartPolicy"], "Never", "{got}");
@@ -911,16 +922,22 @@ fn workflows_kubectl_run_never_is_a_pod_and_delete_pod_deletes_it() {
     sent.as_object_mut().unwrap().remove("status");
     sent["metadata"].as_object_mut().unwrap().remove("creationTimestamp");
     bare_pod_round_trip(&cluster, "one", &sent, "job/one");
-    assert_eq!(cluster.holds(), empty, "kith holds what it held before the pod");
+    eventually("kith holds what it held before the pod", 30, || {
+        cluster.holds() == empty
+    });
 
     // The default restart policy is Always: that pod is a Workload of one, and is deleted all the same.
     says(
         &cluster.ok(&["run", "always", image, "--", "sleep", "3600"]),
         &["pod/always created"],
     );
-    assert_eq!(cluster.ok(&["get", "pods", "-o", "name"]), "pod/always\n");
+    eventually("the pod is there", 30, || {
+        cluster.ok(&["get", "pods", "-o", "name"]) == "pod/always\n"
+    });
     says(&cluster.ok(&["delete", "pod", "always"]), &["pod \"always\" deleted"]);
-    assert_eq!(cluster.holds(), empty);
+    eventually("kith holds what it held before the pod", 30, || {
+        cluster.holds() == empty
+    });
 }
 
 #[test]
@@ -961,7 +978,9 @@ fn workflows_helm_test_runs_the_chart_test_pod_and_delete_pod_deletes_it() {
         says(&cluster.ok(&["get", "pods", "-o", "name"]), &["pod/site-0"]);
         let (ok, out, err) = run(&["uninstall", "site", "--wait", "--timeout", "30s"]);
         assert!(ok, "{out}{err}");
-        assert_eq!(cluster.holds(), empty, "kith holds what it held before the chart");
+        eventually("kith holds what it held before the chart", 30, || {
+            cluster.holds() == empty
+        });
     }
 }
 
@@ -1317,7 +1336,9 @@ fn workflows_helm() {
         assert!(!ok && (out + &err).contains("deadline"), "{err}");
         run(&["uninstall", "site", "--wait", "--timeout", "30s"]);
         assert_eq!(cluster.ok(&["get", "all,serviceaccounts,secrets", "-o", "name"]), "");
-        assert_eq!(cluster.holds(), empty, "kith holds what it held before the chart");
+        eventually("kith holds what it held before the chart", 30, || {
+            cluster.holds() == empty
+        });
 
         // Into a namespace made for it.
         run(&["install", "site", "./site", "-n", "other", "--create-namespace"]);
@@ -1523,6 +1544,9 @@ fn refused_is_said_with_the_field_and_nothing_is_dropped_in_silence() {
     );
     // (A pod alone is run: `kubectl run` is proven in `workflows_kubectl_run_…`.) The ways into
     // a running one ask first for the right to exec into what owns it, which alice has not.
+    eventually("web's first replica is a pod", 30, || {
+        cluster.kubectl(&["get", "pod", "web-0"]).0
+    });
     cluster.refused(&["exec", "web-0", "--", "true"], &["alice may not exec Workload"]);
     cluster.refused(&["attach", "web-0"], &["may not exec Workload"]);
     cluster.refused(&["cp", "web-0:/etc/hostname", "hostname"], &["may not exec Workload"]);
@@ -1650,7 +1674,9 @@ fn access_is_kiths_own_and_the_kubernetes_api_is_no_way_past_it() {
         bob.ok(&["get", "deployments", "-A", "-o", "name"]),
         "deployment.apps/web\n"
     );
-    assert_eq!(bob.ok(&["get", "pods", "-A", "-o", "name"]), "pod/web-0\npod/web-1\n");
+    eventually("bob sees the pods of his own", 30, || {
+        bob.ok(&["get", "pods", "-A", "-o", "name"]) == "pod/web-0\npod/web-1\n"
+    });
     assert_eq!(bob.ok(&["get", "pods", "-o", "name"]), "");
     bob.ok(&["logs", "-n", "team", "web-0"]);
     // A watch tells him of no more than a list does.

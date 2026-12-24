@@ -2796,6 +2796,16 @@ mod tests {
             }
         }
 
+        /// Holds a call open for as long as the test has `what` in its list: until it lets go of it, and not
+        /// for a time that a busy machine can use up before the test has looked.
+        fn held_open(&self, what: &'static str) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while self.failing.lock().unwrap().contains(&what) {
+                assert!(std::time::Instant::now() < until, "nobody let go of `{what}`");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
         fn adopting<const N: usize>(&self, ids: [&'static str; N]) {
             *self.left.lock().unwrap() = ids.to_vec();
         }
@@ -2860,7 +2870,9 @@ mod tests {
         }
 
         fn give(&self, _: &str, _: &Image, _: &Unit) -> Result<(), String> {
-            self.slow("give")
+            let given = self.slow("give");
+            self.held_open("give_held");
+            given
         }
 
         fn create(&self, create: Create) -> Result<String, String> {
@@ -2868,6 +2880,7 @@ mod tests {
             if self.failing.lock().unwrap().contains(&"create_late") {
                 std::thread::sleep(self.took.unwrap_or_default());
             }
+            self.held_open("create_held_open");
             if create.unit.mounts.iter().any(|mount| mount.held.is_some()) {
                 self.said("create_held");
             }

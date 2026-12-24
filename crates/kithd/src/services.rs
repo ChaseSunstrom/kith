@@ -3681,23 +3681,21 @@ spec:
 
     #[tokio::test]
     async fn services_are_on_a_thread_a_core_taking_from_one_listener() {
-        let named = || {
-            let tasks = std::fs::read_dir("/proc/self/task").unwrap().flatten();
-            let comm = |task: std::fs::DirEntry| std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
-            tasks.map(comm).filter(|comm| comm.starts_with("kith-proxy")).count()
-        };
-        let before = named();
         let threads = start();
         let cores = std::thread::available_parallelism().unwrap().get();
         assert_eq!(threads.len(), cores.min(THREADS));
-        // (Each thread names itself as it starts.)
-        for _ in 0..100 {
-            if named() - before == cores.min(THREADS) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // (Each is asked for itself: the process has the threads of other tests in it, which come meanwhile.)
+        let mut own = std::collections::BTreeSet::new();
+        for (at, thread) in threads.iter().enumerate() {
+            let who = async {
+                let this = std::thread::current();
+                (format!("{:?}", this.id()), this.name().map(str::to_string))
+            };
+            let (id, name) = thread.spawn(who).await.unwrap();
+            assert_eq!(name, Some(format!("kith-proxy-{at}")));
+            own.insert(id);
         }
-        assert_eq!(named() - before, cores.min(THREADS));
+        assert_eq!(own.len(), cores.min(THREADS), "two of them are one thread");
         // Every thread takes from the one listener of a port; each connection is taken once.
         let listeners = listen("127.0.0.1:0".parse().unwrap(), threads.len()).unwrap();
         let at = listeners[0].local_addr().unwrap();
@@ -5423,6 +5421,13 @@ spec:
         assert!(proxy.reach(&on_b("shut"), b"for nobody").await.is_err());
         assert!(matches!(proxy.reach(&on_b(AT_B), b"").await, Ok(Reached::Linked(_))));
         assert_eq!(connections.load(Ordering::Relaxed), 1, "one connection to the node");
+        // (The last one's connection is taken by the replica beside this, not before the node answers.)
+        let all = async {
+            while replicas.load(Ordering::Relaxed) < 5 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
         assert_eq!(replicas.load(Ordering::Relaxed), 5);
         assert!(proxy.kept.lock().unwrap().is_empty());
 

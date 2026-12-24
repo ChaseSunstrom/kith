@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/serves.rs"]
+mod serves;
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     // (The first point is one 10 s tick after start, and a loaded host is given room.)
@@ -34,7 +36,7 @@ struct Node {
 impl Node {
     fn start(test: &str, name: &str, args: &[&str]) -> Node {
         let built = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "-p", "kith-cli"])
+            .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
             .status()
             .unwrap();
         assert!(built.success());
@@ -55,7 +57,7 @@ impl Node {
         let mut node = Node { child, dir, port };
         wait_for("kithd to serve", || {
             assert!(node.child.try_wait().unwrap().is_none(), "kithd exited early");
-            node.dir.join("kithd.sock").exists()
+            serves::serves(&node.dir)
         });
         node
     }
@@ -154,6 +156,9 @@ fn metrics_series_of_a_cluster_with_a_stopped_node_and_an_identity() {
     }
     let test = "metrics";
     let alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.get("/v1/resources/Node/alpha").0 == 200
+    });
     let token = alpha.ok(&["node", "token"]);
     let mut beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
 

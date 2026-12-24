@@ -816,12 +816,14 @@ mod tests {
             })
         };
         // It stops at its window (never past it) and waits: nobody reads it.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let held = sent.load(Ordering::SeqCst);
-        assert!(
-            held > 0 && held <= WINDOW,
-            "{held} bytes passed with a window of {WINDOW}"
-        );
+        let held = WINDOW / 1000 * 1000;
+        timeout(WAIT, async {
+            while sent.load(Ordering::SeqCst) < held {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("it stopped short of its window");
 
         // Another stream on the same link answers at once meanwhile, both ways.
         timeout(WAIT, async {

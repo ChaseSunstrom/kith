@@ -2633,10 +2633,16 @@ mod tests {
             joined(&[slow(), stuck], Duration::from_millis(60), &mut on),
             Joined::Late
         );
+        // (One that cannot have ended by itself before it is looked at.)
+        let (end, held) = std::sync::mpsc::channel::<()>();
+        let running = std::thread::spawn(move || {
+            let _ = held.recv();
+        });
         assert_eq!(
-            joined(&[slow()], Duration::from_secs(30), &mut || true),
+            joined(&[running], Duration::from_secs(30), &mut || true),
             Joined::Stopped
         );
+        drop(end);
         drop(go);
     }
 

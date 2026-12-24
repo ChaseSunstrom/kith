@@ -7307,9 +7307,14 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
                     ticking.fetch_add(1, Ordering::SeqCst);
                 }
             });
+            // (It goes on until the other thread has ticked ten times, or could have a thousand times over.)
+            let seen = ticks.clone();
             let made = blocking_create(
-                || {
-                    std::thread::sleep(Duration::from_millis(400));
+                move || {
+                    let began = std::time::Instant::now();
+                    while seen.load(Ordering::SeqCst) < 10 && began.elapsed() < Duration::from_secs(50) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     Ok::<_, String>(7)
                 },
                 |_| {},
@@ -7321,7 +7326,7 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         });
         assert!(
             ticks >= 10,
-            "the async thread ticked {ticks} times during a 400 ms create"
+            "the async thread ticked {ticks} times while the create waited for ten"
         );
     }
 
@@ -7345,9 +7350,13 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             std::sync::Arc::new(AtomicBool::new(false)),
         );
         let (made_in, deleted_in) = (made.clone(), deleted.clone());
+        // (It says that it has begun, and ends once it is told to: after the start was dropped.)
+        let (begins, begun) = tokio::sync::oneshot::channel();
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
         let start = tokio::spawn(blocking_create(
             move || {
-                std::thread::sleep(Duration::from_millis(200));
+                begins.send(()).unwrap();
+                waits.recv().unwrap();
                 made_in.store(true, Ordering::SeqCst);
                 Ok::<_, String>(7)
             },
@@ -7357,10 +7366,11 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
             },
         ));
         // (Mid-create: the closure is running, its result not yet made.)
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        begun.await.unwrap();
         assert!(!made.load(Ordering::SeqCst));
         start.abort();
         let _ = start.await;
+        go_on.send(()).unwrap();
         for _ in 0..100 {
             if deleted.load(Ordering::SeqCst) {
                 break;

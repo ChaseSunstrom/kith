@@ -16,6 +16,8 @@ mod common;
 mod inside;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "common/serves.rs"]
+mod serves;
 use common::unique;
 
 // Cargo sets the test attribute at build time. A separately invoked binary
@@ -116,7 +118,7 @@ impl Node {
         args: &[&str],
     ) -> Result<Node, String> {
         let built = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "-p", "kith-cli"])
+            .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
             .status()
             .unwrap();
         assert!(built.success());
@@ -139,7 +141,7 @@ impl Node {
                 ));
                 return true;
             }
-            node.dir.join("kithd.sock").exists()
+            serves::serves(&node.dir)
         });
         match exited {
             Some(why) => Err(why),
@@ -203,6 +205,11 @@ impl Node {
 
     fn address(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// Its name in the cluster, which is its folder's.
+    fn name(&self) -> String {
+        self.dir.file_name().unwrap().to_string_lossy().into_owned()
     }
 
     /// Run `kith` against this node; returns (exit code, stdout, stderr).
@@ -401,6 +408,109 @@ fn written_everywhere(name: &str, through: &Node, nodes: &[&Node]) {
             .iter()
             .all(|node| node.kith(&["get", &format!("ConfigMap/{name}")]).0 == 0)
     });
+}
+
+/// Each of `nodes` answers `kith get KEY` as the others do: the same resource, or that there is none.
+///
+/// A write is on the node that led and on the node it went through once it is answered, and on every other
+/// node a moment later. So who asks another node next waits for this first, with a node that is known to have
+/// the write among `nodes`: a node that never gets it is a failure still, and named.
+fn alike(nodes: &[&Node], key: &str) {
+    let said = |node: &&Node| match node.kith(&["get", key, "-o", "json"]) {
+        (0, out, _) => Ok(out),
+        (_, _, err) if err.contains("not found") => Ok("none".to_string()),
+        (_, _, err) => Err(err),
+    };
+    let names: Vec<String> = nodes.iter().map(|node| node.name()).collect();
+    let mut last = Vec::new();
+    let deadline = Instant::now() + deadline_for(Duration::from_secs(30));
+    loop {
+        last.clear();
+        last.extend(nodes.iter().map(said));
+        if last[0].is_ok() && last.iter().all(|said| *said == last[0]) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {key} to be the same on {names:?}: {last:#?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The first node of a cluster has written itself down. (It answers before that, with no nodes.)
+fn lists_itself(node: &Node) {
+    let key = format!("node/{}", node.name());
+    wait_for(&format!("{} to list itself", node.name()), || {
+        node.kith(&["get", &key]).0 == 0
+    });
+}
+
+/// Each of `nodes` has applied the store's `format`, or a later one. (Not that its log holds the mark: a node
+/// applies an entry after it has it, a follower only with the leader's next message, and refuses until then
+/// what the format allows. And each mark is a change of the store.)
+fn in_format(nodes: &[&Node], format: u32) {
+    let has = |node: &&Node| {
+        let (_, said, _) = node.kith(&["node", "status"]);
+        let line = said.lines().find_map(|line| line.strip_prefix("store format: "));
+        line.is_some_and(|now| now.parse::<u32>().unwrap() >= format)
+    };
+    wait_for(&format!("every node to be in store format {format}"), || {
+        nodes.iter().all(has)
+    });
+}
+
+/// Which of `nodes` leads, once each of them says the same one does. (Never taken for given where three vote: one
+/// that is held up for a second or two by a busy machine loses the lead to another.)
+fn leads_of(nodes: &[&Node]) -> usize {
+    let leader = |node: &Node| {
+        let (_, said, _) = node.kith(&["node", "status"]);
+        let line = said.lines().find_map(|line| line.strip_prefix("leader:    "));
+        line.map(str::to_string)
+    };
+    let mut found = None;
+    wait_for("the nodes to name one leader among them", || {
+        let said = leader(nodes[0]);
+        found = nodes.iter().position(|node| Some(node.name()) == said);
+        found.is_some() && nodes.iter().all(|node| leader(node) == said)
+    });
+    found.unwrap()
+}
+
+/// `nodes`, all of which vote, with the one that leads first and the others in their order.
+fn leader_first(nodes: [Node; 3]) -> [Node; 3] {
+    let at = leads_of(&nodes.each_ref());
+    let mut nodes = nodes;
+    nodes[..=at].rotate_right(1);
+    nodes
+}
+
+/// What `act` does at `node` while another of the voters leads. An election can give the lead back to `node` in
+/// between, and what was done then shows nothing: `node` is started again (by `start`), so that another leads,
+/// and it is done anew, five times at most. (`act` is told which time it is, for a name nobody has.)
+fn while_it_follows<T>(
+    node: &mut Node,
+    others: &[&Node],
+    start: impl Fn(&Node) -> Child,
+    mut act: impl FnMut(&Node, u32) -> T,
+) -> T {
+    let leads = |node: &Node| {
+        let all: Vec<&Node> = std::iter::once(node).chain(others.iter().copied()).collect();
+        leads_of(&all) == 0
+    };
+    for time in 0..5 {
+        while leads(node) {
+            node.stop();
+            leads_of(others);
+            node.child = start(node);
+        }
+        let done = act(node, time);
+        if !leads(node) {
+            return done;
+        }
+        eprintln!("{} came to lead meanwhile: done again", node.name());
+    }
+    panic!("{} led again each of five times", node.name());
 }
 
 /// Each of `nodes` answers every other what only nodes ask, and only of a node that is current where the
@@ -962,7 +1072,8 @@ fn an_evicted_nodes_certificate_is_refused_at_once_and_stays_refused() {
     // A node that joins under the name has a certificate of its own; the old one stays out.
     let token = alpha.ok(&["node", "token"]);
     let beta = Node::start(test, "beta", &["--join", &address, "--token", token.trim()]);
-    wait_for("the new beta to have the store", || beta.nodes().len() == 2);
+    // (All of it: the log it is sent has two nodes in it early on too, the first beta one of them.)
+    alike(&[&alpha, &beta], "node/beta");
     assert_eq!(
         status_as_node(&address, &beta.dir.join("state/pki"), "GET", "/v1/resources"),
         "403"
@@ -1182,23 +1293,27 @@ fn forgotten_key_is_on_no_control_nodes_disk() {
     // recovery key shown. A NodeKey applied by the admin is refused, so none is (T-1339).
     let (one, other) = ("a1".repeat(32), "b2".repeat(32));
     let (first, second, again) = ("5ea1ed01".repeat(8), "5ea1ed02".repeat(8), "5ea1ed03".repeat(8)); // pragma: allowlist secret
-    own_key(&nodes[0], &nodes[1], "beta", &one, &first);
-    own_key(&nodes[0], &nodes[2], "gamma", &other, &second);
+    own_key(&nodes.each_ref(), &nodes[1], "beta", &one, &first);
+    own_key(&nodes.each_ref(), &nodes[2], "gamma", &other, &second);
     let pki = |node: &Node| node.dir.join("state/pki");
     let handed = |node: &Node, id: &str| {
         let body = format!("{{\"id\":\"{id}\"}}");
         ask_as_node(&node.address(), &pki(node), "POST", "/v1/unlock", Some(&body)).1
     };
-    // (Each from its own store: beta, where the code is typed, may have them a moment after the others.)
-    wait_for("gamma and beta to hand out the keys", || {
-        handed(&nodes[2], &other).contains(&second)
-            && handed(&nodes[1], &one).contains(&first)
-            && handed(&nodes[1], &other).contains(&second)
-    });
+    // (Each from its own store: alpha makes the code over the keys it holds, and beta takes it by those it does.)
+    let alike_everywhere = || {
+        for key in ["NodeKey/beta", "NodeKey/gamma"] {
+            alike(&nodes.each_ref(), key);
+        }
+    };
+    alike_everywhere();
+    assert!(handed(&nodes[2], &other).contains(&second));
+    assert!(handed(&nodes[1], &one).contains(&first) && handed(&nodes[1], &other).contains(&second));
 
     // The cluster's code, made by the admin over every key, and typed at beta: beta is wiped and
     // gamma forgotten.
     let printed = nodes[0].ok(&["node", "duress", "--all"]);
+    alike_everywhere();
     let code = duress_key_of(&printed);
     let (status, said) = forget_signed(&nodes[1], &code, &one);
     assert_eq!(status, "200", "{said}");
@@ -1218,10 +1333,10 @@ fn forgotten_key_is_on_no_control_nodes_disk() {
 
     // gamma, opened with its recovery key, gives the cluster its key to hold again: as a new node.
     nodes[2].ok(&["node", "unlock", "gamma"]);
-    own_key(&nodes[0], &nodes[2], "gamma", &other, &again);
-    wait_for("alpha to hand out gamma's new key", || {
-        handed(&nodes[0], &other).contains(&again)
-    });
+    own_key(&nodes.each_ref(), &nodes[2], "gamma", &other, &again);
+    // (Every one of them, before they stop: each store is looked at below.)
+    alike(&nodes.each_ref(), "NodeKey/gamma");
+    assert!(nodes.iter().all(|node| handed(node, &other).contains(&again)));
 
     for node in &mut nodes {
         node.stop();
@@ -1271,7 +1386,7 @@ fn files_holding(dir: &Path, texts: &[&str]) -> Vec<std::path::PathBuf> {
 fn the_store_survives_its_leader() {
     require_e2e();
     let test = "raft";
-    let mut alpha = Node::start(test, "alpha", &[]);
+    let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
         alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
     });
@@ -1280,14 +1395,13 @@ fn the_store_survives_its_leader() {
         Node::start(test, name, &["--join", &alpha.address(), "--token", token.trim()])
     };
     let (beta, gamma) = (join("beta"), join("gamma"));
-    // With three nodes all three vote, and alpha, where it started, still leads.
+    // With three nodes all three vote, and one of them leads.
     let status = |node: &Node| node.ok(&["node", "status"]);
     wait_for("three voters", || {
         [&alpha, &beta, &gamma]
             .iter()
             .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
     });
-    assert!(status(&gamma).contains("leader:    alpha"), "{}", status(&gamma));
     // The nodes hear from each other, and the leader writes that down.
     let states = |node: &Node| {
         let nodes: serde_json::Value = serde_json::from_str(&node.ok(&["get", "node", "-o", "json"])).unwrap();
@@ -1302,38 +1416,42 @@ fn the_store_survives_its_leader() {
             "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: {name} }}\nspec: {{ data: {{ a: b }} }}\n"
         )
     };
-    std::fs::write(gamma.dir.join("before.yaml"), config("before")).unwrap();
-    gamma.ok(&["apply", "-f", "before.yaml"]);
-    assert!(gamma.ok(&["get", "ConfigMap/before"]).contains("before"));
-    wait_for("the change on beta", || beta.kith(&["get", "ConfigMap/before"]).0 == 0);
+    let [mut leader, one, other] = leader_first([alpha, beta, gamma]);
+    std::fs::write(other.dir.join("before.yaml"), config("before")).unwrap();
+    other.ok(&["apply", "-f", "before.yaml"]);
+    assert!(other.ok(&["get", "ConfigMap/before"]).contains("before"));
+    alike(&[&leader, &one, &other], "ConfigMap/before");
 
     // The leader dies without a word: the two that are left pick one of themselves and go on.
     let _ = Command::new("kill")
-        .args(["-9", &alpha.child.id().to_string()])
+        .args(["-9", &leader.child.id().to_string()])
         .stderr(Stdio::null())
         .status();
-    let _ = alpha.child.wait();
-    std::fs::write(beta.dir.join("after.yaml"), config("after")).unwrap();
-    wait_for("a change without alpha", || {
-        beta.kith(&["apply", "-f", "after.yaml"]).0 == 0
+    let _ = leader.child.wait();
+    std::fs::write(one.dir.join("after.yaml"), config("after")).unwrap();
+    wait_for("a change without the leader", || {
+        one.kith(&["apply", "-f", "after.yaml"]).0 == 0
     });
-    wait_for("that change on gamma", || {
-        gamma.kith(&["get", "ConfigMap/after"]).0 == 0
+    alike(&[&one, &other], "ConfigMap/after");
+    let led = format!("leader:    {}\n", leader.name());
+    assert!(!status(&one).contains(&led), "{}", status(&one));
+    // Nobody hears from it any more: after ten seconds the new leader says so. (They are listed by name.)
+    let without = ["alpha", "beta", "gamma"].map(|name| match name == leader.name() {
+        true => "unreachable",
+        false => "ready",
     });
-    assert!(!status(&beta).contains("leader:    alpha"), "{}", status(&beta));
-    // Nobody hears from alpha any more: after ten seconds the new leader says so.
-    wait_for("alpha to be called unreachable", || {
-        states(&beta) == ["unreachable", "ready", "ready"]
-    });
-    assert!(beta.ok(&["get", "node"]).contains("unreachable"));
+    wait_for("the former leader to be called unreachable", || states(&one) == without);
+    assert!(one.ok(&["get", "node"]).contains("unreachable"));
 
-    // alpha comes back with what it had, and is sent what it missed.
-    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
-    wait_for("alpha to catch up", || alpha.kith(&["get", "ConfigMap/after"]).0 == 0);
-    assert!(alpha.ok(&["get", "ConfigMap/before"]).contains("before"));
-    assert_eq!(alpha.nodes().len(), 3);
-    wait_for("alpha to be ready again", || {
-        states(&alpha) == ["ready", "ready", "ready"]
+    // It comes back with what it had, and is sent what it missed.
+    leader.child = Node::spawn(&leader.dir, &leader.name(), leader.port, &[]);
+    wait_for("the former leader to catch up", || {
+        leader.kith(&["get", "ConfigMap/after"]).0 == 0
+    });
+    assert!(leader.ok(&["get", "ConfigMap/before"]).contains("before"));
+    assert_eq!(leader.nodes().len(), 3);
+    wait_for("the former leader to be ready again", || {
+        states(&leader) == ["ready", "ready", "ready"]
     });
 }
 
@@ -1344,7 +1462,7 @@ fn the_store_survives_its_leader() {
 #[test]
 fn a_packages_big_file_outlives_the_leader() {
     let test = "spill";
-    let mut alpha = Node::start(test, "alpha", &[]);
+    let alpha = Node::start(test, "alpha", &[]);
     wait_for("alpha to list itself", || {
         alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
     });
@@ -1356,14 +1474,14 @@ fn a_packages_big_file_outlives_the_leader() {
     wait_for("three voters", || {
         [&alpha, &beta, &gamma].iter().all(|node| {
             let status = node.kith(&["node", "status"]).1;
-            status.contains("voters:    alpha, beta, gamma") && status.contains("leader:    alpha")
+            status.contains("voters:    alpha, beta, gamma")
         })
     });
-    wait_for("the format of kept files", || {
-        running_log_entries(&alpha).is_some_and(|log| log.contains("\"MarkFields\""))
-    });
+    // (The format of kept files.)
+    in_format(&[&alpha, &beta, &gamma], 11);
 
-    let package = gamma.dir.join("web");
+    let [mut leader, near, far] = leader_first([alpha, beta, gamma]);
+    let package = far.dir.join("web");
     std::fs::create_dir_all(package.join("templates")).unwrap();
     std::fs::write(package.join("package.yaml"), "name: web\nversion: 1.0.0\n").unwrap();
     let text = format!(
@@ -1371,35 +1489,30 @@ fn a_packages_big_file_outlives_the_leader() {
         "x".repeat(70 << 10)
     );
     std::fs::write(package.join("templates/big.yaml"), &text).unwrap();
-    gamma.ok(&["package", "push", "web"]);
+    far.ok(&["package", "push", "web"]);
     let holders = |nodes: &[&Node]| {
         let holds = |node: &&&Node| store_blob(node, text.as_bytes());
         nodes.iter().filter(holds).count()
     };
-    let held = holders(&[&alpha, &beta, &gamma]);
+    let held = holders(&[&leader, &near, &far]);
     assert!(held >= 2, "{held} of 3 voters hold the file when the push is answered");
 
     let _ = Command::new("kill")
-        .args(["-9", &alpha.child.id().to_string()])
+        .args(["-9", &leader.child.id().to_string()])
         .stderr(Stdio::null())
         .status();
-    let _ = alpha.child.wait();
-    // (beta may be the third, which has it from the next leader.)
-    let mut named = String::new();
-    wait_for("the package on beta", || {
-        let (code, said, _) = beta.kith(&["get", "package/web-1.0.0", "-o", "yaml"]);
-        named = said;
-        code == 0
-    });
+    let _ = leader.child.wait();
+    // (The one it was not pushed at may be the third, which has it from the next leader.)
+    alike(&[&near, &far], "package/web-1.0.0");
+    let named = near.ok(&["get", "package/web-1.0.0", "-o", "yaml"]);
     assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains("xxxxxxxx"));
     let release = "apiVersion: kith.dev/v1\nkind: Release\nmetadata: { name: r }\nspec: { package: { name: web } }\n";
-    std::fs::write(beta.dir.join("release.yaml"), release).unwrap();
-    wait_for("a leader without alpha", || {
-        beta.kith(&["apply", "-f", "release.yaml"]).0 == 0
+    std::fs::write(near.dir.join("release.yaml"), release).unwrap();
+    wait_for("a leader without the first", || {
+        near.kith(&["apply", "-f", "release.yaml"]).0 == 0
     });
     wait_for("the file's text rendered", || {
-        gamma
-            .kith(&["get", "configmap/rendered", "-o", "yaml"])
+        far.kith(&["get", "configmap/rendered", "-o", "yaml"])
             .1
             .contains(&"x".repeat(70 << 10))
     });
@@ -1430,7 +1543,8 @@ fn an_older_node_holds_back_what_it_cannot_read() {
             .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
     });
     let marked = |mark: &str| running_log_entries(&beta).is_some_and(|log| log.contains(mark));
-    wait_for("the format the older one reads", || marked("\"MarkDrain\""));
+    // (The format the older one reads.)
+    in_format(&[&beta, &gamma], 10);
     // A Source with a new field, asked for at `node` as it is and with null for a value: what is said.
     let git = "\"git\":{\"url\":\"https://git.invalid/r\"";
     let ask_for = |node: &Node, spec: &str| {
@@ -1512,7 +1626,8 @@ fn an_older_node_holds_back_what_it_cannot_read() {
 
     alpha.stop();
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
-    wait_for("the format of kept files", || marked("\"MarkFields\""));
+    // (The format of kept files: whichever leads keeps one as a blob only once it has applied that.)
+    in_format(&[&alpha, &beta, &gamma], 11);
     let named = push("1.0.1");
     assert!(named.contains("this_text_is_kept_as_a_blob") && !named.contains(&text));
     beta.ok(&["apply", "-f", "source.yaml"]);
@@ -1557,18 +1672,32 @@ fn forget_signed(at: &Node, code: &ring::signature::Ed25519KeyPair, id: &str) ->
     ))
 }
 
-/// `node`'s own NodeKey, `name`, as its disk gives it (its id and its wrapped key, and no more),
-/// written to `leader` by `node` itself; then its recovery key shown, as the node says it.
-/// Both writes are answered `Ok`, or the test stops here.
-fn own_key(leader: &Node, node: &Node, name: &str, id: &str, wrapped: &str) {
+/// `body` written by `node` as itself to whichever of `voters` leads: which one that was, and what it said.
+/// (One that does not lead, or does not know `node` yet, answers `null`, and the next is asked.)
+fn written_by_itself<'a>(voters: &[&'a Node], node: &Node, body: &str) -> (&'a Node, String) {
     let pki = node.dir.join("state/pki");
+    let mut found = None;
+    wait_for("a leader to take a node's own write", || {
+        found = voters.iter().find_map(|voter| {
+            let (_, said) = ask_as_node(&voter.address(), &pki, "POST", "/v1/raft/write", Some(body));
+            (!said.is_empty() && said != "null").then_some((*voter, said))
+        });
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+/// `node`'s own NodeKey, `name`, as its disk gives it (its id and its wrapped key, and no more),
+/// written by `node` itself to whichever of `voters` leads; then its recovery key shown, as the node says it.
+/// Both writes are answered `Ok`, or the test stops here.
+fn own_key(voters: &[&Node], node: &Node, name: &str, id: &str, wrapped: &str) {
     let apply = format!(
         "{{\"Apply\":{{\"resources\":[{{\"apiVersion\":\"kith.dev/v1\",\"kind\":\"NodeKey\",\"metadata\":{{\"name\":\"{name}\"}},\"spec\":{{\"id\":\"{id}\",\"wrapped\":\"{wrapped}\"}}}}],\"at\":0}}}}"
     );
-    let (_, said) = ask_as_node(&leader.address(), &pki, "POST", "/v1/raft/write", Some(&apply));
+    let (_, said) = written_by_itself(voters, node, &apply);
     assert!(said.contains("Ok"), "{name}'s own key was refused: {said}");
     let seen = format!("{{\"Status\":{{\"statuses\":[[\"NodeKey/{name}\",{{\"recoverySeen\":true}}]]}}}}");
-    let (_, said) = ask_as_node(&leader.address(), &pki, "POST", "/v1/raft/write", Some(&seen));
+    let (_, said) = written_by_itself(voters, node, &seen);
     assert!(said.contains("Ok"), "{name}'s recovery key was not said: {said}");
 }
 
@@ -1595,9 +1724,9 @@ fn duress_key_of(printed: &str) -> ring::signature::Ed25519KeyPair {
 
 /// The leader's own-write deny list (`own_writes`) says so on the console when it refuses a
 /// control node's write: no node of `nodes` said it. And a control check that it would say it:
-/// `sender` (a control node that does not lead) writes a Namespace as itself to `leader`, which
-/// is refused, and `leader`'s console says so by `sender`'s name.
-fn assert_no_own_write_refused(sender: &Node, leader: &Node, nodes: &[&Node]) {
+/// `sender` (a control node) writes a Namespace as itself to whichever of them leads, which refuses it, and
+/// whose console says so by `sender`'s name.
+fn assert_no_own_write_refused(sender: &Node, nodes: &[&Node]) {
     for node in nodes {
         let said = node.console();
         assert!(
@@ -1609,22 +1738,10 @@ fn assert_no_own_write_refused(sender: &Node, leader: &Node, nodes: &[&Node]) {
     let forged = serde_json::json!({ "Apply": { "at": 0, "resources": [
         { "apiVersion": "kith.dev/v1", "kind": "Namespace", "metadata": { "name": "forged" }, "spec": {} }
     ] } });
-    let (_, said) = ask_as_node(
-        &leader.address(),
-        &sender.dir.join("state/pki"),
-        "POST",
-        "/v1/raft/write",
-        Some(&forged.to_string()),
-    );
-    let refused = format!(
-        "refused a control node's own write: {}",
-        sender.dir.file_name().unwrap().to_string_lossy()
-    );
-    let said_by_leader = leader.console();
-    assert!(
-        said_by_leader.contains(&refused),
-        "no `{refused}` after {said}: {said_by_leader}"
-    );
+    let (leader, said) = written_by_itself(nodes, sender, &forged.to_string());
+    let refused = format!("refused a control node's own write: {}", sender.name());
+    let console = leader.console();
+    assert!(console.contains(&refused), "no `{refused}` after {said}: {console}");
 }
 
 /// What `kithd` writes for the Identity or Admin that asked, made at a node that does not
@@ -1649,7 +1766,7 @@ fn crypt_writes_at_a_follower() {
     // beta's own NodeKey, as its disk gives it, and the recovery key shown: both written by beta
     // itself to the leader. A NodeKey applied by the admin is refused, so none is (T-1339).
     let id = "a1".repeat(32);
-    own_key(&alpha, &beta, "beta", &id, &"5ea1ed01".repeat(8)); // pragma: allowlist secret
+    own_key(&[&alpha], &beta, "beta", &id, &"5ea1ed01".repeat(8)); // pragma: allowlist secret
 
     // A NodeKey as `node` holds it, if it holds one: beta writes from its own copy (crypt's `set`
     // and `forget` read the local store), so each step waits for beta to have what the last made.
@@ -1661,16 +1778,9 @@ fn crypt_writes_at_a_follower() {
     let spec_at = |node: &Node| key_at(node).map(|key| key["spec"].clone());
     // The spec of beta's NodeKey, as the leader holds it.
     let held = || spec_at(&alpha).unwrap();
-    let synced = || {
-        wait_for("beta to hold the key the leader does", || {
-            spec_at(&beta) == spec_at(&alpha)
-        })
-    };
-    wait_for("beta's recovery key to show on both nodes", || {
-        [&alpha, &beta]
-            .iter()
-            .all(|node| key_at(node).is_some_and(|key| key["status"]["recoverySeen"] == true))
-    });
+    let synced = || alike(&[&alpha, &beta], "NodeKey/beta");
+    synced();
+    assert_eq!(key_at(&beta).unwrap()["status"]["recoverySeen"], true);
 
     beta.ok(&["node", "lock", "beta"]);
     assert_eq!(held()["locked"], true);
@@ -1703,17 +1813,21 @@ fn crypt_writes_at_a_follower() {
     assert!(held().get("duressAll").is_none(), "{}", held());
     synced();
 
+    // beta followed alpha throughout: it was a follower that wrote.
+    assert!(beta.kith(&["node", "status"]).1.contains("leader:    alpha"));
+
     // A second node, gamma, writes its own key too. Then the cluster's code is made again, over
     // both keys, and typed at beta: beta's key is wiped and gamma's forgotten.
+    // (Now all three vote, and any may come to lead: nothing below counts on alpha.)
     let token = alpha.ok(&["node", "token"]);
     let gamma = Node::start(test, "gamma", &["--join", &alpha.address(), "--token", token.trim()]);
     wait_for("gamma to follow alpha", || gamma.nodes().len() == 3);
     let other = "b2".repeat(32);
-    own_key(&alpha, &gamma, "gamma", &other, &"5ea1ed02".repeat(8)); // pragma: allowlist secret
+    let all = [&alpha, &beta, &gamma];
+    own_key(&all, &gamma, "gamma", &other, &"5ea1ed02".repeat(8)); // pragma: allowlist secret
     // (And that its recovery key was shown, which beta is asked about next: a write after the key's own.)
-    wait_for("beta to hold gamma's key, its recovery key shown", || {
-        named_at(&beta, "gamma").is_some_and(|key| key["status"]["recoverySeen"] == true)
-    });
+    alike(&all, "NodeKey/gamma");
+    assert_eq!(named_at(&beta, "gamma").unwrap()["status"]["recoverySeen"], true);
     let shown = beta.ok(&["node", "duress", "--all"]);
     let code = duress_key_of(&shown);
     let public: String = code
@@ -1726,19 +1840,17 @@ fn crypt_writes_at_a_follower() {
     assert_eq!(held()["duressAll"], public.as_str());
     let (status, said) = forget_signed(&beta, &code, &id);
     assert_eq!(status, "200", "{said}");
-    assert!(held().get("wrapped").is_none() && held()["wiped"] == true, "{}", held());
     synced();
+    assert!(held().get("wrapped").is_none() && held()["wiped"] == true, "{}", held());
 
     // Forgotten, gamma's key goes when asked to be unlocked: a Delete, at the leader, as the admin.
-    let forgotten = |node: &Node| named_at(node, "gamma").is_some_and(|key| key["spec"]["forgotten"] == true);
-    wait_for("beta to see gamma's key forgotten", || forgotten(&beta));
-    assert!(forgotten(&alpha));
+    alike(&all, "NodeKey/gamma");
+    assert_eq!(named_at(&beta, "gamma").unwrap()["spec"]["forgotten"], true);
     beta.ok(&["node", "unlock", "gamma"]);
+    alike(&all, "NodeKey/gamma");
     assert!(named_at(&alpha, "gamma").is_none(), "{:?}", named_at(&alpha, "gamma"));
 
-    // beta followed alpha throughout: it was a follower that wrote.
-    assert!(beta.kith(&["node", "status"]).1.contains("leader:    alpha"));
-    assert_no_own_write_refused(&beta, &alpha, &[&alpha, &beta]);
+    assert_no_own_write_refused(&beta, &all);
 }
 
 /// A CA node that does not lead still admits a node and gives out certificates: the token it
@@ -1764,43 +1876,30 @@ fn join_when_the_ca_node_does_not_lead() {
             .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
     });
 
-    // alpha goes: another leads. alpha, back, follows it.
-    alpha.stop();
-    wait_for("another to lead", || {
-        let said = status(&beta);
-        said.contains("leader:    beta") || said.contains("leader:    gamma")
+    // alpha goes: another leads. alpha, back, follows it. The token it makes then, taken to alpha: delta
+    // joins through a node that does not lead.
+    let others = [&beta, &gamma];
+    let again = |alpha: &Node| Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    let delta = while_it_follows(&mut alpha, &others, again, |alpha, time| {
+        let name = format!("delta{time}");
+        let delta = join(&name, alpha);
+        wait_for("delta in every list", || {
+            [alpha, &beta, &gamma, &delta]
+                .iter()
+                .all(|node| node.nodes().iter().any(|(listed, _)| *listed == name))
+        });
+        delta
     });
-    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
-    let follows = |alpha: &Node| {
-        let said = status(alpha);
-        said.contains("leader:    beta") || said.contains("leader:    gamma")
-    };
-    wait_for("alpha to follow", || follows(&alpha));
-
-    // The token alpha makes now, taken to alpha: delta joins through a node that does not lead
-    // (checked on both sides of it: if alpha won the lead back, this tests nothing).
-    assert!(follows(&alpha), "alpha leads again before the join: {}", status(&alpha));
-    let delta = join("delta", &alpha);
-    wait_for("delta in every list", || {
-        [&alpha, &beta, &gamma, &delta]
-            .iter()
-            .all(|node| node.nodes().len() == 4)
-    });
-    assert!(follows(&alpha), "alpha led during the join: {}", status(&alpha));
     // An Identity's certificate is made there too.
-    alpha.ok(&["identity", "cert", "carol", "--out", "."]);
-    assert!(alpha.dir.join("carol.crt").exists());
-    wait_for("carol on the leader's side", || {
-        beta.kith(&["get", "Identity/carol"]).0 == 0 && gamma.kith(&["get", "Identity/carol"]).0 == 0
+    while_it_follows(&mut alpha, &others, again, |alpha, time| {
+        let name = format!("carol{time}");
+        alpha.ok(&["identity", "cert", &name, "--out", "."]);
+        assert!(alpha.dir.join(format!("{name}.crt")).exists());
+        alike(&[alpha, &beta, &gamma], &format!("Identity/{name}"));
+        assert_eq!(beta.kith(&["get", &format!("Identity/{name}")]).0, 0);
     });
 
-    let leader = if status(&alpha).contains("leader:    beta") {
-        &beta
-    } else {
-        &gamma
-    };
-    assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
-    assert_no_own_write_refused(&alpha, leader, &[&alpha, &beta, &gamma, &delta]);
+    assert_no_own_write_refused(&alpha, &[&alpha, &beta, &gamma, &delta]);
 }
 
 /// Three disposable voters and the initial trusted admin, before enabling required signing.
@@ -1872,18 +1971,10 @@ fn signed_membership_changes_reach_every_replica() {
     let nodes = [&alpha, &beta, &gamma];
     // The mark waits for *every* member. Keep the learner online through
     // that negotiation so a slow start cannot block the upgrade.
-    wait_for("all four logs to hold the format 7 mark", || {
-        nodes.iter().copied().chain([&late]).all(|node| {
-            running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#))
-        })
-    });
+    in_format(&[&alpha, &beta, &gamma, &late], 7);
     late.stop();
     let status = |node: &Node| node.kith(&["node", "status"]).1;
-    let lead = status(&alpha);
-    let leader = ["alpha", "beta", "gamma"]
-        .into_iter()
-        .find(|name| lead.contains(&format!("leader:    {name}")))
-        .expect("one leader");
+    let leader = ["alpha", "beta", "gamma"][leads_of(&nodes)];
     let change = |nonce, voters: &[&str]| {
         let body = serde_json::json!([{ "apiVersion":"kith.dev/v1", "kind":"Cluster", "metadata":{"name":"home"},
             "spec":{"adminKey":key, "signing":"required", "voters":voters} }])
@@ -1944,29 +2035,17 @@ fn signed_membership_changes_reach_every_replica() {
 fn a_node_is_deleted_from_a_laptop_through_a_follower_under_required_signing() {
     let (alpha, beta, gamma, id, key) = three_with_admin("signed_laptop");
     let nodes = [("alpha", &alpha), ("beta", &beta), ("gamma", &gamma)];
-    wait_for("all three logs to hold the format 7 mark", || {
-        let marked = |log: String| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#);
-        nodes
-            .iter()
-            .all(|(_, node)| running_log_entries(node).is_some_and(marked))
-    });
+    in_format(&[&alpha, &beta, &gamma], 7);
     // The CA is alpha's, and so is the certificate.
     let laptop = alpha.dir.join("laptop");
     std::fs::create_dir(&laptop).unwrap();
     alpha.ok(&["identity", "cert", "alice", "--out", "laptop"]);
-    let said = alpha.kith(&["node", "status"]).1;
-    let leads = |name: &str| said.contains(&format!("leader:    {name}\n"));
     // (Not alpha: it holds the CA key.)
-    let (through, taken) = match leads("beta") {
-        true => (&gamma, "beta"),
-        false => (&beta, "gamma"),
+    let (through, taken) = match leads_of(&[&alpha, &beta, &gamma]) {
+        1 => (&gamma, "beta"),
+        _ => (&beta, "gamma"),
     };
-    wait_for("the follower to know alice", || {
-        through
-            .kith(&["get", "identity/alice", "-o", "json"])
-            .1
-            .contains("publicKey")
-    });
+    alike(&[&alpha, through], "identity/alice");
     let over_tls = |method: &str, path: &str, nonce: Option<u32>, body: Option<&str>| {
         let mut curl = Command::new("curl");
         curl.arg("--cert").arg(laptop.join("alice.crt"));
@@ -2005,31 +2084,12 @@ fn a_node_is_deleted_from_a_laptop_through_a_follower_under_required_signing() {
 #[test]
 fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_member() {
     let (mut alpha, beta, gamma, id, key) = three_with_admin("cert_follower");
-    let status = |node: &Node| node.kith(&["node", "status"]).1;
-    let witnessed = r#""payload":{"Normal":"MarkWitnessed"}"#;
-    wait_for("all three logs to hold the format 7 mark", || {
-        [&alpha, &beta, &gamma]
-            .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(witnessed)))
-    });
+    in_format(&[&alpha, &beta, &gamma], 7);
     let required = serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "home" },
         "spec": { "adminKey": key, "signing": "required" } }])
     .to_string();
     let (code, said) = as_admin(&beta, &id, "/v1/apply", 1, &required);
     assert_eq!(code, "200", "{said}");
-
-    // alpha goes; another leads; alpha, back, follows it.
-    alpha.stop();
-    wait_for("another to lead", || {
-        let said = status(&beta);
-        said.contains("leader:    beta") || said.contains("leader:    gamma")
-    });
-    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
-    let follows = |alpha: &Node| {
-        let said = status(alpha);
-        said.contains("leader:    beta") || said.contains("leader:    gamma")
-    };
-    wait_for("alpha to follow", || follows(&alpha));
 
     let public = |node: &Node, name: &str| -> Option<String> {
         let (code, out, _) = node.kith(&["get", &format!("identity/{name}"), "-o", "json"]);
@@ -2039,21 +2099,29 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
         let identity: serde_json::Value = serde_json::from_str(&out).unwrap();
         identity["spec"]["publicKey"].as_str().map(String::from)
     };
-    let issue = |name: &str, nonce: u32, body: &str| {
+    // alpha goes; another leads; alpha, back, follows it, and is asked for the certificate then. (A signature is
+    // good once: each time it is asked again has a nonce of its own.)
+    let mut nonce = 1;
+    let mut issue = |alpha: &mut Node, name: &str, body: &str| {
         let path = format!("/v1/identities/{name}/certificate");
-        let (code, said) = as_admin(&alpha, &id, &path, nonce, body);
-        assert_eq!(code, "200", "certificate request for {name} failed");
-        assert!(follows(&alpha), "alpha led during the certificate: {}", status(&alpha));
-        let reply: serde_json::Value = serde_json::from_str(&said).unwrap();
-        assert!(reply["cert"].as_str().is_some_and(|s| !s.is_empty()));
-        reply
+        let again = |alpha: &Node| Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+        while_it_follows(alpha, &[&beta, &gamma], again, |alpha, _| {
+            // (Whichever led may have the Cluster that asks for signatures before alpha does.)
+            alike(&[alpha, &beta, &gamma], "cluster/home");
+            nonce += 1;
+            let (code, said) = as_admin(alpha, &id, &path, nonce, body);
+            assert_eq!(code, "200", "certificate request for {name} failed");
+            let reply: serde_json::Value = serde_json::from_str(&said).unwrap();
+            assert!(reply["cert"].as_str().is_some_and(|s| !s.is_empty()));
+            reply
+        })
     };
 
     // The CA signs the supplied public key and returns no private key.
     let made = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let supplied = made.public_key_pem();
     let body = serde_json::json!({ "publicKey": supplied }).to_string();
-    assert!(issue("dana", 2, &body).get("key").is_none());
+    assert!(issue(&mut alpha, "dana", &body).get("key").is_none());
     wait_for("every member to hold dana's own key", || {
         [&alpha, &beta, &gamma]
             .iter()
@@ -2063,7 +2131,7 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
     // The compatibility route must refuse the unsigned key before
     // generating it. The caller can supply its own key and try again.
     let path = "/v1/identities/erin/certificate";
-    let (code, reason) = as_admin(&alpha, &id, path, 3, "");
+    let (code, reason) = as_admin(&alpha, &id, path, 100, "");
     assert_eq!(code, "409", "the client must supply a key");
     assert!(reason.contains("public key"));
     assert!(
@@ -2075,7 +2143,7 @@ fn a_certificate_with_a_key_from_a_ca_node_that_does_not_lead_reaches_every_memb
         .unwrap()
         .public_key_pem();
     let body = serde_json::json!({"publicKey":other}).to_string();
-    assert!(issue("erin", 4, &body).get("key").is_none());
+    assert!(issue(&mut alpha, "erin", &body).get("key").is_none());
     wait_for("every member to hold erin's supplied key", || {
         [&alpha, &beta, &gamma]
             .iter()
@@ -2116,22 +2184,24 @@ fn a_blob_put_on_one_node_is_held_by_two_and_read_through_any() {
     assert_eq!(gamma.ok(&["blob", "put", "in"]).trim(), name);
 
     // Two nodes hold it in the end, whichever it was put on, and say so.
+    // (Said by every node: the one that holds none asks those that it knows to.)
     let has = |node: &Node| node.dir.join("state/blobs").join(&name).exists();
     let holders = |node: &Node| {
-        let blob: serde_json::Value = serde_json::from_str(&node.ok(&["get", "blob", &name, "-o", "json"])).unwrap();
+        let said = node.kith(&["get", "blob", &name, "-o", "json"]).1;
+        let blob: serde_json::Value = serde_json::from_str(&said).unwrap_or_default();
         let blob = blob.as_array().map_or(blob.clone(), |found| found[0].clone());
         let nodes = blob["status"]["nodes"].as_array().cloned().unwrap_or_default();
         nodes
             .iter()
             .map(|node| node.as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
+            .collect::<BTreeSet<_>>()
     };
-    wait_for("two nodes to hold the blob", || {
-        nodes.iter().filter(|node| has(node)).count() == 2 && holders(&beta).len() == 2
+    wait_for("two nodes to hold the blob, and every node to say which", || {
+        let hold: BTreeSet<String> = nodes.iter().filter(|node| has(node)).map(|node| node.name()).collect();
+        hold.len() == 2 && nodes.iter().all(|node| holders(node) == hold)
     });
     for node in nodes {
-        let named = node.dir.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(holders(&beta).contains(&named), has(node), "{named}");
+        let named = node.name();
         // Read through every node: the one that holds none passes on another's.
         node.ok(&["blob", "get", &name, "-o", "out"]);
         assert!(std::fs::read(node.dir.join("out")).unwrap() == bytes, "through {named}");
@@ -2227,6 +2297,10 @@ fn volume_files_go_in_and_come_out_through_another_node() {
                 apiVersion: kith.dev/v1\nkind: Volume\nmetadata: { name: copy }\nspec: { node: alpha, path: c }\n";
     std::fs::write(alpha.dir.join("volume.yaml"), yaml).unwrap();
     alpha.ok(&["apply", "-f", "volume.yaml"]);
+    // (Beta is asked about both by what follows: it has to have heard of them.)
+    for volume in ["Volume/data", "Volume/copy"] {
+        alike(&[&alpha, &beta], volume);
+    }
 
     // A directory on alpha's machine, one file of it longer than anything is held in at once.
     let src = alpha.dir.join("src");
@@ -2404,6 +2478,8 @@ fn replicas_move_round_trip_syncs_the_latest_files() {
     assert!(has(&beta, "out"));
     wait_for("alpha to sync and expire only old copies", || !old.exists());
     std::fs::write(data(&beta).join("file"), "back").unwrap();
+    // (Asked at beta now, which has to know that it is the primary.)
+    alike(&[&alpha, &beta], "Volume/data");
     hand(&beta, "alpha");
     assert!(has(&alpha, "back"));
 }
@@ -2549,10 +2625,7 @@ fn ca_key_stays_with_the_control_nodes_and_a_worker_never_votes() {
             .map(|line| line[what.len()..].trim().to_string())
     };
     alpha.stop();
-    wait_for("delta or epsilon to lead", || {
-        said(&delta, "leader:").is_some_and(|leader| leader == "delta" || leader == "epsilon")
-    });
-    let leader = said(&delta, "leader:").unwrap();
+    let leader = ["delta", "epsilon"][leads_of(&[&delta, &epsilon])].to_string();
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
     wait_for("alpha to answer again", || alpha.kith(&["get", "node"]).0 == 0);
     wait_for("the leader to be made a worker", || {
@@ -2723,10 +2796,8 @@ fn kith_apply_turns_signing_on_with_the_admins_passphrase() {
 #[test]
 fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
     let (alpha, mut beta, mut gamma, _, _) = three_with_admin("told_apart");
-    wait_for("the logs to hold the newest mark", || {
-        let marked = |node: &Node| running_log_entries(node).is_some_and(|log| log.contains("MarkDrain"));
-        marked(&alpha) && marked(&beta)
-    });
+    // (The last: a mark still on its way is an entry that would come between.)
+    in_format(&[&alpha, &beta, &gamma], kith_store::FORMAT);
     let taken = gamma.dir.join("state/pki");
     gamma.stop();
     let id = kith_store::node_id("gamma");
@@ -2777,11 +2848,13 @@ fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
         if code != "200" || !said.contains("Success") {
             return false;
         }
+        // (Of a term some way on: alpha may have called an election since it was last told who leads, and then
+        // is at the next itself.)
         let (code, said) = append(
             &alpha,
-            term + 1,
+            term + 9,
             &a,
-            vec![blank(term + 1, index + 1)],
+            vec![blank(term + 9, index + 1)],
             serde_json::Value::Null,
         );
         told = code == "200" && said.contains("Success");
@@ -2798,7 +2871,16 @@ fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
         line.is_some_and(|line| line.contains("from node alpha") && line.contains("docs/guide/cluster.md"))
     };
     wait_for("beta to say so", || says(&beta));
-    let committed = last(&beta).unwrap();
+    // (A copy of the log of a node that runs may be torn: it is taken again until it reads.)
+    let read = |node: &Node| {
+        let mut found = None;
+        wait_for("a copy of the log that reads", || {
+            found = last(node);
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let committed = read(&beta);
     let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: {} }\n";
     std::fs::write(alpha.dir.join("after.yaml"), config).unwrap();
     let (code, _, _) = alpha.kith(&["--timeout", "8", "apply", "-f", "after.yaml"]);
@@ -2819,7 +2901,7 @@ fn a_voter_that_was_told_another_story_says_so_and_starts_again() {
         );
         assert!(!beta.console().contains("panicked"), "{}", beta.console());
         assert_eq!(beta.kith(&["get", "node"]).0, 0, "reads still work");
-        assert_eq!(last(&beta).unwrap(), committed, "what beta committed stays");
+        assert_eq!(read(&beta), committed, "what beta committed stays");
     }
 }
 
@@ -3149,12 +3231,7 @@ fn signed_access_writes_are_applied_alike_and_bare_ones_are_refused_under_requir
     });
     // Once format 7 is active every replica must be able to verify
     // the public key from the signed certificate request itself.
-    let witnessed = r#""payload":{"Normal":"MarkWitnessed"}"#;
-    wait_for("both logs to hold the format 7 mark", || {
-        [&alpha, &beta]
-            .iter()
-            .all(|node| running_log_entries(node).is_some_and(|log| log.contains(witnessed)))
-    });
+    in_format(&[&alpha, &beta], 7);
 
     let at = |node: &Node, method: &str, path: &str, target: &str, nonce: u32, body: &str| {
         let header = signed_by_admin(&id, target, method, path, body.as_bytes(), nonce);
@@ -4139,17 +4216,41 @@ fn worker_holds_no_secret_that_nothing_placed_on_it_names() {
         beta.kith(&["get", "node"]).0 == 0 && beta.nodes().len() == 2
     });
     assert_eq!(files_with(&beta.dir.join("state"), other), Vec::<PathBuf>::new());
-    // The control node is back, and a second one joins: the worker hears of it.
+    // The control node is back, and two more join: the worker hears of them. (Two, as one left of two has no
+    // majority: it serves a view for a few seconds more and then no longer, and a worker that asks late gets none.)
     alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
     wait_for("alpha to answer again", || alpha.kith(&["get", "node"]).0 == 0);
-    let token = alpha.ok(&["node", "token"]);
-    let gamma = Node::start(test, "gamma", &["--join", &alpha.address(), "--token", token.trim()]);
-    wait_for("the worker to hear of the new control node", || beta.nodes().len() == 3);
-    wait_for("gamma to have the store", || gamma.nodes().len() == 3);
-    // The one it follows goes away: it follows the other.
-    alpha.stop();
-    wait_for("the worker to follow the other control node", || {
-        beta.kith(&["node", "status"]).1.contains(&gamma.address())
+    let join = |name: &str| {
+        let token = alpha.ok(&["node", "token"]);
+        Node::start(test, name, &["--join", &alpha.address(), "--token", token.trim()])
+    };
+    let (gamma, delta) = (join("gamma"), join("delta"));
+    wait_for("the worker to hear of the new control nodes", || {
+        beta.nodes().len() == 4
+    });
+    wait_for("all three control nodes to vote", || {
+        let votes = |node: &Node| {
+            node.kith(&["node", "status"])
+                .1
+                .contains("voters:    alpha, delta, gamma")
+        };
+        [&alpha, &gamma, &delta].into_iter().all(votes)
+    });
+    // The one it follows goes away: it follows another.
+    let mut control = [alpha, gamma, delta];
+    let follows = |control: &[Node]| {
+        let status = beta.kith(&["node", "status"]).1;
+        control.iter().position(|node| status.contains(&node.address()))
+    };
+    let mut first = None;
+    wait_for("the worker to follow a control node", || {
+        first = follows(&control);
+        first.is_some()
+    });
+    let first = first.unwrap();
+    control[first].stop();
+    wait_for("the worker to follow another control node", || {
+        follows(&control).is_some_and(|now| now != first)
     });
     assert_eq!(files_with(&beta.dir.join("state"), other), Vec::<PathBuf>::new());
 }
@@ -4281,23 +4382,26 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
     assert_eq!(String::from_utf8(ordered.stdout).unwrap(), "1");
 
     // What the edge's view holds: the host's certificate, the thumbprint, no other Secret.
-    let view: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(edge.dir.join("state/view.json")).unwrap()).unwrap();
-    let secrets: Vec<String> = view["resources"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|resource| resource["kind"] == "Secret")
-        .map(|secret| {
-            let metadata = &secret["metadata"];
-            format!(
-                "{}/{}",
-                metadata["namespace"].as_str().unwrap_or("default"),
-                metadata["name"].as_str().unwrap()
-            )
-        })
-        .collect();
-    assert_eq!(secrets, ["default/tls-shop.example.test"]);
+    let secrets = || -> Vec<String> {
+        let view = std::fs::read_to_string(edge.dir.join("state/view.json")).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&view).unwrap();
+        let all = view["resources"].as_array().unwrap().iter();
+        all.filter(|resource| resource["kind"] == "Secret")
+            .map(|secret| {
+                let metadata = &secret["metadata"];
+                format!(
+                    "{}/{}",
+                    metadata["namespace"].as_str().unwrap_or("default"),
+                    metadata["name"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    // (On its disk a moment after it is answered with.)
+    wait_for("the view on the edge's disk to have the certificate", || {
+        !secrets().is_empty()
+    });
+    assert_eq!(secrets(), ["default/tls-shop.example.test"]);
     assert_eq!(edge.kith(&["get", "configmap/acme", "-n", "kith-system"]).0, 0);
     let secret = |name: &str, namespace: &str| {
         let got = alpha.ok(&["get", &format!("secret/{name}"), "-n", namespace, "-o", "json"]);
@@ -4435,40 +4539,37 @@ fn away_during_a_join_catches_up_from_the_joiner() {
     wait_for("delta to vote", || {
         said(&alpha, "voters:").as_deref() == Some("alpha, beta, delta")
     });
+    let again = |node: &mut Node| {
+        node.child = Node::spawn(&node.dir, &node.name(), node.port, &[]);
+        wait_for("it to answer again", || node.kith(&["get", "node"]).0 == 0);
+    };
     for attempt in 0.. {
-        // Until delta leads: whoever else does is stopped a moment. (Until all three name it: one
-        // just back that has not heard from the leader yet would ask for votes, and might lead.)
-        let mut fresh = false;
+        // Until delta leads, and it is not left to chance which of them wins: with beta away a change is made, which
+        // alpha and delta have then; and with alpha away beta, which lacks it, can win no election, but delta.
         for round in 0.. {
-            let mut leader = None;
-            wait_for("all three to name one leader", || {
-                leader = said(&delta, "leader:").filter(|leader| leader != "none");
-                leader.is_some() && [&alpha, &beta].iter().all(|node| said(node, "leader:") == leader)
+            assert!(round < 5, "delta led each time, and lost the lead again");
+            beta.stop();
+            let change = format!(
+                "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: {{ name: ahead-{attempt}-{round} }}\nspec: {{ data: {{}} }}\n"
+            );
+            std::fs::write(alpha.dir.join("ahead.yaml"), change).unwrap();
+            wait_for("a change without beta", || {
+                alpha.kith(&["apply", "-f", "ahead.yaml"]).0 == 0
             });
-            let leader = leader.unwrap();
-            if leader == "delta" && fresh {
+            alpha.stop();
+            again(&mut beta);
+            assert_eq!(leads_of(&[&delta, &beta]), 0, "beta leads, whose log is behind");
+            again(&mut alpha);
+            leads_of(&[&alpha, &beta, &delta]);
+            // A leader stopped and started again leads its old term a moment, and gamma, on
+            // an older one still, would take what it sends: alpha and beta start afresh.
+            for node in [&mut alpha, &mut beta] {
+                node.stop();
+                again(node);
+            }
+            if leads_of(&[&alpha, &beta, &delta]) == 2 {
                 break;
             }
-            assert!(round < 12, "delta never led");
-            if leader == "delta" {
-                // A leader stopped and started again leads its old term a moment, and gamma, on
-                // an older one still, would take what it sends: alpha and beta start afresh.
-                for (node, name) in [(&mut alpha, "alpha"), (&mut beta, "beta")] {
-                    node.stop();
-                    node.child = Node::spawn(&node.dir, name, node.port, &[]);
-                    wait_for("it to answer again", || node.kith(&["get", "node"]).0 == 0);
-                }
-                fresh = true;
-                continue;
-            }
-            fresh = false;
-            let node = if leader == "alpha" { &mut alpha } else { &mut beta };
-            node.stop();
-            wait_for("another to lead", || {
-                said(&delta, "leader:").is_some_and(|now| now != leader && now != "none")
-            });
-            node.child = Node::spawn(&node.dir, &leader, node.port, &[]);
-            wait_for("it to answer again", || node.kith(&["get", "node"]).0 == 0);
         }
         // gamma is back as it went away: it is sent the store by delta, which it has not heard
         // of, and follows it.
@@ -4530,6 +4631,8 @@ fn workloads_move_off_a_lost_node() {
             .replace("{name}", &name);
     std::fs::write(beta.dir.join("web.yaml"), web).unwrap();
     beta.ok(&["apply", "-f", "web.yaml"]);
+    // (Asked at alpha from here on, which may not be the one that leads.)
+    alike(&[&beta, &alpha], &format!("workload/{name}"));
     let status = |node: &Node| -> serde_json::Value {
         let web = node.ok(&["get", &format!("workload/{name}"), "-o", "json"]);
         serde_json::from_str::<serde_json::Value>(&web).unwrap()["status"].take()
@@ -4579,8 +4682,9 @@ fn workloads_move_off_a_lost_node() {
 
     // gamma comes back and runs nothing of it: its replica has a home.
     gamma.child = Node::spawn(&gamma.dir, "gamma", gamma.port, &quick);
+    // (By alpha's word: what gamma has of itself is from before it went.)
     wait_for("gamma to be ready again", || {
-        gamma.kith(&["get", "node"]).1.matches("ready at").count() == 3
+        alpha.kith(&["get", "node"]).1.matches("ready at").count() == 3
     });
     assert_eq!(bound(&status(&alpha)), bound(&moved));
     assert_eq!(status(&alpha)["ready"], 3);
@@ -4902,6 +5006,8 @@ fn node_workload_runs_on_every_matching_node() {
         selector: { role: edge }\n  template:\n    exec: [{ name: run, command: [sh, -c, 'echo up; exec sleep 300'] }]\n".replace("{name}", &name);
     std::fs::write(gamma.dir.join("agent.yaml"), agent).unwrap();
     gamma.ok(&["apply", "-f", "agent.yaml"]);
+    // (Asked at alpha from here on, which may not be the one that leads.)
+    alike(&[&gamma, &alpha], &format!("nodeworkload/{name}"));
     let status = || -> serde_json::Value {
         let agent = alpha.ok(&["get", &format!("nodeworkload/{name}"), "-o", "json"]);
         serde_json::from_str::<serde_json::Value>(&agent).unwrap()["status"].take()
@@ -4966,6 +5072,16 @@ fn node_workload_runs_on_every_matching_node() {
     });
 }
 
+/// `node` says of its peer `other` on the mesh what `so` looks for. (It looks at its peers every few seconds, and says
+/// what it saw then: not what the change that just came through the tunnel shows already.)
+fn meshed(node: &Node, other: &str, so: impl Fn(&str) -> bool) {
+    let start = format!("mesh:      {other} at fd");
+    wait_for(&format!("{} to say how it reaches {other}", node.name()), || {
+        let status = node.kith(&["node", "status"]).1;
+        status.lines().any(|line| line.starts_with(&start) && so(line))
+    });
+}
+
 /// A node that joins as one that roams (a laptop): the cluster is told its mesh key as it
 /// joins and writes it down at its mesh address, it is told who to call, and the store then
 /// comes to it over the mesh, not at the address it happened to join from.
@@ -4986,14 +5102,13 @@ fn roaming_node_is_sent_the_store_over_the_mesh() {
         "alpha",
         &["--mesh", &ports.0, "--mesh-interface", "kith-alpha"],
     );
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     // (Nobody on the mesh yet, nobody to call: said, not left to time out.)
     wait_for("alpha to be on the mesh", || {
         alpha.ok(&["get", "node/alpha", "-o", "json"]).contains("\"mesh\"")
     });
-    wait_for("the issuer to mark registration before roaming", || {
-        registration_ready(&alpha)
-    });
+    // (The issuer takes a node that roams from then on.)
+    in_format(&[&alpha], 9);
     let token = alpha.ok(&["node", "token"]);
     let join = ["--join", &alpha.address(), "--token", token.trim(), "--roaming"];
     let mesh = ["--mesh", &ports.1, "--mesh-interface", "kith-roam"];
@@ -5011,9 +5126,7 @@ fn roaming_node_is_sent_the_store_over_the_mesh() {
         address.starts_with("[fd") && address.ends_with(&format!("]:{}", laptop.port)),
         "{address}"
     );
-    let status = alpha.ok(&["node", "status"]);
-    let line = status.lines().find(|line| line.starts_with("mesh:      laptop at fd"));
-    assert!(line.is_some_and(|line| line.ends_with(", direct")), "{status}");
+    meshed(&alpha, "laptop", |line| line.ends_with(", direct"));
     // And goes on having it: a change made on alpha arrives.
     let made = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: seen }\nspec: { data: { a: b } }\n";
     std::fs::write(alpha.dir.join("seen.yaml"), made).unwrap();
@@ -5073,7 +5186,7 @@ fn mesh_address_of_a_lan_joined_node() {
     let ports = (free_port().to_string(), free_port().to_string());
     let mesh = ["--mesh", &ports.0, "--mesh-interface", "kith-alpha"];
     let alpha = Node::start_in(None, "10.9.0.1", free_port(), "mesh-lan", "alpha", &mesh);
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let token = alpha.ok(&["node", "token"]);
     // (No --roaming: it joins as a LAN node, calling alpha on its LAN address.)
     let join = ["--join", &alpha.address(), "--token", token.trim()];
@@ -5082,7 +5195,12 @@ fn mesh_address_of_a_lan_joined_node() {
     let node =
         || -> serde_json::Value { serde_json::from_str(&alpha.ok(&["get", "node/beta", "-o", "json"])).unwrap() };
     let lan = format!("10.9.0.1:{}", beta.port);
-    assert_eq!(node()["status"]["address"], lan.as_str(), "it joined over the LAN");
+    // (Its address then; where beta said its mesh key before this is asked, the one it keeps beside that.)
+    let joined = node()["status"].clone();
+    assert!(
+        joined["address"] == lan.as_str() || joined["lan"] == lan.as_str(),
+        "it joined over the LAN: {joined}"
+    );
     wait_for("beta to be recorded at its mesh address", || {
         node()["status"]["address"]
             .as_str()
@@ -5100,9 +5218,7 @@ fn mesh_address_of_a_lan_joined_node() {
     wait_for("the change to reach beta", || {
         beta.kith(&["get", "configmap/over-mesh"]).0 == 0
     });
-    let status = alpha.ok(&["node", "status"]);
-    let line = status.lines().find(|line| line.starts_with("mesh:      beta at fd"));
-    assert!(line.is_some_and(|line| line.contains(", handshake ")), "{status}");
+    meshed(&alpha, "beta", |line| line.contains(", handshake "));
 }
 
 /// Each node has its own network namespace. The mesh refuses loopback endpoints.
@@ -5120,7 +5236,7 @@ fn nodes_mesh() {
         None,
         &["--mesh", "51820", "--mesh-interface", "kith-alpha"],
     );
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let mesh = ["--mesh", "51820", "--mesh-interface", "kith-beta"];
     let mut beta = rig.start("mesh", "beta", Some(&alpha), &mesh);
 
@@ -5203,7 +5319,7 @@ fn mesh_key_rotates() {
         None,
         &["--mesh", "51820", "--mesh-interface", "kith-alpha"],
     );
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let mesh = ["--mesh", "51820", "--mesh-interface", "kith-beta"];
     let mut beta = rig.start(test, "beta", Some(&alpha), &mesh);
     let said = |name: &str| -> serde_json::Value {
@@ -5261,12 +5377,12 @@ fn mesh_key_rotates() {
     let held = wg("beta", &["show", "kith-beta", "public-key"]).unwrap();
     assert_eq!(held.trim(), base64(&new));
     assert!(!alpha.ok(&["get", "node", "-o", "json"]).contains(&private));
-    // The peer holds the new key and not the old, and has shaken hands on it.
-    let at_alpha = peers();
-    assert!(
-        at_alpha.contains(&base64(&new)) && !at_alpha.contains(&base64(&old)),
-        "{at_alpha}"
-    );
+    // The peer holds the new key and not the old (which it takes away once it has read that beta is done), and has
+    // shaken hands on it.
+    wait_for("alpha to hold beta's new key and not the old", || {
+        let at_alpha = peers();
+        at_alpha.contains(&base64(&new)) && !at_alpha.contains(&base64(&old))
+    });
     wait_for("alpha to have shaken hands on the new key", || {
         let shaken = wg("alpha", &["show", "kith-alpha", "latest-handshakes"]).unwrap_or_default();
         let line = shaken.lines().find(|line| line.starts_with(&base64(&new)));
@@ -5435,7 +5551,7 @@ fn rig_partition_moves_the_leader() {
     let test = "rig_cut";
     let rig = Rig::new(&[("alpha", false), ("beta", false), ("gamma", true)]);
     let alpha = rig.start(test, "alpha", None, &[]);
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let beta = rig.start(test, "beta", Some(&alpha), &[]);
     let gamma = rig.start(test, "gamma", Some(&alpha), &[]);
     let status = |node: &Node| node.kith(&["node", "status"]).1;
@@ -5444,40 +5560,35 @@ fn rig_partition_moves_the_leader() {
             .iter()
             .all(|node| status(node).contains("voters:    alpha, beta, gamma"))
     });
-    assert!(status(&gamma).contains("leader:    alpha"), "{}", status(&gamma));
     // Latency where the kernel has netem; the rest runs with it.
     rig.delay("beta", 20);
 
-    // alpha is cut off. The others agree on a leader and a change made through one of
-    // them reaches the other; alpha hears nothing.
-    rig.cut("alpha");
+    // The leader is cut off. The others agree on another and a change made through one of
+    // them reaches the other; the former leader hears nothing.
+    let [leader, one, other] = leader_first([alpha, beta, gamma]);
+    let name = leader.name();
+    let led = format!("leader:    {name}\n");
+    rig.cut(&name);
     let config = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: after }\nspec: { data: { a: b } }\n";
-    std::fs::write(beta.dir.join("after.yaml"), config).unwrap();
-    wait_for("a change without alpha", || {
-        beta.kith(&["apply", "-f", "after.yaml"]).0 == 0
+    std::fs::write(one.dir.join("after.yaml"), config).unwrap();
+    wait_for("a change without the leader", || {
+        one.kith(&["apply", "-f", "after.yaml"]).0 == 0
     });
-    wait_for("that change on gamma", || {
-        gamma.kith(&["get", "ConfigMap/after"]).0 == 0
-    });
-    let leader = status(&beta);
+    alike(&[&one, &other], "ConfigMap/after");
+    leads_of(&[&one, &other]);
     assert!(
-        leader.contains("leader:    beta") || leader.contains("leader:    gamma"),
-        "{leader}"
-    );
-    assert!(
-        alpha.kith(&["get", "ConfigMap/after"]).0 != 0,
-        "alpha has a change made while it was cut off"
+        leader.kith(&["get", "ConfigMap/after"]).0 != 0,
+        "{name} has a change made while it was cut off"
     );
 
-    // The link is back: alpha has the change, and no longer leads.
-    rig.heal("alpha");
-    wait_for("alpha to catch up", || alpha.kith(&["get", "ConfigMap/after"]).0 == 0);
-    wait_for("alpha to follow", || !status(&alpha).contains("leader:    alpha"));
-    assert!(
-        status(&alpha).contains("voters:    alpha, beta, gamma"),
-        "{}",
-        status(&alpha)
-    );
+    // The link is back: the former leader has the change, and no longer leads.
+    rig.heal(&name);
+    wait_for("the former leader to catch up", || {
+        leader.kith(&["get", "ConfigMap/after"]).0 == 0
+    });
+    wait_for("the former leader to follow", || !status(&leader).contains(&led));
+    let said = status(&leader);
+    assert!(said.contains("voters:    alpha, beta, gamma"), "{said}");
 }
 
 /// A node behind a NAT, with no way in but its API port, joins and takes part in the mesh:
@@ -5497,7 +5608,7 @@ fn rig_nat_node_joins_and_meshes() {
     let test = "rig_nat";
     let mesh = ["--mesh", "51820"];
     let alpha = rig.start(test, "alpha", None, &mesh);
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let beta = rig.start(test, "beta", Some(&alpha), &mesh);
     let gamma = rig.start(test, "gamma", Some(&alpha), &mesh);
     let shook = |node: &Node, other: &str| {
@@ -5515,10 +5626,6 @@ fn rig_nat_node_joins_and_meshes() {
     assert!(rig.pings("gamma", "10.0.1.2"));
 }
 
-fn registration_ready(node: &Node) -> bool {
-    running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkRegistration"}"#))
-}
-
 #[cfg_attr(not(kith_e2e), ignore = "set KITH_E2E=1")]
 #[test]
 fn a_roaming_join_uses_signed_registration_when_the_issuer_follows() {
@@ -5529,62 +5636,55 @@ fn a_roaming_join_uses_signed_registration_when_the_issuer_follows() {
     let rig = Rig::new(&[("alpha", false), ("beta", false), ("gamma", false), ("laptop", true)]);
     let mesh = ["--mesh", "51820"];
     let mut alpha = rig.start(test, "alpha", None, &mesh);
-    wait_for("alpha to serve", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     let beta = rig.start(test, "beta", Some(&alpha), &mesh);
     let gamma = rig.start(test, "gamma", Some(&alpha), &mesh);
     let status = |node: &Node| node.kith(&["node", "status"]).1;
     wait_for("three voting mesh nodes at format nine", || {
         [&alpha, &beta, &gamma].into_iter().all(|node| {
             status(node).contains("voters:    alpha, beta, gamma")
-                && registration_ready(node)
                 && node.kith(&["get", "node", "-o", "json"]).1.matches(r#""mesh""#).count() >= 3
         })
     });
-    let follows = |node: &Node| {
-        let said = status(node);
-        said.contains("leader:    beta") || said.contains("leader:    gamma")
-    };
-    alpha.stop();
-    wait_for("another voter to lead", || follows(&beta) && follows(&gamma));
+    in_format(&[&alpha, &beta, &gamma], 9);
     let public = format!("{}:{RIG_PORT}", rig.addresses("alpha").1);
-    alpha.child = Node::spawn_in(
-        Some("alpha"),
-        &alpha.host,
-        &alpha.dir,
-        "alpha",
-        alpha.port,
-        &["--advertise", &public, "--mesh", "51820"],
-    );
-    wait_for("the issuer to follow", || follows(&alpha));
-    let token = alpha.ok(&["node", "token"]);
-    let laptop = Node::start_in(
-        Some("laptop"),
-        "[::]",
-        RIG_PORT + 1,
-        test,
-        "laptop",
-        &[
-            "--join",
-            &alpha.address(),
-            "--token",
-            token.trim(),
-            "--mesh",
-            "51820",
-            "--roaming",
-        ],
-    );
-    wait_for("the signed registration and store on all four replicas", || {
-        [&alpha, &beta, &gamma, &laptop].into_iter().all(|node| {
-            node.kith(&["get", "node/laptop"]).0 == 0
-                && running_log_entries(node).is_some_and(|text| {
-                    let log: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
-                    log.iter().any(|e| {
-                        e["payload"]["Normal"]["Signed"]["command"]["Register"]["node"]["metadata"]["name"] == "laptop"
+    let again = |alpha: &Node| {
+        let args = ["--advertise", &public, "--mesh", "51820"];
+        Node::spawn_in(Some("alpha"), &alpha.host, &alpha.dir, "alpha", alpha.port, &args)
+    };
+    // (The issuer is a follower from before to after.)
+    while_it_follows(&mut alpha, &[&beta, &gamma], again, |alpha, time| {
+        let name = format!("laptop{time}");
+        let token = alpha.ok(&["node", "token"]);
+        let laptop = Node::start_in(
+            Some("laptop"),
+            "[::]",
+            RIG_PORT + 1,
+            test,
+            &name,
+            &[
+                "--join",
+                &alpha.address(),
+                "--token",
+                token.trim(),
+                "--mesh",
+                "51820",
+                "--roaming",
+            ],
+        );
+        wait_for("the signed registration and store on all four replicas", || {
+            [alpha, &beta, &gamma, &laptop].into_iter().all(|node| {
+                node.kith(&["get", &format!("node/{name}")]).0 == 0
+                    && running_log_entries(node).is_some_and(|text| {
+                        let log: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+                        log.iter().any(|e| {
+                            e["payload"]["Normal"]["Signed"]["command"]["Register"]["node"]["metadata"]["name"]
+                                == name.as_str()
+                        })
                     })
-                })
-        })
+            })
+        });
     });
-    assert!(follows(&alpha), "the issuer must still be a follower");
 }
 
 /// A laptop behind a NAT, with nothing let in to it: it joins as a node that roams, is sent
@@ -5599,13 +5699,12 @@ fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
     let rig = Rig::new(&[("alpha", false), ("laptop", true)]);
     let test = "roaming_nat";
     let alpha = rig.start(test, "alpha", None, &["--mesh", "51820"]);
-    wait_for("alpha to lead", || alpha.kith(&["get", "node"]).0 == 0);
+    lists_itself(&alpha);
     wait_for("alpha to be on the mesh", || {
         alpha.ok(&["get", "node/alpha", "-o", "json"]).contains("\"mesh\"")
     });
-    wait_for("the issuer to mark registration before roaming", || {
-        registration_ready(&alpha)
-    });
+    // (The issuer takes a node that roams from then on.)
+    in_format(&[&alpha], 9);
     let token = alpha.ok(&["node", "token"]);
     // (Not the port the rig lets in to a node behind its NAT: nothing reaches this one.)
     let args = [
@@ -5636,9 +5735,7 @@ fn roaming_laptop_behind_nat_keeps_the_store_when_it_moves() {
     wait_for("a change made after the move to reach the laptop", || {
         laptop.kith(&["get", "configmap/later"]).0 == 0
     });
-    let status = alpha.ok(&["node", "status"]);
-    let line = status.lines().find(|line| line.starts_with("mesh:      laptop at fd"));
-    assert!(line.is_some_and(|line| line.ends_with(", direct")), "{status}");
+    meshed(&alpha, "laptop", |line| line.ends_with(", direct"));
 }
 
 #[test]
@@ -5740,11 +5837,8 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
         let (rc, _, err) = status(node);
         rc == 0 && !err.contains("not current")
     };
-    wait_for("the access history format", || {
-        [&alpha, &beta, &gamma]
-            .iter()
-            .all(|n| running_log_entries(n).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkWitnessed"}"#)))
-    });
+    // (The access history's.)
+    in_format(&[&alpha, &beta, &gamma], 7);
     let cluster = |voters: &[&str]| {
         serde_json::json!([{"apiVersion":"kith.dev/v1","kind":"Cluster",
         "metadata":{"name":"home"}, "spec":{"adminKey":key, "signing":"required", "voters":voters}}])
@@ -5895,7 +5989,7 @@ fn recover_pair(test: &str, listed: Option<&[&str]>, via: Via) {
 #[test]
 fn voters_stay_available_when_only_the_leader_was_lost() {
     require_e2e();
-    let (mut alpha, beta, gamma, id, key) = three_with_admin("online_majority");
+    let (alpha, beta, gamma, id, key) = three_with_admin("online_majority");
     let signing = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
         "spec":{"adminKey":key,"signing":"required","voters":["alpha","beta","gamma"]} }])
     .to_string();
@@ -5903,34 +5997,27 @@ fn voters_stay_available_when_only_the_leader_was_lost() {
     let status = |node: &Node| node.kith(&["node", "status"]);
     wait_for("all three to compare before losing the leader", || {
         [&alpha, &beta, &gamma].iter().all(|n| {
-            let (rc, out, err) = status(n);
-            n.dir.join("state/continuity.json").is_file()
-                && rc == 0
-                && out.contains("leader:    alpha")
-                && !err.contains("not current")
+            let (rc, _, err) = status(n);
+            n.dir.join("state/continuity.json").is_file() && rc == 0 && !err.contains("not current")
         })
     });
-    alpha.child.kill().unwrap();
-    alpha.child.wait().unwrap();
-    wait_for("the surviving pair to elect a leader", || {
-        let b = status(&beta).1;
-        let c = status(&gamma).1;
-        ["leader:    beta", "leader:    gamma"]
-            .iter()
-            .any(|lead| b.contains(lead) && c.contains(lead))
-    });
+    let [mut leader, one, other] = leader_first([alpha, beta, gamma]);
+    leader.child.kill().unwrap();
+    leader.child.wait().unwrap();
+    // (The surviving pair elects another.)
+    leads_of(&[&one, &other]);
     wait_for("both online voters to serve without the former leader", || {
-        [&beta, &gamma].iter().all(|n| {
+        [&one, &other].iter().all(|n| {
             let (rc, _, err) = status(n);
             rc == 0 && !err.contains("not current")
         })
     });
-    for (i, node) in [&beta, &gamma].into_iter().enumerate() {
+    for (i, node) in [&one, &other].into_iter().enumerate() {
         let name = format!("online-{i}");
         let body=serde_json::json!([{"apiVersion":"kith.dev/v1","kind":"ConfigMap","metadata":{"name":name},"spec":{"data":{"tick":"one"}}}]).to_string();
         assert_eq!(as_admin(node, &id, "/v1/apply", 2 + i as u32, &body).0, "200");
         wait_for("both survivors to show the new write", || {
-            [&beta, &gamma]
+            [&one, &other]
                 .iter()
                 .all(|n| n.kith(&["get", &format!("configmap/{name}")]).0 == 0)
         });
@@ -5950,76 +6037,78 @@ fn signed_drain_from_a_laptop_through_a_follower_survives_a_restart() {
 }
 
 fn signed_drain_through_a_follower(test: &str, remote: bool) {
-    let (alpha, beta, mut gamma, id, key) = three_with_admin(test);
-    wait_for("all voters to know the store format", || {
-        [&alpha, &beta, &gamma].iter().all(|node| {
-            running_log_entries(node).is_some_and(|log| log.contains(r#""payload":{"Normal":"MarkDrain"}"#))
-        })
-    });
+    let (alpha, beta, gamma, id, key) = three_with_admin(test);
+    // (The signed drain's.)
+    in_format(&[&alpha, &beta, &gamma], 10);
     let laptop = alpha.dir.join("laptop");
     if remote {
         std::fs::create_dir(&laptop).unwrap();
         alpha.ok(&["identity", "cert", "alice", "--out", "laptop"]);
-        wait_for("the follower to know the laptop identity", || {
-            beta.kith(&["get", "identity/alice", "-o", "json"])
-                .1
-                .contains("publicKey")
-        });
+        alike(&[&alpha, &beta, &gamma], "identity/alice");
     }
+    // Asked of one that follows, and it is the third that is drained and started again.
+    let [leader, mut through, mut third] = leader_first([alpha, beta, gamma]);
+    let drained = third.name();
     let required = serde_json::json!([{ "apiVersion":"kith.dev/v1","kind":"Cluster","metadata":{"name":"home"},
         "spec":{"adminKey":key,"signing":"required"} }])
     .to_string();
-    assert_eq!(as_admin(&alpha, &id, "/v1/apply", 1, &required).0, "200");
-    let follows = || beta.kith(&["node", "status"]).1.contains("leader:    alpha");
-    wait_for("the follower to require signing", || {
-        follows() && beta.kith(&["get", "cluster/home", "-o", "json"]).1.contains("required")
-    });
-    let shows = |node: &Node, drained: bool| {
-        let (rc, out, _) = node.kith(&["get", "node/gamma", "-o", "json"]);
-        rc == 0 && out.contains("kith.dev/drain") == drained
+    assert_eq!(as_admin(&leader, &id, "/v1/apply", 1, &required).0, "200");
+    alike(&[&leader, &through], "cluster/home");
+    let shows = |node: &Node, so: bool| {
+        let (rc, out, _) = node.kith(&["get", &format!("node/{drained}"), "-o", "json"]);
+        rc == 0 && out.contains("kith.dev/drain") == so
     };
-    let observe = |step: &str| {
+    let observe = |through: &Node, step: &str| {
         let mut curl = Command::new("curl");
-        curl.current_dir(&beta.dir).args(["--unix-socket", "kithd.sock"]);
-        let url = format!("http://kithd/v1/drain/gamma?for={step}");
+        curl.current_dir(&through.dir).args(["--unix-socket", "kithd.sock"]);
+        let url = format!("http://kithd/v1/drain/{drained}?for={step}");
         let (code, said) = ask(curl, "GET", &url, &[], None);
         assert_eq!(code, "200");
         let seen: serde_json::Value = serde_json::from_str(&said).unwrap();
         let version = &seen["version"];
         format!(
-            "/v1/drain/gamma?do={step}&revision={}&born={}",
+            "/v1/drain/{drained}?do={step}&revision={}&born={}",
             version["revision"], version["born"]
         )
     };
-    let change = |path: &str, nonce| {
+    // (Each with a nonce of its own: a signature is good once.)
+    let nonce = std::cell::Cell::new(1);
+    let change = |through: &Node, path: &str| {
+        nonce.set(nonce.get() + 1);
         if !remote {
-            return as_admin(&beta, &id, path, nonce, "").0;
+            return as_admin(through, &id, path, nonce.get(), "").0;
         }
         let mut curl = Command::new("curl");
         curl.arg("--cert").arg(laptop.join("alice.crt"));
         curl.arg("--key").arg(laptop.join("alice.key"));
-        let url = format!("https://{}{path}", beta.address());
-        let header = signed_by_admin(&id, "*", "POST", path, b"", nonce);
+        let url = format!("https://{}{path}", through.address());
+        let header = signed_by_admin(&id, "*", "POST", path, b"", nonce.get());
         ask(curl, "POST", &url, &[("x-kith-signed", &header)], None).0
     };
-    let drain = observe("drain");
-    assert_eq!(change(&drain, 2), "200");
-    assert!(follows());
+    let again = |node: &Node| Node::spawn(&node.dir, &node.name(), node.port, &[]);
+    let drain = while_it_follows(&mut through, &[&leader, &third], again, |through, time| {
+        if time > 0 {
+            assert_eq!(change(through, &observe(through, "undrain")), "200");
+        }
+        let drain = observe(through, "drain");
+        assert_eq!(change(through, &drain), "200");
+        drain
+    });
     wait_for("every member to apply the signed drain", || {
-        [&alpha, &beta, &gamma].iter().all(|n| shows(n, true))
+        [&leader, &through, &third].iter().all(|n| shows(n, true))
     });
-    gamma.stop();
-    gamma.child = Node::spawn(&gamma.dir, "gamma", gamma.port, &[]);
-    wait_for("the restarted member to show the drain", || shows(&gamma, true));
-    assert_eq!(change(&drain, 3), "409");
-    let undrain = observe("undrain");
-    assert_eq!(change(&undrain, 4), "200");
+    third.stop();
+    third.child = again(&third);
+    wait_for("the restarted member to show the drain", || shows(&third, true));
+    assert_eq!(change(&through, &drain), "409");
+    let undrain = observe(&through, "undrain");
+    assert_eq!(change(&through, &undrain), "200");
     wait_for("every member to remove the drain", || {
-        [&alpha, &beta, &gamma].iter().all(|n| shows(n, false))
+        [&leader, &through, &third].iter().all(|n| shows(n, false))
     });
-    assert_eq!(change(&drain, 5), "409");
-    assert_eq!(change(&undrain, 6), "409");
-    assert!([&alpha, &beta, &gamma].iter().all(|n| shows(n, false)));
+    assert_eq!(change(&through, &drain), "409");
+    assert_eq!(change(&through, &undrain), "409");
+    assert!([&leader, &through, &third].iter().all(|n| shows(n, false)));
 }
 
 /// The signing key never has to be sent to the voter, nor does the restore

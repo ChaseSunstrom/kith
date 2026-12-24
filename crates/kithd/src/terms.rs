@@ -260,6 +260,47 @@ mod tests {
             self.nodes[n].0.raft.metrics().borrow().current_term
         }
 
+        /// A term for `m` to lead in, some way on: neither `x` nor `y` gets there, or past it, while the test says
+        /// what it has to, for they call no elections until they [`Voters::elect`] again. (They would after a
+        /// second or two with no word of a leader, and one begun since a term was read is at the next. One under way
+        /// may still end.)
+        fn term_for_m(&self) -> u64 {
+            for (shared, _) in &self.nodes {
+                shared.raft.runtime_config().elect(false);
+                shared.raft.runtime_config().heartbeat(false);
+            }
+            self.term(0).max(self.term(1)) + 100
+        }
+
+        /// `z` is sent the store by whichever leads: is it brought up to date, soon? (Asked of the next where one
+        /// that led no longer does.)
+        async fn add_z(&self) -> bool {
+            let (z, address) = &self.z;
+            let id = kith_store::node_id(z.members.me());
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_secs(60) {
+                for (shared, _) in &self.nodes {
+                    let metrics = shared.raft.metrics().borrow().clone();
+                    if metrics.current_leader != Some(metrics.id) {
+                        continue;
+                    }
+                    let added = shared.raft.add_learner(id, BasicNode::new(address), true);
+                    if matches!(tokio::time::timeout(Duration::from_secs(30), added).await, Ok(Ok(_))) {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+
+        fn elect(&self) {
+            for (shared, _) in &self.nodes {
+                shared.raft.runtime_config().elect(true);
+                shared.raft.runtime_config().heartbeat(true);
+            }
+        }
+
         fn id(&self) -> NodeId {
             kith_store::node_id(&self.m.name)
         }
@@ -343,18 +384,9 @@ mod tests {
             assert!(voters.term(0) > term && voters.term(1) > term);
         }
         // One that joined and has no store yet is sent it, at that term.
-        let leads = |n: &&(Arc<Shared>, String)| {
-            let metrics = n.0.raft.metrics().borrow().clone();
-            metrics.current_leader == Some(metrics.id)
-        };
-        let (z, address) = &voters.z;
-        let id = kith_store::node_id(z.members.me());
-        let leader = voters.nodes.iter().find(leads).expect("one that leads");
-        let added = leader.0.raft.add_learner(id, BasicNode::new(address), true);
-        let added = tokio::time::timeout(Duration::from_secs(30), added).await;
-        assert!(matches!(added, Ok(Ok(_))), "a new node is brought up to date");
+        assert!(voters.add_z().await, "a new node is brought up to date");
         // (Added is one that is not far behind: what it lacks is still on its way.)
-        assert!(gets(z, "both").await);
+        assert!(gets(&voters.z.0, "both").await);
     }
 
     /// One voter pushed far ahead of the other, each step no wider than an honest cluster might see: a bound
@@ -364,9 +396,14 @@ mod tests {
     async fn a_voter_far_ahead_of_the_other_is_followed() {
         let voters = voters("term-apart").await;
         for _ in 0..4 {
-            let (code, said) = voters.leads(0, voters.term(0) + (1 << 28)).await;
+            let term = voters.term(0) + (1 << 28);
+            let (code, said) = voters.leads(0, term).await;
             assert_eq!(code, 200, "{said}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // (It says so a moment after it answers, and the next step is from there.)
+            let since = Instant::now();
+            while voters.term(0) < term && since.elapsed() < Duration::from_secs(20) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         assert!(voters.go_on("after").await);
         assert!(voters.term(1) > 1 << 30);
@@ -378,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn a_position_past_its_senders_term_is_refused() {
         let voters = voters("term-position").await;
-        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let (term, id) = (voters.term_for_m(), voters.id());
         let vote = Vote::new_committed(term, id);
         for n in [0, 1] {
             let prev = voters.nodes[n]
@@ -419,15 +456,16 @@ mod tests {
                 assert!(code == 403 && said.contains("of a later term"), "{what}: {code} {said}");
             }
         }
+        voters.elect();
         assert!(voters.go_on("after").await);
     }
 
     /// Two that hold an entry of a much later term than its leader's, not committed, as they could take it before that
-    /// was refused.
+    /// was refused. (They call no elections until they are told to.)
     async fn holding(tag: &str) -> (Voters, LogId<NodeId>) {
         let voters = voters(tag).await;
         let prev = voters.agreed().await;
-        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let (term, id) = (voters.term_for_m(), voters.id());
         let past = LogId::new(CommittedLeaderId::new(1 << 62, id), prev.index + 1);
         for (shared, _) in &voters.nodes {
             let mut told = append(Vote::new_committed(term, id));
@@ -476,8 +514,11 @@ mod tests {
             return;
         }
         let (voters, past) = holding("term-back").await;
+        voters.elect();
         assert!(voters.go_on("after").await);
         let ends = voters.agreed().await;
+        // (Neither calls one while `m` speaks.)
+        voters.term_for_m();
         let (term, id) = ((1 << 62) + 1, voters.id());
         let at = |term: u64, index: u64| LogId::new(CommittedLeaderId::new(term, id), index);
         for (n, (shared, _)) in voters.nodes.iter().enumerate() {
@@ -508,6 +549,7 @@ mod tests {
             assert_eq!((committed(shared).await, applied(shared)), (ends, ends));
             assert_eq!(end(shared).await.index, ends.index + 4);
         }
+        voters.elect();
         assert!(voters.go_on("later").await);
     }
 
@@ -518,7 +560,7 @@ mod tests {
             return;
         }
         let (voters, past) = holding("term-ahead").await;
-        let (term, id) = (voters.term(0).max(voters.term(1)) + 1, voters.id());
+        let (term, id) = (voters.term_for_m(), voters.id());
         for (n, (shared, _)) in voters.nodes.iter().enumerate() {
             let before = committed(shared).await;
             assert!(before.index < past.index);
@@ -539,6 +581,7 @@ mod tests {
             assert!(code == 200 && said.contains("Success"), "{code} {said}");
             assert_eq!((committed(shared).await, end(shared).await), (before, last));
         }
+        voters.elect();
         assert!(voters.go_on("after").await);
     }
 
@@ -551,7 +594,7 @@ mod tests {
         }
         for leads in [0, 1] {
             let (voters, past) = holding(&format!("term-stands-{leads}")).await;
-            let term = voters.term(0).max(voters.term(1)) + 1;
+            let term = voters.term_for_m();
             let id = voters.id();
             let after = LogId::new(CommittedLeaderId::new(term, id), past.index + 1);
             for (n, commit) in [(0, past), (1, after)] {
@@ -573,6 +616,7 @@ mod tests {
                 let (code, said) = voters.leads(n, (1 << 62) + 5).await;
                 assert_eq!(code, 200, "{said}");
             }
+            voters.elect();
             let shared = &voters.nodes[leads].0;
             lead(shared).await;
             assert!(voters.go_on(&format!("led-{leads}")).await);
@@ -589,7 +633,7 @@ mod tests {
             return;
         }
         let (voters, _) = holding("term-held").await;
-        let (term, id) = (voters.term(0).max(voters.term(1)), voters.id());
+        let (term, id) = (voters.term_for_m(), voters.id());
         // Named again it is let through, but for as what is committed: nothing would be after it.
         for n in [0, 1] {
             let last = voters.nodes[n]
@@ -618,12 +662,13 @@ mod tests {
         }
         let past = end(&voters.nodes[0].0).await;
         assert_eq!(past.leader_id.term, 1 << 62);
+        voters.elect();
         assert!(voters.go_on("after").await);
         // What was committed since is of an ordinary term again. The entry is still held, so it may be named: by the
         // next leader too, as it looks for where the other's log ends. And a snapshot that ends with it is held.
         let ends = voters.agreed().await;
         assert!(ends.index > past.index && ends < past, "{ends:?}");
-        let vote = Vote::new_committed(voters.term(0).max(voters.term(1)) + 1, id);
+        let vote = Vote::new_committed(voters.term_for_m(), id);
         for (n, (shared, _)) in voters.nodes.iter().enumerate() {
             let mut beat = append(vote);
             (beat.prev_log_id, beat.leader_commit) = (Some(past), Some(ends));
@@ -639,6 +684,7 @@ mod tests {
                 "it does not go back"
             );
         }
+        voters.elect();
         for (n, (shared, _)) in voters.nodes.iter().enumerate() {
             lead(shared).await;
             assert!(voters.go_on(&format!("led-{n}")).await);
@@ -785,9 +831,10 @@ mod tests {
     async fn told_apart(tag: &str, committed: bool) {
         let voters = voters(tag).await;
         let prev = voters.agreed().await;
-        let term = voters.term(0).max(voters.term(1)) + 1;
+        let term = voters.term_for_m();
         let ys = voters.gives(1, term, prev, 3, true).await;
         let xs = voters.gives(0, term + 1, prev, 1, committed).await;
+        voters.elect();
         let xs_applied = if committed { xs } else { prev };
         assert!(
             !write_within(&voters.nodes, "after", Duration::from_secs(15)).await,
@@ -828,36 +875,23 @@ mod tests {
     async fn a_voter_that_is_only_behind_is_brought_up() {
         let voters = voters("append-lag").await;
         let prev = voters.agreed().await;
-        let term = voters.term(0).max(voters.term(1)) + 1;
+        let term = voters.term_for_m();
         voters.gives(1, term, prev, 3, true).await;
+        voters.elect();
         assert!(voters.go_on("lag").await);
         let ahead = voters.agreed().await;
-        // `z` has nothing: it gets the store as a snapshot, once the leader has purged what came before.
-        let leads = |n: &&(Arc<Shared>, String)| {
-            let m = n.0.raft.metrics().borrow().clone();
-            m.current_leader == Some(m.id)
-        };
-        let leader = &voters.nodes.iter().find(leads).expect("one that leads").0;
-        leader.raft.trigger().snapshot().await.unwrap();
-        let long = Some(Duration::from_secs(20));
-        leader
-            .raft
-            .wait(long)
-            .metrics(|m| m.snapshot >= Some(ahead), "a snapshot")
-            .await
-            .unwrap();
-        leader.raft.trigger().purge_log(ahead.index).await.unwrap();
-        leader
-            .raft
-            .wait(long)
-            .metrics(|m| m.purged >= Some(ahead), "purged")
-            .await
-            .unwrap();
-        let (z, address) = &voters.z;
-        let id = kith_store::node_id(z.members.me());
-        let added = leader.raft.add_learner(id, BasicNode::new(address), true);
-        let added = tokio::time::timeout(Duration::from_secs(30), added).await;
-        assert!(matches!(added, Ok(Ok(_))), "a snapshot is taken");
+        // `z` has nothing: it gets the store as a snapshot, once the leader has purged what came before. (Both do:
+        // the other may lead by then.)
+        for (shared, _) in &voters.nodes {
+            shared.raft.trigger().snapshot().await.unwrap();
+            let long = Some(Duration::from_secs(20));
+            let wait = shared.raft.wait(long);
+            wait.metrics(|m| m.snapshot >= Some(ahead), "a snapshot").await.unwrap();
+            shared.raft.trigger().purge_log(ahead.index).await.unwrap();
+            wait.metrics(|m| m.purged >= Some(ahead), "purged").await.unwrap();
+        }
+        let z = &voters.z.0;
+        assert!(voters.add_z().await, "a snapshot is taken");
         // And what comes after it is taken, where its log begins with the purged end.
         assert!(voters.go_on("later").await);
         assert!(gets(z, "later").await, "z follows");
@@ -874,7 +908,7 @@ mod tests {
     async fn a_replaced_leaders_late_message_is_told_of_the_higher_vote() {
         let voters = voters("append-late").await;
         let prev = voters.agreed().await;
-        let old = voters.term(0).max(voters.term(1)) + 1;
+        let old = voters.term_for_m();
         let new = voters.gives(1, old + 5, prev, 2, true).await;
         let unfinished = LogId::new(CommittedLeaderId::new(old, voters.id()), new.index);
         for (prev, commit) in [(unfinished, Some(prev)), (new, Some(new))] {
@@ -884,6 +918,7 @@ mod tests {
             assert!(code == 200 && said.contains("HigherVote"), "{code} {said}");
         }
         assert_eq!(end(&voters.nodes[1].0).await, new);
+        voters.elect();
         assert!(voters.go_on("after").await);
     }
 
@@ -911,7 +946,7 @@ mod tests {
         let voters = voters("append-order").await;
         let y = &voters.nodes[1].0;
         let start = voters.agreed().await;
-        let term = voters.term(0).max(voters.term(1)) + 1;
+        let term = voters.term_for_m();
         let first = voters.gives(1, term, start, 3, true).await;
         let old = whole(y, Vote::new_committed(term + 3, voters.id())).await;
         assert_eq!(old.meta.last_log_id, Some(first));
@@ -961,6 +996,7 @@ mod tests {
         assert!(code == 200 && said.contains("Ok"), "{code} {said}");
         assert_eq!(applied(y), last, "an old snapshot is not gone back to");
         assert_eq!(end(y).await, last);
+        voters.elect();
         assert!(voters.go_on("after").await);
     }
 
@@ -972,7 +1008,7 @@ mod tests {
             let voters = voters(&format!("append-turn-{what}")).await;
             let (x, y) = (&voters.nodes[0].0, &voters.nodes[1].0);
             let start = voters.agreed().await;
-            let term = voters.term(0).max(voters.term(1)) + 1;
+            let term = voters.term_for_m();
             let theirs = voters.gives(0, term + 1, start, 1, true).await;
             let vote = Vote::new_committed(term + 1, voters.id());
             let rpc = if what == "append" {

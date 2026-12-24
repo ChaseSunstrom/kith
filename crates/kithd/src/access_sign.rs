@@ -1842,8 +1842,9 @@ mod tests {
     }
 
     /// An honest body of the same declared size, arriving at the minimum rate or above it, is read
-    /// whole: its deadline is not the trickler's.
-    #[tokio::test]
+    /// whole: its deadline is not the trickler's. (By a clock that stands still while anything runs: a busy machine
+    /// does not make the body slower than it says.)
+    #[tokio::test(start_paused = true)]
     async fn a_slow_body_at_the_minimum_rate_is_read_whole() {
         let rooms = Rooms {
             all: Arc::new(tokio::sync::Semaphore::new(ROOM)),
@@ -4063,10 +4064,15 @@ mod tests {
         assert_eq!(said().await["bareRefused"], true);
     }
 
+    /// Held by a test that fills the room all Identities share, or counts what is left of it: it is the whole
+    /// process's, and the tests run beside each other.
+    static ROOM_OF_ALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// An Identity that stalls as many bodies as it may holds its own share alone: another Identity's
     /// signed request is read, and a node's, and the admin's socket's.
     #[tokio::test]
     async fn an_identity_that_stalls_holds_no_room_of_anyone_else() {
+        let _alone = ROOM_OF_ALL.lock().await;
         let stalls = tokio::spawn(async {
             let rooms = Rooms::identity("room-staller", Some("16777216"));
             let each = || read(stalled("100663296"), &rooms);
@@ -4096,6 +4102,7 @@ mod tests {
     /// answered at once, and so is a pod's. While large bodies fill their room, a small change is read.
     #[tokio::test]
     async fn a_header_that_cannot_hold_is_refused_before_its_body_is_waited_for() {
+        let _alone = ROOM_OF_ALL.lock().await;
         let dir = crate::scratch::Scratch::new("kithd-header-first");
         let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300));
         let shared = shared.await.unwrap();

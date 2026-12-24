@@ -2566,8 +2566,14 @@ mod tests {
         );
 
         first.send_to(&[0, 4, 0, 1], from).await.unwrap();
-        let heard = tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut packet)).await;
-        heard.expect("the first transfer ended").unwrap();
+        // (Block 1 is sent again after a second without an answer: such a one is not the next block.)
+        loop {
+            let heard = tokio::time::timeout(Duration::from_secs(5), first.recv_from(&mut packet)).await;
+            heard.expect("the first transfer ended").unwrap();
+            if packet[..4] != [0, 3, 0, 1] {
+                break;
+            }
+        }
         assert_eq!(packet[..4], [0, 3, 0, 2]);
         serving.abort();
         for task in off() {

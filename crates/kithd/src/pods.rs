@@ -2465,20 +2465,29 @@ mod tests {
         (at, tokio::spawn(datagrams(at, node, to_pod, admit, changed)))
     }
 
-    /// Whether `sender`'s datagrams to `at` are answered, asked again for up to two seconds.
+    /// Whether `sender`'s datagrams to `at` are answered, asked again for up to two seconds. (Those of this call:
+    /// what comes late of one before is no answer to it.)
     async fn answered(sender: &tokio::net::UdpSocket, at: std::net::SocketAddr) -> bool {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hello = format!("hello {call}");
         let mut buffer = [0; 64];
         let asking = async {
             loop {
-                sender.send_to(b"hello", at).await.unwrap();
+                sender.send_to(hello.as_bytes(), at).await.unwrap();
                 let wait = std::time::Duration::from_millis(200);
-                if let Ok(Ok(length)) = tokio::time::timeout(wait, sender.recv(&mut buffer)).await {
-                    return length;
+                let answer = async {
+                    while sender.recv(&mut buffer).await.unwrap_or_default() != hello.len()
+                        || !buffer.starts_with(hello.as_bytes())
+                    {}
+                };
+                if tokio::time::timeout(wait, answer).await.is_ok() {
+                    return;
                 }
             }
         };
-        let length = tokio::time::timeout(std::time::Duration::from_secs(2), asking).await;
-        length.is_ok_and(|length| &buffer[..length] == b"hello")
+        let asking = tokio::time::timeout(std::time::Duration::from_secs(2), asking);
+        asking.await.is_ok()
     }
 
     /// With the table of senders full, a new one is answered: the one heard from longest ago
@@ -2493,6 +2502,27 @@ mod tests {
             senders.push(sender);
         }
         relay.abort();
+    }
+
+    /// The policies change, and the relay has heard it: what is sent next is judged by the new ones. (What arrives in
+    /// the same moment as the word of a change may still be judged by the old. The relay is a task of this very
+    /// thread: it runs before what gave way to it goes on.)
+    async fn change(changes: &watch::Sender<u64>) {
+        changes.send_modify(|policies| *policies += 1);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Is `asked` `times`, soon?
+    async fn comes_to(asked: &std::sync::atomic::AtomicUsize, times: usize) -> bool {
+        for _ in 0..200 {
+            if asked.load(std::sync::atomic::Ordering::SeqCst) >= times {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        asked.load(std::sync::atomic::Ordering::SeqCst) == times
     }
 
     /// A refused sender, or a refused peer of TCP, is not asked of the policies again until they
@@ -2515,15 +2545,10 @@ mod tests {
             sender.send_to(b"hello", at).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert_eq!(
-            asked.load(Ordering::SeqCst),
-            1,
-            "the sender is asked of the policies once"
-        );
-        changes.send_modify(|policies| *policies += 1);
+        assert!(comes_to(&asked, 1).await, "the sender is asked of the policies once");
+        change(&changes).await;
         sender.send_to(b"hello", at).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again once the policies changed");
+        assert!(comes_to(&asked, 2).await, "asked again once the policies changed");
         relay.abort();
 
         let asked = Arc::new(AtomicUsize::new(0));
@@ -2545,7 +2570,7 @@ mod tests {
             1,
             "the peer is asked of the policies once"
         );
-        changes.send_modify(|policies| *policies += 1);
+        change(&changes).await;
         let mut stream = connected(at).await;
         assert!(ended(&mut stream).await);
         assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again once the policies changed");
@@ -2571,7 +2596,7 @@ mod tests {
         changes.send_modify(|policies| *policies += 1);
         assert!(answered(&sender, at).await, "admitted once the policies let it in");
         allowed.store(false, Ordering::SeqCst);
-        changes.send_modify(|policies| *policies += 1);
+        change(&changes).await;
         assert!(
             !answered(&sender, at).await,
             "a live sender the policies no longer admit is answered by nothing"

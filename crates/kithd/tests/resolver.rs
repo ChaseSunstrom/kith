@@ -66,7 +66,7 @@ fn resolver_gives_this_machine_the_kith_names_through_systemd_resolved_and_takes
     }
 
     let built = Command::new(env!("CARGO"))
-        .args(["build", "--quiet", "-p", "kith-cli"])
+        .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
         .status()
         .unwrap();
     assert!(built.success());

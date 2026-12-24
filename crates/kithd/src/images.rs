@@ -1492,8 +1492,9 @@ mod tests {
         let app = axum::Router::new().fallback(axum::routing::get(|| async { "inside" }));
         let (door, _stop) = bounded(app, 2, idle).await;
         use tokio::io::AsyncReadExt;
-        let mut silent = shaken(door.local.port, (door.local.certificate)().unwrap()).await;
+        // (From before the handshake: the registry counts from its end, which it can see before this side does.)
         let began = std::time::Instant::now();
+        let mut silent = shaken(door.local.port, (door.local.certificate)().unwrap()).await;
         let mut byte = [0u8; 1];
         let said = tokio::time::timeout(Duration::from_secs(10), silent.read(&mut byte)).await;
         assert!(

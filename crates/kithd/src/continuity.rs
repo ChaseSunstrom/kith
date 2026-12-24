@@ -764,7 +764,15 @@ mod tests {
         );
         let serving = tokio::spawn(async move { drop(axum::serve(listener, app).await) });
         let shared = shared_with("slow-body", b, &[]).await;
-        let result = pin.ask(&shared, 7, b"onetwo").await;
+        // (Its headers have less than a second, the handshake with them: a machine too busy for that once is asked
+        // again. A body that is given no longer than they are fails each time.)
+        let mut result = pin.ask(&shared, 7, b"onetwo").await;
+        for _ in 0..4 {
+            if result.is_ok() {
+                break;
+            }
+            result = pin.ask(&shared, 7, b"onetwo").await;
+        }
         serving.abort();
         shared.raft.shutdown().await.unwrap();
         assert_eq!(result, Ok(()));

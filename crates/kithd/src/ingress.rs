@@ -2786,7 +2786,7 @@ spec: { selector: { app: web }, ports: [{ port: 80 }] }
         assert_eq!(served(&store).as_deref(), Some("Service/default/a"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_idle_connection_is_cut_and_one_that_moves_bytes_is_not() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ours, mut theirs) = tokio::io::duplex(64);
@@ -5211,6 +5211,11 @@ spec: {{ selector: {{ app: web }}, ports: [{{ port: 80 }}], expose: {{ host: {ho
         BATCHES.with(|n| n.set(0));
         let (stop, stopping) = watch::channel(false);
         let looping = tokio::spawn(run(shared.clone(), Some(refuser.base.clone()), None, stopping));
+        let asked = refuser.hits.clone();
+        settles("the refused host is asked", || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        })
+        .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         let batches = BATCHES.with(|n| n.get());
         stop.send(true).unwrap();

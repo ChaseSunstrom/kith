@@ -140,11 +140,19 @@ pub async fn three_with(tag: &str, ends: Option<u64>, issuer: bool) -> Vec<Repli
     let here = BTreeMap::from([(me, members[&me].clone())]);
     let here = kith_store::openraft::ChangeMembers::SetNodes(here);
     first.change_membership(here, false).await.unwrap();
+    // (Nobody else calls an election before all three vote: it would take the lead from the one that takes them in.)
+    let elect = |so: bool| {
+        for replica in &replicas[1..] {
+            replica.shared.raft.runtime_config().elect(so);
+        }
+    };
+    elect(false);
     for (id, node) in members.iter().filter(|(id, _)| **id != me) {
         first.add_learner(*id, node.clone(), true).await.unwrap();
     }
     let voters: std::collections::BTreeSet<_> = members.keys().copied().collect();
     first.change_membership(voters, false).await.unwrap();
+    elect(true);
     replicas
 }
 
