@@ -1005,7 +1005,7 @@ fn outside(address: std::net::IpAddr, mesh: Option<std::net::Ipv6Addr>) -> bool 
 }
 
 /// Seconds since 1970 as S3 wants a time: `20130524T000000Z`.
-fn stamp(at: u64) -> String {
+pub(crate) fn stamp(at: u64) -> String {
     let (days, rest) = ((at / 86400) as i64, at % 86400);
     // (Days to a date, after Howard Hinnant's `civil_from_days`.)
     let z = days + 719_468;

@@ -36,6 +36,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod kept;
 pub mod lan;
 
 /// The name every node certificate is valid for.

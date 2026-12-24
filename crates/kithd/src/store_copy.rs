@@ -20,6 +20,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub mod ca;
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn checksum(bytes: &[u8]) -> String {
@@ -263,13 +265,21 @@ pub async fn export(
     deliver(bytes, &digest, permit)
 }
 
-fn inspect(backup: &Path, key: &Path, trusted: &str) -> Result<String> {
+/// What the file `backup` holds, once its digest and the key hold.
+fn opened(backup: &Path, key: &Path, trusted: &str) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Vec::new();
     fs::File::open(backup)
         .and_then(|f| f.take(kith_api::STORE_COPY_LIMIT as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|_| "cannot read store backup")?;
-    let clear = open(key, &bytes, trusted)?;
+        .map_err(|_| "cannot read the backup")?;
+    open(key, &bytes, trusted)
+}
+
+fn inspect(backup: &Path, key: &Path, trusted: &str) -> Result<String> {
+    let clear = opened(backup, key, trusted)?;
     let bad = "invalid store backup";
+    if clear.starts_with(ca::KIND.as_bytes()) {
+        return Err("this is a copy of a cluster's CA, not of a store: kithd verify-ca reads it");
+    }
     let mut fields = clear.splitn(4, |b| *b == b'\n');
     if fields.next() != Some(b"kith store 1".as_slice()) {
         return Err(bad);
@@ -304,8 +314,11 @@ pub fn offline(args: &[String]) -> Option<std::process::ExitCode> {
         [_, cmd, file, k, key, d, digest] if cmd == "verify-store" && k == "--key" && d == "--sha256" => {
             inspect(file.as_ref(), key.as_ref(), digest)
         }
-        [_, cmd, ..] if matches!(cmd.as_str(), "store-key" | "verify-store") => {
-            Err("usage: kithd store-key FILE | kithd verify-store COPY --key FILE --sha256 DIGEST")
+        [_, cmd, file, k, key, d, digest] if cmd == "verify-ca" && k == "--key" && d == "--sha256" => {
+            ca::Copy::open(file.as_ref(), key.as_ref(), digest).map(|copy| copy.to_string())
+        }
+        [_, cmd, ..] if matches!(cmd.as_str(), "store-key" | "verify-store" | "verify-ca") => {
+            Err("usage: kithd store-key FILE | kithd verify-store|verify-ca COPY --key FILE --sha256 DIGEST")
         }
         _ => return None,
     };
