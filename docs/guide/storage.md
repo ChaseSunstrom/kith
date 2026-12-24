@@ -323,18 +323,28 @@ kith blob get NAME -o backup.tar  # from any node, whichever nodes hold them
   does not hash to its name is thrown away; a holder not heard from for a minute is replaced.
 - Reading needs `get` on `Blob` in its namespace, putting needs `apply`; a Blob cannot be made
   with `kith apply`, so knowing a name lets no other namespace read it.
-- Set `spec.blobs` on a Namespace to limit new uploads. For example, `blobs: 10Gi`
-  allows 10 GiB of distinct content in that namespace. Leave it unset for no limit.
-  Use a positive whole number of bytes. Each Blob counts once, regardless of how
-  many nodes have a copy. Repeating a put of the same content costs no extra space.
-  Another namespace has its own count.
-- The quota counts the sizes of the namespace’s Blob resources. Deleting one
-  releases its allowance immediately. Removing the underlying file can take longer.
-  Lowering the limit keeps existing content. Backups and image builds can still
-  produce Blobs, whose sizes count toward subsequent uploads.
-- The store checks the limit again when it records the upload. If two writers
-  compete for the last space, one may finish sending before receiving a quota error.
-  Leave room on disk for temporary files, other namespaces and replicas.
+
+#### Limit uploads in a namespace
+
+Set `spec.blobs` on the Namespace to a positive whole number of bytes.
+For example, `blobs: 10Gi` allows 10 GiB of distinct content. Omit the
+field to leave the namespace without a quota.
+
+- **What counts.** Kith adds up the sizes of the namespace’s Blob resources.
+  Each Blob counts once, even if you upload it again or several nodes hold
+  a copy. Each namespace has its own quota.
+- **Changing the limit.** Lowering it keeps existing content. Backups and
+  image builds can still create Blobs. Their sizes count toward the next upload.
+- **Deleting a Blob.** Its quota becomes available immediately. Removing the
+  file from disk can take longer.
+- **Simultaneous uploads.** The store checks the quota again when it records
+  an upload. If two writers compete for the last space, one can get a quota
+  error after sending all the bytes.
+
+Leave room on disk for temporary files, other namespaces and replicas.
+
+#### Uploads, downloads and copies
+
 - The CLI streams uploads and downloads. When the cluster requires the admin’s signature,
   a local upload must fit in memory so the CLI can sign it before sending. The limit for that
   upload is 64 MiB. Larger uploads stop before any blob bytes are sent.
