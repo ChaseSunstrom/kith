@@ -212,14 +212,11 @@ pub async fn export(
         signer,
         digest: digest.clone(),
     };
-    if let Err(e) = shared.submit_as(record, Some(&Caller::Admin)).await {
-        let status = match e {
-            Error::Io(_) => StatusCode::SERVICE_UNAVAILABLE,
-            _ => StatusCode::FORBIDDEN,
-        };
+    let answer = shared.submit_as(record.clone(), Some(&Caller::Admin)).await;
+    if let Err((status, why)) = recorded(&shared, &record, answer.map(drop), crate::raft::PATIENCE).await {
         return refusal(
             status,
-            format!("no copy was given, as its record is not known to be in the log: {e}"),
+            format!("no copy was given, as its record is not known to be in the log: {why}"),
         );
     }
     if !audit.record_checked(&caller, "ca-backup", vec![name, print, digest.clone()], Ok(())) {
@@ -227,6 +224,47 @@ pub async fn export(
         return (StatusCode::INTERNAL_SERVER_ERROR, why).into_response();
     }
     deliver(bytes, &digest, permit)
+}
+
+/// Is `record` in this node's own store? The leader's `answer` that it is in the log is that node's word, and one
+/// that was taken can say so of an entry it never wrote, or wrote with another digest. So this node waits, `most`
+/// at the longest, until it has applied the entry itself, as asked for: the digest is of this file alone.
+async fn recorded(
+    shared: &Shared,
+    record: &Command,
+    answer: std::result::Result<(), Error>,
+    most: std::time::Duration,
+) -> std::result::Result<(), (StatusCode, String)> {
+    answer.map_err(|e| match e {
+        Error::Io(_) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        _ => (StatusCode::FORBIDDEN, e.to_string()),
+    })?;
+    let here = || {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        state.store.ca_copies().iter().rev().any(|copy| {
+            matches!(record, Command::CaCopy { node, recipient, signer, digest }
+                if *node == copy.node && *recipient == copy.recipient && *signer == copy.signer && *digest == copy.digest)
+        })
+    };
+    let mut generation = shared.generation.subscribe();
+    let applied = async {
+        loop {
+            generation.borrow_and_update();
+            if here() {
+                return true;
+            }
+            if generation.changed().await.is_err() {
+                return false;
+            }
+        }
+    };
+    match tokio::time::timeout(most, applied).await {
+        Ok(true) => Ok(()),
+        _ => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the leader says that it is, and this node has not seen it there".into(),
+        )),
+    }
 }
 
 /// What a node says of a record, on its console.
@@ -238,11 +276,11 @@ fn said(copy: &CaCopy) -> String {
     )
 }
 
-/// Says each record of the store once, on this node's console and in its audit log: `told`, a file, has how
-/// many were. So every control node has a trace of it, whichever gave the copy.
+/// Says each record of the store once, on this node's console and in its audit log: `told`, a file, says which
+/// it said. So every control node has a trace of it, whichever gave the copy.
 pub async fn tend(shared: Arc<Shared>, told: PathBuf, mut stopping: tokio::sync::watch::Receiver<bool>) {
     let mut generation = shared.generation.subscribe();
-    let mut known = 0;
+    let mut known = None;
     loop {
         generation.borrow_and_update();
         tell(&shared, &told, &mut known, &mut |line| eprintln!("kithd: {line}"));
@@ -253,23 +291,38 @@ pub async fn tend(shared: Arc<Shared>, told: PathBuf, mut stopping: tokio::sync:
     }
 }
 
-/// `known`: how many this run has said, or found said (asked at every change of the store, so no file is read
-/// for it).
-fn tell(shared: &Shared, told: &Path, known: &mut usize, say: &mut dyn FnMut(String)) {
+/// Which records these are: how many, and the SHA-256 of them all.
+fn print_of(copies: &[CaCopy]) -> String {
+    let all = serde_json::to_vec(copies).expect("a record is plain JSON");
+    format!("{} {}", copies.len(), checksum(&all))
+}
+
+/// `known`: how many records there were when this was last asked, and the last of them (it is asked at every
+/// change of the store, so no file is read for one that changed none).
+fn tell(shared: &Shared, told: &Path, known: &mut Option<(usize, Option<CaCopy>)>, say: &mut dyn FnMut(String)) {
     let copies = {
         let state = shared.store.lock().expect("a handler panicked holding the store");
-        match state.store.ca_copies() {
-            copies if copies.len() == *known => return,
-            copies => copies.to_vec(),
+        let copies = state.store.ca_copies();
+        if known
+            .as_ref()
+            .is_some_and(|(count, last)| *count == copies.len() && last.as_ref() == copies.last())
+        {
+            return;
         }
+        copies.to_vec()
     };
-    let before = fs::read_to_string(told).ok();
-    let before: usize = before.and_then(|text| text.trim().parse().ok()).unwrap_or(0);
-    *known = copies.len();
-    let Some(new) = copies.get(before..).filter(|new| !new.is_empty()) else {
+    *known = Some((copies.len(), copies.last().cloned()));
+    let text = fs::read_to_string(told).ok();
+    if copies.is_empty() && text.is_none() {
         return;
-    };
-    for copy in new {
+    }
+    // Only those that the file names in full are passed over: a count alone, of a file from before the store was
+    // put back or another's, would keep quiet about a copy nobody was told of.
+    let said_before = text.and_then(|text| {
+        let count = text.split(' ').next()?.parse::<usize>().ok()?;
+        (print_of(copies.get(..count)?) == text.trim()).then_some(count)
+    });
+    for copy in &copies[said_before.unwrap_or(0)..] {
         say(said(copy));
         let what = vec![
             format!("Node/{}", copy.node),
@@ -279,7 +332,9 @@ fn tell(shared: &Shared, told: &Path, known: &mut usize, say: &mut dyn FnMut(Str
         ];
         shared.audit.record(&Caller::Admin, "ca-copy", what, Ok(()));
     }
-    if let Err(e) = crate::pki::write_whole(told, copies.len().to_string().as_bytes()) {
+    if said_before != Some(copies.len())
+        && let Err(e) = crate::pki::write_whole(told, print_of(&copies).as_bytes())
+    {
         say(format!(
             "{}: {e}: the copies of the CA's key are said again at the next start",
             told.display()
@@ -442,32 +497,36 @@ mod tests {
         );
     }
 
+    async fn node(dir: &Path) -> Arc<Shared> {
+        crate::replica(None, dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap()
+    }
+
+    fn record(n: u8) -> CaCopy {
+        CaCopy {
+            at: 7,
+            entry: 9,
+            node: "elm".into(),
+            recipient: format!("{n:016x}"),
+            signer: "ab".repeat(32),
+            digest: format!("{n:064x}"),
+        }
+    }
+
     /// Each record is said once by a node, and once more by none of its later starts.
     #[tokio::test]
     async fn a_node_says_each_record_once() {
         let dir = crate::scratch::Scratch::new("kithd-ca-told");
-        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
-            .await
-            .unwrap();
+        let shared = node(&dir).await;
         let told = dir.join("told");
-        let copied = |n: u8| {
-            let mut state = shared.store.lock().unwrap();
-            let copy = CaCopy {
-                at: 7,
-                entry: 9,
-                node: "elm".into(),
-                recipient: format!("{n:016x}"),
-                signer: "ab".repeat(32),
-                digest: format!("{n:064x}"),
-            };
-            state.store.ca_copied(copy).unwrap();
-        };
-        let run = |known: &mut usize| {
+        let copied = |n| shared.store.lock().unwrap().store.ca_copied(record(n)).unwrap();
+        let run = |known: &mut Option<_>| {
             let mut lines = Vec::new();
             tell(&shared, &told, known, &mut |line| lines.push(line));
             lines
         };
-        let mut known = 0;
+        let mut known = None;
         assert!(run(&mut known).is_empty() && !told.exists());
         copied(1);
         let lines = run(&mut known);
@@ -478,14 +537,105 @@ mod tests {
         assert!(run(&mut known).is_empty());
         copied(2);
         // (A start: what was said before it is in the file.)
-        let lines = run(&mut 0);
+        let lines = run(&mut None);
         assert!(
             lines.len() == 1 && lines[0].contains(&format!("{:016x}", 2)),
             "{lines:?}"
         );
-        assert!(run(&mut 0).is_empty());
+        assert!(run(&mut None).is_empty());
         let audit = shared.audit.tail(10).unwrap();
         let ours = audit.iter().filter(|entry| entry["verb"] == "ca-copy");
         assert_eq!(ours.count(), 2);
+    }
+
+    /// A file of another book, or one that cannot be read, keeps quiet about nothing.
+    #[tokio::test]
+    async fn a_stale_note_of_what_was_said_hides_no_record() {
+        let dir = crate::scratch::Scratch::new("kithd-ca-stale");
+        let shared = node(&dir).await;
+        let told = dir.join("told");
+        let run = || {
+            let mut lines = Vec::new();
+            tell(&shared, &told, &mut None, &mut |line| lines.push(line));
+            lines.len()
+        };
+        let another = [record(8), record(9)];
+        // The store was put back to a time before the copies it speaks of: it is not kept for the next ones.
+        fs::write(&told, print_of(&another)).unwrap();
+        assert_eq!(run(), 0);
+        assert_eq!(fs::read_to_string(&told).unwrap(), print_of(&[]));
+        for n in [1, 2] {
+            shared.store.lock().unwrap().store.ca_copied(record(n)).unwrap();
+        }
+        for stale in [
+            print_of(&another),
+            print_of(&another[..1]),
+            "2".into(),
+            "1\n".into(),
+            format!("2 {}", "0".repeat(64)),
+            format!("7 {}", "0".repeat(64)),
+            String::new(),
+            "none".into(),
+        ] {
+            fs::write(&told, &stale).unwrap();
+            assert_eq!((run(), run()), (2, 0), "{stale:?}");
+        }
+        fs::write(&told, [0xff_u8, 0xfe]).unwrap();
+        assert_eq!((run(), run()), (2, 0));
+        fs::write(&told, print_of(&[record(1)])).unwrap();
+        assert_eq!(run(), 1);
+    }
+
+    /// The leader's Ok is not enough: the entry has to be in this node's own store, and be the one asked for.
+    #[tokio::test]
+    async fn a_copy_waits_for_its_record_in_this_nodes_own_store() {
+        let dir = crate::scratch::Scratch::new("kithd-ca-recorded");
+        let shared = node(&dir).await;
+        let CaCopy {
+            node,
+            recipient,
+            signer,
+            digest,
+            ..
+        } = record(1);
+        let asked = Command::CaCopy {
+            node,
+            recipient,
+            signer,
+            digest,
+        };
+        let soon = std::time::Duration::from_millis(200);
+        let ok = || recorded(&shared, &asked, Ok(()), soon);
+        let (status, why) = ok().await.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(why.contains("this node has not seen it"), "{why}");
+        // One that the leader wrote otherwise is another copy's.
+        type Change = fn(&mut CaCopy);
+        let changes: [Change; 4] = [
+            |copy| copy.node = "oak".into(),
+            |copy| copy.recipient = "0".repeat(16),
+            |copy| copy.signer = "cd".repeat(32),
+            |copy| copy.digest = "0".repeat(64),
+        ];
+        for change in changes {
+            let mut other = record(1);
+            change(&mut other);
+            shared.store.lock().unwrap().store.ca_copied(other).unwrap();
+            assert!(ok().await.is_err());
+        }
+        // It comes while this node waits.
+        let long = std::time::Duration::from_secs(20);
+        let comes = async {
+            tokio::time::sleep(soon).await;
+            shared.store.lock().unwrap().store.ca_copied(record(1)).unwrap();
+            shared.generation.send_modify(|at| *at += 1);
+        };
+        let (seen, ()) = tokio::join!(recorded(&shared, &asked, Ok(()), long), comes);
+        seen.unwrap();
+        // And a refusal is one, whatever the store has.
+        let no = recorded(&shared, &asked, Err(Error::Invalid("refused".into())), long).await;
+        assert_eq!(no.unwrap_err().0, StatusCode::FORBIDDEN);
+        let no = recorded(&shared, &asked, Err(Error::Io("no leader".into())), long).await;
+        assert_eq!(no.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
     }
 }

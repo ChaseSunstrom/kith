@@ -6201,22 +6201,6 @@ fn verify_ca(dir: &Path, name: &str, key: &str, digest: &str) -> (bool, String) 
     (out.status.success(), said)
 }
 
-/// Every file under `dir` but those of `but` that has `secret` in it.
-fn files_with(dir: &Path, secret: &[u8], but: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
-        let (path, kind) = (entry.path(), entry.file_type().unwrap());
-        if kind.is_dir() && path != but {
-            found.extend(files_with(&path, secret, but));
-        } else if kind.is_file()
-            && std::fs::read(&path).is_ok_and(|bytes| bytes.windows(secret.len()).any(|part| part == secret))
-        {
-            found.push(path);
-        }
-    }
-    found
-}
-
 /// The copy of the CA is given by the node that holds it alone, which need not lead, on the admin's signature
 /// alone, and every node keeps a record that outlives the Cluster.
 #[test]
@@ -6369,10 +6353,9 @@ fn a_ca_copy_is_given_by_its_holder_alone_and_recorded_on_every_node() {
     // The key is on alpha's disk where it always was, and nowhere else: no log, audit, store or answer has it.
     let pki = alpha.dir.join("state/pki");
     let pem = std::fs::read_to_string(pki.join("ca.key")).unwrap();
-    let secret = pem.lines().nth(1).unwrap().as_bytes();
-    assert_eq!(files_with(&pki, secret, Path::new("")), [pki.join("ca.key")]);
+    let secret = pem.lines().nth(1).unwrap();
     let test = alpha.dir.parent().unwrap();
-    assert_eq!(files_with(test, secret, &pki), Vec::<PathBuf>::new());
+    assert_eq!(files_with(test, secret), [pki.join("ca.key")]);
 }
 
 /// The admin's signature is not enough where the node's own policy, which no API reaches, has `ca-copy` off.
