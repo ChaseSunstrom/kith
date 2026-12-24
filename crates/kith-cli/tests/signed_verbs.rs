@@ -110,6 +110,7 @@ const VERBS: &[(&str, Does)] = &[
         AtSocket(&["bob", "--out", "DIR"], "on the node that holds the CA"),
     ),
     ("ca export", Reads),
+    ("ca backup", Reads), // The same, of the CA's key: signed whatever the cluster says. Tested below.
     ("store backup", Reads), // An encrypted read with a direct signature. Tested below.
     ("admin key", SignsRead(&[])),
     ("audit", Reads),
