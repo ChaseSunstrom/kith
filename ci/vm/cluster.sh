@@ -101,8 +101,9 @@
         # (access: three nodes on the mesh, pod's image in each; people on the first, below.)
         [ "$test" != access ] || others='2 3'
         vm_test_not_in "$test" services compose outlive privilege nested nofile handover devpod latecard || others=''
-        # (devpod: a node with room for the VM its pod starts.)
-        [ "$test" != devpod ] || memory=2048
+        # (devpod: a node with room for the VM its pod starts, whose kernel is in a directory of the test's own in
+        # kithd's state: that one is named, and no other is given to a workload.)
+        [ "$test" != devpod ] || { memory=2048 more="$more --node-policy own-state=tools"; }
         # (latecard: a PCIe root port to plug a card into after the boot: the q35 root bus takes none. Hot-plug is
         # the kernel's own (pciehp): QEMU's ACPI says it supports none unless that is off, and with a power
         # controller the kernel waits 5 s after the "button press" a plug makes, which a power-less slot spares.)
