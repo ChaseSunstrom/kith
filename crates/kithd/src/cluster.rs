@@ -2145,6 +2145,8 @@ pub async fn follow_lease(
     let mut reported = None;
     let mut round = 0usize;
     let mut just_wrote = false;
+    // The recorded card, where the node went on to another because this one had no lease.
+    let mut left: Option<[u8; 6]> = None;
     while !*stopping.borrow() {
         if !retry_now {
             just_wrote = false;
@@ -2173,13 +2175,23 @@ pub async fn follow_lease(
             at
         } else {
             let asking = crate::split::awaiting_boot_lease().await;
-            let card = publishing_card(saved.as_ref(), held, port, &leased.borrow_and_update(), founder, asking);
+            let live = leased.borrow_and_update().clone();
+            // (Back to it once it has one: the other may be on a network that no other node is on.)
+            let back = live.iter().find(|card| Some(card.mac) == left).copied();
+            let card = back.or_else(|| publishing_card(saved.as_ref(), held, port, &live, founder, asking));
             let Some(card) = card else {
                 if asking {
                     // A cable timeout may expire without a lease event.
                     delay = Duration::from_secs(1);
                 }
                 continue;
+            };
+            left = match &saved {
+                Some(saved) if saved.mac != card.mac && live.iter().all(|card| card.mac != saved.mac) => {
+                    left.or(Some(saved.mac))
+                }
+                Some(saved) if Some(saved.mac) == left => None,
+                _ => left,
             };
             let at = SocketAddr::from((card.ip, port));
             if held == at {
@@ -3445,6 +3457,69 @@ pub(crate) mod pinned_peer {
         assert_eq!(status["mesh"]["api"], true);
         assert_eq!(status["lan"], at(new));
         assert_eq!(status["certificate"], print);
+    }
+
+    /// A router that comes up long after the node: the node is at its other card's address until the recorded
+    /// card has a lease again, and then at that one's, not for good on a network that may be nobody's.
+    #[tokio::test]
+    async fn a_node_goes_back_to_its_recorded_card_once_that_has_a_lease() {
+        use std::net::Ipv4Addr;
+        let ca = pki::Ca::create().unwrap();
+        let shared = shared_of("lease-back", Cluster::new(node(&ca, "a"), Some(ca)).unwrap(), &[]).await;
+        let dir = crate::scratch::Scratch::new("lease");
+        let port = 7000;
+        let ip = |last: u8| Ipv4Addr::new(127, 0, 0, last);
+        let at = |last: u8| SocketAddr::from((ip(last), port));
+        let print = pki::print_of(&shared.cluster.as_ref().unwrap().me.cert).unwrap();
+        let id = kith_store::node_id("a");
+        register(
+            &shared,
+            "a",
+            &at(1).to_string(),
+            id,
+            &print,
+            serde_json::json!({ "ca": true }),
+        )
+        .await
+        .unwrap();
+        let record = Published {
+            certificate: print.clone(),
+            mac: [1; 6],
+            address: at(1),
+        };
+        let file = dir.join("published-lease.json");
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        // (The recorded card has none, and is waited for no more: none is in this process.)
+        let (leased, hears) = tokio::sync::watch::channel(vec![leased_card(2, ip(2))]);
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let settles = async |card: u8, last: u8| {
+            let there = async {
+                loop {
+                    let node = shared.store.lock().unwrap().store.get("Node/a").unwrap().clone();
+                    let said = node.status.unwrap()["address"] == at(last).to_string();
+                    let kept = std::fs::read(&file).ok();
+                    let kept = kept.and_then(|text| serde_json::from_slice::<Published>(&text).ok());
+                    if said && kept.is_some_and(|kept| kept.mac == [card; 6] && kept.address == at(last)) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), there)
+                .await
+                .unwrap_or_else(|_| panic!("not at card {card}'s address"));
+        };
+        let drive = async {
+            settles(2, 2).await;
+            leased.send_replace(vec![leased_card(2, ip(2)), leased_card(1, ip(3))]);
+            settles(1, 3).await;
+            // Back there it stays, whatever the other card gets.
+            leased.send_replace(vec![leased_card(2, ip(4)), leased_card(1, ip(3))]);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            settles(1, 3).await;
+            stop.send_replace(true);
+        };
+        tokio::join!(follow_lease(&shared, "a", port, None, &dir, hears, stopping), drive);
     }
 
     #[tokio::test]

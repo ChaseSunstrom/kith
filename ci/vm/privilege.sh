@@ -362,14 +362,15 @@ for r in found:
             }
             # A node that is where its lease says, then with another one: the cards are the root part's, and
             # what the cluster has of the node is the serving part's to say.
-            # (One card: with a second that has a link and no DHCP server the node keeps naming its old address, a finding of its own.)
+            # (A second card has a link and no DHCP server: it is waited for two minutes, the first time. The next
+            # address is that of the card on record, at once.)
             for leased in 10.0.2.50 10.0.2.51; do
                 again '--mesh --split' "$leased"
                 said_in "$work/n1.log" "$two" || fail "kithd is not two processes with an address by DHCP"
                 waited=0
                 until [ "$(node_says n1 at)" = "$leased:7443" ]; do
                     waited=$((waited + 1))
-                    [ "$waited" -lt 120 ] || fail "n1 has the lease $leased and says it is at $(node_says n1 at): $(grep -a 'DHCP\|address' "$work/n1.log" | tail -n 5)"
+                    [ "$waited" -lt 240 ] || fail "n1 has the lease $leased and says it is at $(node_says n1 at): $(grep -a 'DHCP\|address' "$work/n1.log" | tail -n 5)"
                     sleep 1
                 done
             done

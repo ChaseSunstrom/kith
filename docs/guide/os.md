@@ -50,10 +50,11 @@ As process 1, kithd:
 
   A faster offer on another card does not replace the recorded card at
   boot. Before switching cards, the founding node waits for boot cards
-  still requesting their first lease. It waits at least 15 seconds for a
-  card without a lease and keeps waiting while its link has a carrier.
+  still requesting their first lease. It waits 15 seconds for a
+  card without a lease, and two minutes for one whose link has a carrier.
   With no usable record or the recorded card missing, it then uses its
-  current lease. A joined node follows a replacement card
+  current lease. It goes on asking on the recorded card, and goes back to
+  that one when it has a lease again before the node is restarted. A joined node follows a replacement card
   if its lease matches the registered address. If no card matches, as can
   happen behind NAT, a joined node keeps the registered address. To choose
   one explicitly, start the control node with `--advertise ADDR:PORT`.

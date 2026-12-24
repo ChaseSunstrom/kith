@@ -151,7 +151,7 @@ pub fn leases() -> tokio::sync::watch::Receiver<Vec<Lease>> {
 /// is visible. Call before borrowing the lease watch.
 pub fn awaiting_boot_lease() -> bool {
     let _cards = held();
-    boot_asking(&waiting(), std::time::Instant::now(), has_carrier)
+    names_no_other(&waiting(), std::time::Instant::now(), has_carrier)
 }
 
 /// What a node's `config` partition says (the installer wrote it): more of the kernel
@@ -1404,6 +1404,11 @@ fn waiting() -> std::sync::MutexGuard<'static, Vec<Waited>> {
 /// name the node (kithd's `main` waits 60 s for an address, then stops).
 const FIRST_LEASE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How long a card with a carrier keeps the node from saying the address of another it has: a router that
+/// starts with the node after a power cut has answered by then. One on a network with no DHCP server never
+/// does, and the node would be at an address it has no more. (It is asked for on; see `cluster::follow_lease`.)
+const CABLED_LEASE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// How often a card of the boot with a carrier is looked at again for a lease.
 const POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -1434,6 +1439,14 @@ fn wait_left(
 fn has_carrier(name: &str) -> bool {
     std::fs::read_to_string(std::path::Path::new("/sys/class/net").join(name).join("carrier"))
         .is_ok_and(|text| text.trim() == "1")
+}
+
+/// Whether a card of the boot that has no lease yet keeps the node from saying another card's address.
+fn names_no_other(waiting: &[Waited], now: std::time::Instant, carrier: impl Fn(&str) -> bool) -> bool {
+    waiting.iter().any(|(_, name, since)| {
+        let asked = now.saturating_duration_since(*since);
+        asked < FIRST_LEASE || asked < CABLED_LEASE && carrier(name)
+    })
 }
 
 /// Whether a card of the boot is waited for now (see [`wait_left`]).
@@ -3103,6 +3116,27 @@ mod tests {
         assert!(boot_asking(&[eth(2), eth(3)], after(30), only_eth3));
         // None waiting.
         assert!(!boot_asking(&[], began, cabled));
+    }
+
+    /// A second card on a network with no DHCP server held back the address of the first for good.
+    #[test]
+    fn init_a_silent_card_keeps_the_node_from_its_address_for_two_minutes_at_most() {
+        let began = std::time::Instant::now();
+        let after = |secs| began + std::time::Duration::from_secs(secs);
+        let waiting = [(2, "eth0".to_string(), began)];
+        let (cabled, bare) = (|_: &str| true, |_: &str| false);
+        let held_back = |secs, carrier: &dyn Fn(&str) -> bool| names_no_other(&waiting, after(secs), carrier);
+        assert_eq!(
+            [1, 14, 15, 30].map(|secs| held_back(secs, &bare)),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            [1, 30, 119, 120, 3600].map(|secs| held_back(secs, &cabled)),
+            [true, true, true, false, false]
+        );
+        assert!(!names_no_other(&[], began, cabled));
+        // (A card that came after the boot still names no node over a cabled one of the boot.)
+        assert!(boot_asking(&waiting, after(3600), cabled));
     }
 
     #[test]
