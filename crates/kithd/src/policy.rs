@@ -287,7 +287,8 @@ impl Policy {
     }
 
     /// Does it refuse anything that the policy with the record `was` allowed? (Of a kithd that left none,
-    /// all of it was allowed for what is known here.)
+    /// all of it was allowed for what is known here.) Asked of what units may do, so `caCopy` is left out: it
+    /// refuses no unit anything, and a hardened node of a build before it would be called stricter for it.
     pub fn stricter_than(&self, was: &serde_json::Value) -> bool {
         let has = |list: &str, one: serde_json::Value| was[list].as_array().is_some_and(|list| list.contains(&one));
         let devices = self.devices.as_ref().is_some_and(|now| {
@@ -303,7 +304,9 @@ impl Policy {
             .flatten()
             .filter_map(|name| name.as_str());
         let own = was["own"] == true || dirs.any(|name| !self.own_dirs.contains(name));
-        self.off.iter().any(|key| !has("off", (*key).into()))
+        self.off
+            .iter()
+            .any(|key| *key != "caCopy" && !has("off", (*key).into()))
             || devices
             || low.any(|port| !self.low_ports.contains(&port))
             || (own && !self.own_state)
@@ -727,10 +730,16 @@ mod tests {
             ("own-state", "", true),
             ("own-state", "own-state=tools", true),
             ("own-state=tools+firmware", "own-state=tools", true),
+            ("", "no-ca-copy", false),
         ] {
             let said = serde_json::from_str(&policy(was).record().to_string()).unwrap();
             assert_eq!(policy(now).stricter_than(&said), stricter, "{was:?}, then {now:?}");
         }
+        // A hardened node whose last kithd did not know of the CA's copy: its record does not name it.
+        let mut before = policy("hardened").record();
+        before["off"].as_array_mut().unwrap().retain(|key| key != "caCopy");
+        assert_ne!(before, policy("hardened").record());
+        assert!(!policy("hardened").stricter_than(&before));
         // Nothing is known of the one before: what this one refuses may have been allowed.
         let none = serde_json::Value::Null;
         assert!(!policy("low-ports=53").stricter_than(&none));
