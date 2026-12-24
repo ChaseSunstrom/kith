@@ -739,6 +739,9 @@ that holds it is lost.
   it once on its console and in its audit log. `kith node status`, `kith get cluster` and the UI show all of
   them, asked of a control node: a worker holds no record. The record is in no resource, so nobody with the admin's key can take it out by an
   import, a rollback or by deleting the Cluster. None is dropped for a later one: after 256 no copy is made.
+- **A copy may be worthless.** A node in other hands can say that it holds the CA, and give a sealed CA of its own
+  making. It passes every check but one: the cluster's id. So `kithd verify-ca --cluster ID` takes the id from
+  you, from a `ca.crt` you had before.
 - **What the record does not tell.** The roads of the first point leave none. A copy made after a store copy is not in
   that store copy. Every node checks the admin's signature of a record before it takes it from the log. A node that
   was behind, or has just joined, gets the store as a snapshot from the node that leads, and never takes one that lacks

@@ -133,7 +133,6 @@ pub struct CaCopy {
 }
 
 /// The most copies the book holds. None is ever dropped for a later one, so past it none is made.
-#[cfg(feature = "signing")]
 pub const CA_COPIES: usize = 256;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 //! The server never sees the recipient's private key or the local filename.
-use crate::{Backend, Kithd, fail, raw, request, signing};
+use crate::{Backend, Kithd, Route, fail, raw, request, signing, signing_status};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,7 +11,7 @@ pub fn backup(backend: Backend, node: &str, recipient: &str, output: &Path) -> R
     };
     kith_api::check_name(node).or_else(fail)?;
     check(recipient, output)?;
-    fetch(&kithd, &format!("/v1/store/backup/{node}"), node, recipient, output)
+    fetch(&kithd, &format!("/v1/store/backup/{node}"), node, recipient, output).map(drop)
 }
 
 /// `kith ca backup`: the same for the cluster's CA, of the node that holds it. Which one that is, the Nodes say;
@@ -35,11 +35,25 @@ pub fn ca_backup(backend: Backend, node: Option<String>, recipient: &str, output
         }
     };
     kith_api::check_name(&node).or_else(fail)?;
-    fetch(&kithd, &format!("/v1/ca/backup/{node}"), &node, recipient, output)?;
+    // (Not from the copy, and over TLS not from the node either: one that was taken can seal a CA of its own making,
+    // and the owner would learn of it on the day he needs the copy.)
+    let status = signing_status(&kithd)?;
+    let Some(cluster) = status["clusterId"]
+        .as_str()
+        .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return fail("kithd gave no cluster id to check the copy by: update kithd");
+    };
+    let digest = fetch(&kithd, &format!("/v1/ca/backup/{node}"), &node, recipient, output)?;
+    let source = match &kithd.route {
+        Route::Node { .. } => "by the ca.crt of your identity",
+        Route::Socket(_) => "by the word of the kithd here; the SHA-256 of the ca.crt you keep says it for sure",
+    };
     let _ = writeln!(
         std::io::stderr(),
-        "Whoever has this file and the recovery key is this cluster's CA, for good: keep the two apart.\n\
-         Check it now: kithd verify-ca {} --key FILE --sha256 DIGEST",
+        "This cluster's id, {source}: {cluster}\n\
+         Whoever has this file and the recovery key is this cluster's CA, for good: keep the two apart.\n\
+         Check it now: kithd verify-ca {} --key FILE --sha256 {digest} --cluster {cluster}",
         output.display()
     );
     Ok(())
@@ -55,8 +69,9 @@ fn check(recipient: &str, output: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks `path` for what is sealed for `recipient`, and saves it as `output` once it is whole.
-fn fetch(kithd: &Kithd, path: &str, node: &str, recipient: &str, output: &Path) -> Result<(), String> {
+/// Asks `path` for what is sealed for `recipient`, and saves it as `output` once it is whole. Its SHA-256, which is
+/// printed too.
+fn fetch(kithd: &Kithd, path: &str, node: &str, recipient: &str, output: &Path) -> Result<String, String> {
     let body = serde_json::to_vec(recipient).or_else(fail)?;
     let response = raw(kithd, "POST", path, &body)?;
     let Some((line, bytes)) = response.split_at_checked(65) else {
@@ -75,7 +90,24 @@ fn fetch(kithd: &Kithd, path: &str, node: &str, recipient: &str, output: &Path) 
         "Saved {} encrypted bytes from {node}. Keep this SHA-256 separately.",
         bytes.len()
     );
-    writeln!(std::io::stdout(), "{digest}").or_else(fail)
+    writeln!(std::io::stdout(), "{digest}").or_else(fail)?;
+    Ok(digest)
+}
+
+/// From this many copies on, `kith node status` says how many more the cluster can record.
+const NEAR_FULL: usize = kith_api::store::CA_COPIES - 32;
+
+/// What `kith node status` says of `count` copies, before it lists them.
+pub fn ca_copies_said(count: usize) -> String {
+    let left = kith_api::store::CA_COPIES.saturating_sub(count);
+    match count {
+        0 => "CA copies: none".into(),
+        n if n < NEAR_FULL => format!("CA copies: {n}, each may have left its node"),
+        n => format!(
+            "CA copies: {n}, each may have left its node. {left} more can be made, ever: a record is never dropped, and \
+             without room for one no copy is given"
+        ),
+    }
 }
 
 /// The copies of the CA's key that a status says may have left (`caCopies`), a line for each, oldest first.
@@ -167,6 +199,19 @@ fn save(output: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_places_left_for_copies_are_said_near_the_end() {
+        assert_eq!(ca_copies_said(0), "CA copies: none");
+        for few in [1, 223] {
+            assert_eq!(
+                ca_copies_said(few),
+                format!("CA copies: {few}, each may have left its node")
+            );
+        }
+        assert!(ca_copies_said(224).contains(" 32 more can be made"));
+        assert!(ca_copies_said(256).contains(" 0 more can be made"));
+    }
 
     #[test]
     fn the_copies_of_the_ca_and_every_admin_key_are_said_of_a_cluster() {

@@ -3943,10 +3943,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             if reply["caCopies"].is_array() {
                 let copies = store_copy::ca_copies(&reply);
-                match copies.is_empty() {
-                    true => println!("CA copies: none"),
-                    false => println!("CA copies: {}, each may have left its node", copies.len()),
-                }
+                println!("{}", store_copy::ca_copies_said(copies.len()));
                 copies.iter().for_each(|copy| println!("           {copy}"));
             }
             let keys = store_copy::admin_keys(&reply);

@@ -555,14 +555,18 @@ available. You may need to push the package again.
 
 The node the cluster began on holds its CA. The admin's key, every
 certificate and the signatures in the log belong to that CA, so a cluster
-brought back without it is another cluster. Make one copy of its key once
-the cluster runs, and another when you add or replace a local root (below).
+brought back without it is another cluster. First set the policy of that node
+([hardened, with `ca-copy`](access.md#what-a-node-refuses-whatever-the-cluster-says)): with the
+default policy the admin's key gives the CA's key anyway. Then make one copy, and another when you add or
+replace a local root (below). **This is no nightly job:** the cluster can record 256 copies in its life, no
+record is ever dropped, and with no room for one it gives no copy.
 
 ```sh
 recipient=$(kithd store-key ca-recovery.key)         # a key for this alone, not that of the store copies
+cluster=$(openssl x509 -in "$identity/ca.crt" -outform der | sha256sum | cut -c1-64)
 digest=$(kith --server "$server" --identity "$identity" ca backup \
     --recipient "$recipient" --output ca.copy)
-kithd verify-ca ca.copy --key ca-recovery.key --sha256 "$digest"
+kithd verify-ca ca.copy --key ca-recovery.key --sha256 "$digest" --cluster "$cluster"
 ```
 
 - **Ask the node that holds the CA**, with `$server` its address. Any other node refuses and names
@@ -573,8 +577,12 @@ kithd verify-ca ca.copy --key ca-recovery.key --sha256 "$digest"
 - **A hardened node refuses** until its own policy names `ca-copy`: `hardened,ca-copy` in the
   installer's answer or where its kithd is started ([the policy](access.md#what-a-node-refuses-whatever-the-cluster-says)).
 - `verify-ca` runs offline. It checks the SHA-256, the key and that each certificate in the file is
-  its key's, and says the cluster's id, when the CA's certificate ends and what is inside. Write down
-  the id and the SHA-256, apart from the file.
+  its key's, and says when the CA's certificate ends and what is inside.
+- **Always give it `--cluster`,** the id of your cluster from a `ca.crt` that you have already, as above, and never
+  from the copy. A node in other hands can say that it holds the CA and seal one of its own making. Only the id tells the
+  two apart, and without `--cluster` the command says that it was not checked. `kith ca backup`
+  prints the id too, over `--server` from your identity's `ca.crt`. Write the id and the SHA-256 down, apart from
+  the file.
 - Inside are the CA's key and, where they were made, the keys of the two local roots: `lan.key` for
   `NAME.kith.local` and `lan-ca.key` for the Cluster's `lanDomains`. A root made later is not in an earlier copy.
 

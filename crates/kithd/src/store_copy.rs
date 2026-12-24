@@ -315,11 +315,17 @@ pub fn offline(args: &[String]) -> Option<std::process::ExitCode> {
             inspect(file.as_ref(), key.as_ref(), digest)
         }
         [_, cmd, file, k, key, d, digest] if cmd == "verify-ca" && k == "--key" && d == "--sha256" => {
-            ca::Copy::open(file.as_ref(), key.as_ref(), digest).map(|copy| copy.to_string())
+            ca::Copy::open(file.as_ref(), key.as_ref(), digest).map(|copy| copy.said(false))
         }
-        [_, cmd, ..] if matches!(cmd.as_str(), "store-key" | "verify-store" | "verify-ca") => {
-            Err("usage: kithd store-key FILE | kithd verify-store|verify-ca COPY --key FILE --sha256 DIGEST")
+        [_, cmd, file, k, key, d, digest, c, id]
+            if cmd == "verify-ca" && [k, d, c] == ["--key", "--sha256", "--cluster"] =>
+        {
+            ca::Copy::open(file.as_ref(), key.as_ref(), digest).and_then(|copy| copy.of(id).map(|copy| copy.said(true)))
         }
+        [_, cmd, ..] if matches!(cmd.as_str(), "store-key" | "verify-store" | "verify-ca") => Err(
+            "usage: kithd store-key FILE | kithd verify-store COPY --key FILE --sha256 DIGEST | \
+                 kithd verify-ca COPY --key FILE --sha256 DIGEST [--cluster ID]",
+        ),
         _ => return None,
     };
     Some(match answer {

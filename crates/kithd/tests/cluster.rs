@@ -4000,7 +4000,8 @@ fn a_worker_writes_only_what_it_says_of_itself() {
 }
 
 /// Every file under `dir` that has `text` in it.
-fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+fn files_with(dir: &Path, text: impl AsRef<[u8]>) -> Vec<PathBuf> {
+    let text = text.as_ref();
     let (mut found, mut dirs) = (Vec::new(), vec![dir.to_path_buf()]);
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -4009,7 +4010,7 @@ fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
                 Ok(kind) if kind.is_dir() => dirs.push(path),
                 Ok(kind) if kind.is_file() => {
                     let bytes = std::fs::read(&path).unwrap_or_default();
-                    if bytes.windows(text.len()).any(|window| window == text.as_bytes()) {
+                    if bytes.windows(text.len()).any(|window| window == text) {
                         found.push(path);
                     }
                 }
@@ -6190,11 +6191,12 @@ fn save_copy(dir: &Path, name: &str, came: &[u8]) -> String {
     String::from_utf8(line[..64].to_vec()).unwrap()
 }
 
-/// `kithd verify-ca` of `dir`/`name` with the key in the file `key`: whether it holds, and what it says.
-fn verify_ca(dir: &Path, name: &str, key: &str, digest: &str) -> (bool, String) {
+/// `kithd verify-ca` of `dir`/`name`, as a copy of the CA of the cluster `id`, with the key in the file `key`:
+/// whether it holds, and what it says.
+fn verify_ca(dir: &Path, name: &str, key: &str, digest: &str, id: &str) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_kithd"))
         .current_dir(dir)
-        .args(["verify-ca", name, "--key", key, "--sha256", digest])
+        .args(["verify-ca", name, "--key", key, "--sha256", digest, "--cluster", id])
         .output()
         .unwrap();
     let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
@@ -6292,9 +6294,10 @@ fn a_ca_copy_is_given_by_its_holder_alone_and_recorded_on_every_node() {
     let (code, came) = ca_copy(&alpha, path, Some(&header), &body);
     assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
     let digest = save_copy(&alpha.dir, "ca.copy", &came);
-    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest);
+    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest, &id);
     assert!(good && said.contains(&id) && said.contains("from alpha"), "{said}");
-    assert!(!verify_ca(&alpha.dir, "ca.copy", "mallory", &digest).0);
+    assert!(!verify_ca(&alpha.dir, "ca.copy", "mallory", &digest, &id).0);
+    assert!(!verify_ca(&alpha.dir, "ca.copy", "recovery", &digest, &"0".repeat(64)).0);
     // The same request again is not another copy.
     refused(&alpha, path, Some(&header), &body, "403", alone);
 
@@ -6356,6 +6359,16 @@ fn a_ca_copy_is_given_by_its_holder_alone_and_recorded_on_every_node() {
     let secret = pem.lines().nth(1).unwrap();
     let test = alpha.dir.parent().unwrap();
     assert_eq!(files_with(test, secret), [pki.join("ca.key")]);
+    // Nor its raw bytes: a PKCS#8 key has them after `INTEGER 1, OCTET STRING of 32`.
+    use base64::Engine;
+    let der: String = pem.lines().filter(|line| !line.starts_with('-')).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(der).unwrap();
+    let at = der
+        .windows(5)
+        .position(|part| part == [2, 1, 1, 4, 32])
+        .expect("a P-256 key")
+        + 5;
+    assert_eq!(files_with(test, &der[at..at + 32]), Vec::<PathBuf>::new());
 }
 
 /// The admin's signature is not enough where the node's own policy, which no API reaches, has `ca-copy` off.
@@ -6413,7 +6426,7 @@ fn a_hardened_node_gives_a_ca_copy_only_where_its_policy_names_it() {
     let (code, came) = ca_copy(&alpha, path, Some(&sign(3)), &body);
     assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
     let digest = save_copy(&alpha.dir, "ca.copy", &came);
-    assert!(verify_ca(&alpha.dir, "ca.copy", "recovery", &digest).0);
+    assert!(verify_ca(&alpha.dir, "ca.copy", "recovery", &digest, &id).0);
 }
 
 /// The rehearsal, with made-up keys: the node that held the CA has lost it, and has it back from the copy alone.
@@ -6462,7 +6475,7 @@ fn a_ca_copy_brings_back_the_ca_of_the_same_cluster() {
     let (code, came) = ca_copy(&alpha, path, Some(&header), &body);
     assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
     let digest = save_copy(&alpha.dir, "ca.copy", &came);
-    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest);
+    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest, &id);
     assert!(good && said.contains("inside: ca.key, lan.key, lan-ca.key"), "{said}");
     alpha.stop();
 

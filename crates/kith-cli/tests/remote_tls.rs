@@ -549,7 +549,7 @@ fn start_refusing(
             tls.read_exact(&mut body).unwrap();
             let node = r#"{"apiVersion":"kith.dev/v1","kind":"Node","metadata":{"name":"n2","revision":1},"spec":{}}"#;
             let (status, reply) = match path.split('?').next().unwrap() {
-                path @ ("/v1/store/backup/elm" | "/v1/store/backup/short") => {
+                path @ ("/v1/store/backup/elm" | "/v1/store/backup/short" | "/v1/ca/backup/elm") => {
                     let mut contents = "X".repeat(129);
                     let digest = ring::digest::digest(&ring::digest::SHA256, contents.as_bytes());
                     let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -761,6 +761,40 @@ fn remote_tls_store_copy_signs_even_under_open_and_checks_the_whole_reply() {
         assert_eq!(request.3, serde_json::to_string(&recipient).unwrap());
         assert!(is_admins(&cluster, request));
     }
+}
+
+/// The id to check a copy of the CA by is the one of this laptop's own ca.crt, not the word of the node that gives
+/// it: a node that was taken can seal a CA of its own making.
+#[test]
+fn remote_tls_ca_copy_names_the_cluster_by_the_identitys_own_ca() {
+    let cluster = ca("kith test cluster");
+    let (server, asked) = start_signing(&cluster, 200, says(&cluster, "open"));
+    let identity = identity_dir("ca-copy-open", &cluster);
+    let recipient = "ab".repeat(32);
+    let path = identity.join("ca.copy");
+    let path = path.to_str().unwrap();
+    let args = [
+        "ca",
+        "backup",
+        "--node",
+        "elm",
+        "--recipient",
+        &recipient,
+        "--output",
+        path,
+    ];
+    let out = kith_typed(&identity, server, &args, &format!("{PASSPHRASE}\n"));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    let digest = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let id = cluster_id(&cluster);
+    assert!(
+        said.contains(&format!("by the ca.crt of your identity: {id}\n")),
+        "{said}"
+    );
+    let check = format!("kithd verify-ca {path} --key FILE --sha256 {digest} --cluster {id}");
+    assert!(said.contains(&check), "{said}");
+    assert!(is_admins(&cluster, asked.lock().unwrap().last().unwrap()));
 }
 
 #[test]

@@ -85,11 +85,23 @@ impl Copy {
         }
         Ok(Copy { id, node, ends, kept })
     }
-}
 
-/// What `kithd verify-ca` says of it: nothing of a key but that it is there.
-impl std::fmt::Display for Copy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    /// This copy, if its CA is that of the cluster `id`. A node that was taken can call itself the holder and seal
+    /// a CA of its own making: whole, with its digest, and nothing that opens the cluster. Only the id, from
+    /// somewhere else than the copy, tells the two apart.
+    pub fn of(self, id: &str) -> Result<Copy> {
+        match self.id.eq_ignore_ascii_case(id.trim()) {
+            true => Ok(self),
+            false => Err(
+                "this is the CA of another cluster than --cluster names: do not keep it. The node that gave \
+                          it may be in other hands",
+            ),
+        }
+    }
+
+    /// What `kithd verify-ca` says of it: nothing of a key but that it is there. `checked`: its id was asked of
+    /// it ([`Copy::of`]).
+    pub fn said(&self, checked: bool) -> String {
         let inside: Vec<&str> = self
             .kept
             .files()
@@ -97,15 +109,18 @@ impl std::fmt::Display for Copy {
             .filter(|name| name.ends_with(".key"))
             .collect();
         let ends = crate::backups::stamp(self.ends);
-        write!(
-            f,
-            "verified the CA of cluster {}\nfrom {}, its certificate ends {}-{}-{}\ninside: {}\n\
-             Compare the cluster's id with the one you wrote down when the copy was made.",
+        let (year, month, day) = (&ends[..4], &ends[4..6], &ends[6..8]);
+        let of = match checked {
+            true => "the cluster named with --cluster",
+            false => {
+                "NOT CHECKED whether that is your cluster: name yours with --cluster ID (the SHA-256 of its ca.crt, which \
+                 kith ca backup prints)"
+            }
+        };
+        format!(
+            "verified the CA of cluster {}\n{of}\nfrom {}, its certificate ends {year}-{month}-{day}\ninside: {}",
             self.id,
             self.node,
-            &ends[..4],
-            &ends[4..6],
-            &ends[6..8],
             inside.join(", ")
         )
     }
@@ -411,7 +426,19 @@ mod tests {
 
         let copy = Copy::open(&path, &key, &digest).unwrap();
         assert_eq!((copy.id.as_str(), copy.node.as_str()), (made.id.as_str(), "elm"));
-        let said = copy.to_string();
+        // The cluster's id from elsewhere tells its CA from one that somebody made up.
+        assert!(copy.said(false).contains("NOT CHECKED"));
+        let foreign = crate::pki::fingerprint(&Ca::create().unwrap().cert).unwrap();
+        for other in [foreign.as_str(), "", &made.id[1..]] {
+            let copy = Copy::open(&path, &key, &digest).unwrap();
+            assert!(
+                copy.of(other).is_err_and(|why| why.contains("another cluster")),
+                "{other}"
+            );
+        }
+        let copy = copy.of(&made.id).unwrap();
+        let said = copy.said(true);
+        assert!(!said.contains("NOT CHECKED"), "{said}");
         assert!(
             said.contains(&made.id) && said.contains("inside: ca.key, lan.key, lan-ca.key"),
             "{said}"
@@ -500,6 +527,15 @@ mod tests {
         let code = |args: &[String]| format!("{:?}", offline(args).expect("one of its commands"));
         assert_eq!(code(&words(&digest)), format!("{:?}", std::process::ExitCode::SUCCESS));
         assert_ne!(code(&words("0")), format!("{:?}", std::process::ExitCode::SUCCESS));
+        let of = |id: &str| [words(&digest).to_vec(), vec!["--cluster".into(), id.into()]].concat();
+        assert_eq!(code(&of(&made.id)), format!("{:?}", std::process::ExitCode::SUCCESS));
+        for wrong in ["0".repeat(64), String::new()] {
+            assert_ne!(code(&of(&wrong)), format!("{:?}", std::process::ExitCode::SUCCESS));
+        }
+        assert_ne!(
+            code(&of(&made.id)[..8]),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
         assert_ne!(
             code(&words(&digest)[..3]),
             format!("{:?}", std::process::ExitCode::SUCCESS)
