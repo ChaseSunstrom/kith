@@ -351,3 +351,41 @@ fn a_store_is_moved_on_to_each_format_by_its_mark() {
     crate::advance(&mut store, crate::WITNESSED).unwrap();
     assert_eq!(crate::format_of(&store), crate::FORMAT);
 }
+
+/// Where signing is open a snapshot is taken as it is, and one can come without the requests behind its records, or
+/// with another in the place of one. What this node had it keeps: with signing required later on, the nodes that
+/// were away take no snapshot of it without them.
+#[test]
+fn a_snapshot_takes_no_request_away_that_proves_a_copy() {
+    use openraft::RaftSnapshotBuilder;
+    use openraft::storage::RaftStateMachine;
+    type Change = fn(&mut serde_json::Value);
+    let changes: [Change; 2] = [
+        |sent| drop(sent["authority"].as_object_mut().unwrap().remove("copies")),
+        |sent| {
+            let copies = sent["authority"]["copies"].as_object_mut().unwrap();
+            let other = copies["2"].clone();
+            copies.insert("1".into(), other);
+        },
+    ];
+    block(async {
+        for change in changes {
+            let (one, two) = (Scratch::new(), Scratch::new());
+            let store = cluster_store("open");
+            let mut leader = led(&one, store.clone(), 0, vec![asked(1), asked(2)]).await;
+            let mut behind = led(&two, store, 0, vec![asked(1)]).await;
+            let copies = |machine: &Machine| {
+                serde_json::to_value(&*machine.state.lock().unwrap()).unwrap()["authority"]["copies"].clone()
+            };
+            let had = copies(&behind)["1"].clone();
+            assert!(had.is_array());
+            let saved = leader.build_snapshot().await.unwrap();
+            let mut sent: serde_json::Value = serde_json::from_slice(saved.snapshot.get_ref()).unwrap();
+            change(&mut sent);
+            let sent = Box::new(std::io::Cursor::new(serde_json::to_vec(&sent).unwrap()));
+            behind.install_snapshot(&saved.meta, sent).await.unwrap();
+            assert_eq!(behind.state.lock().unwrap().store.ca_copies().len(), 2);
+            assert_eq!(copies(&behind)["1"], had);
+        }
+    });
+}

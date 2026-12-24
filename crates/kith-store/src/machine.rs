@@ -190,6 +190,7 @@ impl State {
             return Err("snapshot lacks a copy of the CA's key that this node has a record of".into());
         }
         if !crate::required(&self.store) {
+            self.authority.keep_in(&mut next.authority);
             return Ok(());
         }
         if next.applied != meta.last_log_id || next.membership != meta.last_membership {

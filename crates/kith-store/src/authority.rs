@@ -53,6 +53,14 @@ impl Authority {
             || self.latest.values().any(|i| *i == index)
     }
 
+    /// Put in `next`, which comes with a snapshot that is taken as it is (signing is open), the requests kept here for
+    /// good: without them this node could prove to nobody else what it has.
+    pub(crate) fn keep_in(&self, next: &mut Authority) {
+        for (at, kept) in &self.copies {
+            next.copies.insert(*at, kept.clone());
+        }
+    }
+
     fn remember(&mut self, admission: Option<(u64, u64)>) {
         let old = std::mem::replace(&mut self.admission, admission);
         if let Some((_, index)) = old
