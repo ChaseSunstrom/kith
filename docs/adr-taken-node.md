@@ -607,6 +607,13 @@ text above, the safe way was taken, and each is said here:
     No node relays it. The response contains only the digest and encrypted
     copy. A copy from an untrusted voter can misrepresent its own state.
     Compare independently verified copies from the other voters.
+  - **A copy of the CA's key is asked of the node that holds the CA** (T-1844), and takes the
+    admin's signature at the socket and in open mode too. Its record is a signed entry
+    (`CaCopy`, format 11) that this node makes, for the digest is known only once the file is sealed.
+    So the leader takes it from another node, as it takes the certificate route's: only from
+    the node the signed path names, only if that holds the CA, and admitted before it is logged. The target
+    is `*`, as that node need not lead. Every member holds the entry to the signed node and recipient, and
+    writes down which admin's key signed.
   - **Only these operations and restore accept a signature.** The signature is for every node, and on a route
     whose nonce no log entry keeps a taken node could send it again to another: a `kith run`,
     and hold what it runs. Any other route refuses it over an Identity's connection, before

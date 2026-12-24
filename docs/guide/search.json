@@ -8,6 +8,7 @@
 {"u":"guide/os.html#check-registry-tags-before-upgrading","t":"kith OS: kithd as the machine's first process","h":"Check registry tags before upgrading"},
 {"u":"guide/os.html#upgrading-from-a-release-that-reports-a-version-before-its-slot-is-good","t":"kith OS: kithd as the machine's first process","h":"Upgrading from a release that reports a version before its slot is good"},
 {"u":"guide/os.html#back-up-a-running-voter","t":"kith OS: kithd as the machine's first process","h":"Back up a running voter"},
+{"u":"guide/os.html#keep-a-copy-of-the-cas-key","t":"kith OS: kithd as the machine's first process","h":"Keep a copy of the CA's key"},
 {"u":"guide/os.html#what-an-update-keeps-the-format-of-the-store","t":"kith OS: kithd as the machine's first process","h":"What an update keeps: the format of the store"},
 {"u":"guide/os.html#rolling-a-release-through-the-cluster","t":"kith OS: kithd as the machine's first process","h":"Rolling a release through the cluster"},
 {"u":"guide/os.html#installing-on-a-machine","t":"kith OS: kithd as the machine's first process","h":"Installing on a machine"},

@@ -395,6 +395,7 @@ calls back, which `userNamespaces` does, or a `cgroupDelegation`); `host-users` 
 NodeWorkload's: the node's own users; off, no NodeWorkload runs); `node-network` (containers that are no pod, and virtual machines with `ports`); `vms`; `vm-paths` (a VM's kernel,
 firmware or disks as node paths, or a hypervisor other than qemu; `vms` alone runs none of use); `passthrough`; `host-paths` (a Volume in `kith-system` at any path on the node);
 `run` (`kith run`); `wipe` (the cluster erasing this node's key or setting duress codes);
+`ca-copy` (on the node that holds the CA: [a sealed copy of its key](os.md#keep-a-copy-of-the-cas-key) for whoever the admin signs for);
 `devices=gpu+input` (the Device classes a DeviceClaim hands out: `all`, or none after the `=`;
 with classes named, only Devices the node listed itself); `low-ports=25+123` (the ports below 1024 a
 pod may publish: none unless listed, none under `hardened`); `own-state` (below). `no-` before a word turns it off; they

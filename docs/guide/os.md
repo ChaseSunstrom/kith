@@ -533,10 +533,10 @@ and their state. Save the accessible resources and workload data separately
 as described below. Defer the upgrade if those are insufficient. Deleting
 live data to fit the limit can also destroy the history you need.
 
-**Losing the cluster CA can prevent recovery.** If you lose the node
-that holds the cluster certificate authority (CA) and its private key,
-even verified copies from every voter cannot restore the original
-cluster. Kith OS cannot yet make a recovery copy of that key.
+**A store copy does not hold the cluster CA's key.** If you lose the node
+that holds the cluster certificate authority (CA), even verified copies
+from every voter cannot restore the original cluster without that key.
+Keep [a copy of the CA's key](#keep-a-copy-of-the-cas-key) too.
 `kith ca export` gives you a public certificate for services. It cannot
 replace the cluster CA private key.
 
@@ -550,6 +550,53 @@ kith can keep [large package files](packages.md) in `blobs/` outside the
 store. In that case `kith store backup` saves only their references.
 A successful `verify-store` does not check whether those files are
 available. You may need to push the package again.
+
+### Keep a copy of the CA's key
+
+The node the cluster began on holds its CA. The admin's key, every
+certificate and the signatures in the log belong to that CA, so a cluster
+brought back without it is another cluster. Make one copy of its key once
+the cluster runs, and another when you add or replace a local root (below).
+
+```sh
+recipient=$(kithd store-key ca-recovery.key)         # a key for this alone, not that of the store copies
+digest=$(kith --server "$server" --identity "$identity" ca backup \
+    --recipient "$recipient" --output ca.copy)
+kithd verify-ca ca.copy --key ca-recovery.key --sha256 "$digest"
+```
+
+- **Ask the node that holds the CA**, with `$server` its address. Any other node refuses and names
+  it. `kith ca backup` finds its name in the Nodes. Where your Identity may not list them, give it
+  with `--node`.
+- **It asks for the admin's passphrase, always**, at the node's own socket and with signing open
+  too. A cluster with no admin's key gets one with `kith admin key`. Every member must be on store format 11.
+- **A hardened node refuses** until its own policy names `ca-copy`: `hardened,ca-copy` in the
+  installer's answer or where its kithd is started ([the policy](access.md#what-a-node-refuses-whatever-the-cluster-says)).
+- `verify-ca` runs offline. It checks the SHA-256, the key and that each certificate in the file is
+  its key's, and says the cluster's id, when the CA's certificate ends and what is inside. Write down
+  the id and the SHA-256, apart from the file.
+- Inside are the CA's key and, where they were made, the keys of the two local roots: `lan.key` for
+  `NAME.kith.local` and `lan-ca.key` for the Cluster's `lanDomains`. A root made later is not in an earlier copy.
+
+**Whoever has the file and `ca-recovery.key` is your cluster's CA, for good.** Keep the two in different
+places, neither of them in the cluster. Nothing takes a copy back, and nothing replaces the CA of a
+running cluster yet.
+
+The cluster keeps a record of every copy: when, from which node, for which recovery key and
+signed by which admin's key. `kith node status` on a control node, `kith get cluster` and the UI show it. Each
+control node says it on its console and in `kith audit` too. The record is written before the file is
+sent, so a copy that broke off is in it as well. The recovery key is shown there by its print:
+
+```sh
+printf %s "$recipient" | xxd -r -p | sha256sum | cut -c1-16
+```
+
+If there is a copy that you did not ask for, read
+[SECURITY.md](../../SECURITY.md) ("A copy of the CA's key"). It also says what this record cannot show: on a node
+with the default policy, whoever has the admin's key can read the CA's key without making a copy.
+
+This release has no command that restores from the copy. It is what a later release needs to bring
+the same cluster back.
 
 **The first upgrade from an older Kith OS may have no restorable store
 backup.** Installing a newer client alone cannot add this endpoint. A
@@ -655,6 +702,9 @@ A `vms` unit can specify `ports`. A Source can specify `credentials` and `git.si
 can specify `statusSchema` and `versions`. A Backup can specify
 `incremental` and `encryptedWith`, an Image can set `from` and a Service
 can choose `expose.link`.
+
+[A copy of the CA's key](#keep-a-copy-of-the-cas-key) waits for the mark
+too, as its record is a new entry of the log.
 
 After the mark, use a build that reads format 11. Only service hosts
 can restore stopped directories from before the upgrade.

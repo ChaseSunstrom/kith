@@ -713,6 +713,43 @@ encrypted state), so the bytes it parses
 are few; that is the whole of what the split buys it, and a request it accepts is still
 done as root.
 
+## A copy of the CA's key
+
+The cluster CA's key signs every node's and every person's certificate, and the cluster's id is the print of its
+certificate. Whoever has the key can be any node of the cluster, for as long as the cluster lives. It cannot be
+taken back: nothing replaces a CA yet. `kith ca backup` gives the owner a sealed copy of it, for the day the node
+that holds it is lost.
+
+- **On a node with the default policy the admin's key gives the CA's key anyway, with no copy made and no record
+  of it.** An exec unit placed on the node that holds the CA, `kith run` there, a virtual machine with a path of the
+  node as its disk, or a Volume of `kith-system` on that path reads `ca.key` as root does. So whoever has the
+  admin's passphrase, and a certificate or a socket to use it with, has the CA. What closes those roads is the node's own policy, which no API reaches: `--node-policy hardened` on the node
+  that holds the CA. There `ca-copy` is off too, until the owner names it at the machine.
+- **What a copy takes.** The admin's signature, always: at the local socket and where signing is open too. The
+  signature names the node and the recovery key, so it serves for no other node, key or cluster, and once. The node
+  must hold the CA, and its policy must have `ca-copy` on. No node relays the request.
+- **What is in it.** `ca.key`, `lan.key` (the root for `NAME.kith.local`) and `lan-ca.key` (the CA for the
+  Cluster's `lanDomains`), each with its certificate. It is encrypted in memory to the recovery key. No log, audit entry
+  or file on the node has the text.
+- **Whoever has the file and the recovery key is this cluster's CA, for good.** Keep the two apart, off the
+  cluster. Use a recovery key made for this copy alone, so that the key of your store copies does not open it too.
+- **Each copy leaves a record.** It is a signed entry of the log, put there before a byte leaves: when, from
+  which node, for which recovery key, which admin's key signed, and the file's SHA-256, which is the node's word.
+  A copy that broke off on its way has one too, so it says that a copy *may* have left. Every control node says
+  it once on its console and in its audit log. `kith node status` on a control node, `kith get cluster` and
+  the UI show all of them. The record is in no resource, so nobody with the admin's key can take it out by an
+  import, a rollback or by deleting the Cluster. None is dropped for a later one: after 256 no copy is made.
+- **What the record does not tell.** The roads of the first point leave none. A copy made after a store copy is not in
+  that store copy. A node that was behind takes the record from a snapshot, on the word of the node that leads: a taken
+  leader can leave out one that this node never had, and never one that it has.
+- **A second admin.** Each Cluster resource may have an admin's key, and each of those signs as the admin. Whoever
+  has yours can add one of their own, and changing yours does not shut them out. `kith node status`, `kith get
+  cluster` and `kith admin key` name every Cluster that has one, where there is more than one. Delete those that
+  are not yours.
+- **A copy you did not ask for.** Take it that somebody else is the CA. Change the admin's passphrase and look for a
+  second admin key, and then build a new cluster and move to it: a new CA for a living cluster is not
+  built yet.
+
 ## What is not defended
 
 These are how kith is today. Each is a decision or a gap that is known; plan around it.

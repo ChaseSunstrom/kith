@@ -612,6 +612,7 @@ policy:
   hostPaths: true        # a Volume of kith-system: a directory anywhere on the node, as its path says
   run: true              # POST /v1/run
   wipe: true             # a NodeKey of the store may erase this node, or change its duress keys
+  caCopy: true           # a sealed copy of the cluster CA's key for whoever the admin signs for (T-1844)
 ```
 
 The words are those keys in small letters with dashes, commas between, read left to
@@ -629,7 +630,8 @@ written by hand is then not handed out on that node.
 
 `--node-policy hardened` is all of them off (`devices=gpu`). The list has one key for every
 item of "What the split does not change"; a new way for the store to be root on a node
-gets a key here in the same change, and review refuses it otherwise.
+gets a key here in the same change, and review refuses it otherwise. `caCopy` is no way to be
+root: it is the one thing the admin's key alone does not get from a hardened node, so its owner says it there.
 
 Every key defaults to on: a node does what it does today, and an upgrade changes
 nothing a cluster runs. With them on, a hole in the serving part is one request from
