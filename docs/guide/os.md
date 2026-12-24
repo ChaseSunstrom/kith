@@ -54,7 +54,9 @@ As process 1, kithd:
   card without a lease, and two minutes for one whose link has a carrier.
   With no usable record or the recorded card missing, it then uses its
   current lease. It goes on asking on the recorded card, and goes back to
-  that one when it has a lease again before the node is restarted. A joined node follows a replacement card
+  that one when it has a lease again, also after a restart. (So a network adapter that was the recorded
+  card takes the node's address with it when it is plugged in again on another network: use
+  `--advertise` for a node with such an adapter.) A joined node follows a replacement card
   if its lease matches the registered address. If no card matches, as can
   happen behind NAT, a joined node keeps the registered address. To choose
   one explicitly, start the control node with `--advertise ADDR:PORT`.

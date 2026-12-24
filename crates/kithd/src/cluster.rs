@@ -2058,6 +2058,32 @@ struct Published {
     certificate: String,
     mac: [u8; 6],
     address: SocketAddr,
+    /// The card the node was at before this one, which had no lease: it goes back there once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<[u8; 6]>,
+}
+
+/// The lease of the card `mac`; none where two cards say they are it.
+fn only(live: &[crate::init::Lease], mac: [u8; 6]) -> Option<crate::init::Lease> {
+    let mut cards = live.iter().filter(|card| card.mac == mac);
+    let found = *cards.next()?;
+    cards.next().is_none().then_some(found)
+}
+
+/// The card to go back to, `left` until now, once the node goes by `card`: the recorded one where that has no
+/// lease. Forgotten when the cluster has the node (`held`) at that card's address (`at`), and not when it is chosen:
+/// a report of the other card's may still be on its way.
+fn still_left(
+    left: Option<[u8; 6]>,
+    saved: Option<&Published>,
+    card: &crate::init::Lease,
+    live: &[crate::init::Lease],
+    held: SocketAddr,
+    at: SocketAddr,
+) -> Option<[u8; 6]> {
+    let gone = saved.filter(|saved| live.iter().all(|card| card.mac != saved.mac));
+    left.or(gone.map(|saved| saved.mac))
+        .filter(|mac| *mac != card.mac || held != at)
 }
 
 fn selected_lease(
@@ -2101,10 +2127,12 @@ fn publishing_card(
         // A founder has no issuer to observe its address. As
         // at first boot use the first DHCP card if its old
         // card is gone or the record cannot identify one.
+        // (One that is there is the node's, whatever the cluster has: a late report of another's, say.)
         if !founder || recorded.is_some_and(|p| p.address == held) {
             return None;
         }
-        live.first().copied()
+        let known = recorded.and_then(|p| only(live, p.mac));
+        known.or(live.first().copied())
     })
 }
 
@@ -2146,7 +2174,7 @@ pub async fn follow_lease(
     let mut round = 0usize;
     let mut just_wrote = false;
     // The recorded card, where the node went on to another because this one had no lease.
-    let mut left: Option<[u8; 6]> = None;
+    let mut left = saved.as_ref().and_then(|saved| saved.left);
     while !*stopping.borrow() {
         if !retry_now {
             just_wrote = false;
@@ -2177,7 +2205,7 @@ pub async fn follow_lease(
             let asking = crate::split::awaiting_boot_lease().await;
             let live = leased.borrow_and_update().clone();
             // (Back to it once it has one: the other may be on a network that no other node is on.)
-            let back = live.iter().find(|card| Some(card.mac) == left).copied();
+            let back = left.and_then(|mac| only(&live, mac));
             let card = back.or_else(|| publishing_card(saved.as_ref(), held, port, &live, founder, asking));
             let Some(card) = card else {
                 if asking {
@@ -2186,24 +2214,21 @@ pub async fn follow_lease(
                 }
                 continue;
             };
-            left = match &saved {
-                Some(saved) if saved.mac != card.mac && live.iter().all(|card| card.mac != saved.mac) => {
-                    left.or(Some(saved.mac))
-                }
-                Some(saved) if Some(saved.mac) == left => None,
-                _ => left,
-            };
             let at = SocketAddr::from((card.ip, port));
+            left = still_left(left, saved.as_ref(), &card, &live, held, at);
             if held == at {
                 let current = Published {
                     certificate: print.clone(),
                     mac: card.mac,
                     address: at,
+                    left,
                 };
                 if saved.as_ref() != Some(&current) {
                     let bytes = serde_json::to_vec(&current).expect("a lease serializes");
                     if let Err(e) = pki::write_whole(&file, &bytes) {
                         eprintln!("kithd: saving the advertised lease: {e}");
+                        // (Not back yet, by the record: the way back is not forgotten.)
+                        left = saved.as_ref().and_then(|saved| saved.left);
                         continue;
                     }
                     saved = Some(current);
@@ -3028,12 +3053,48 @@ pub(crate) mod pinned_peer {
             certificate: "node".into(),
             mac: slow.mac,
             address: held,
+            left: None,
         };
         let pick =
             |live: &[crate::init::Lease], asking| publishing_card(Some(&saved), held, held.port(), live, true, asking);
         assert_eq!(pick(&[first], true), None);
         assert_eq!(pick(&[first, slow], false), Some(slow));
         assert_eq!(pick(&[first], false), Some(first));
+    }
+
+    /// The report of the other card's address is taken and not in the store here yet when the recorded card
+    /// gets its lease: the way back is not forgotten for that, nor lost once the report has come.
+    #[test]
+    fn a_late_report_of_the_other_card_does_not_keep_the_node_there() {
+        use std::net::Ipv4Addr;
+        let ip = |last: u8| Ipv4Addr::new(127, 0, 0, last);
+        let held = |last: u8| SocketAddr::from((ip(last), 7000));
+        let (one, other) = (leased_card(1, ip(3)), leased_card(2, ip(2)));
+        let saved = Published {
+            certificate: "node".into(),
+            mac: one.mac,
+            address: held(1),
+            left: None,
+        };
+        let left = still_left(None, Some(&saved), &other, &[other], held(1), held(2));
+        assert_eq!(left, Some(one.mac));
+        let both = [other, one];
+        let left = still_left(left, Some(&saved), &one, &both, held(1), held(3));
+        assert_eq!(left, Some(one.mac), "forgotten before the cluster has it back there");
+        assert_eq!(
+            still_left(left, Some(&saved), &one, &both, held(2), held(3)),
+            Some(one.mac)
+        );
+        assert_eq!(still_left(left, Some(&saved), &one, &both, held(3), held(3)), None);
+        // Even where it was: the recorded card is there, and is the node's rather than the first with a lease.
+        let pick = |live: &[crate::init::Lease]| publishing_card(Some(&saved), held(2), 7000, live, true, false);
+        assert_eq!(pick(&both), Some(one));
+        // Two cards that say they are it are none.
+        assert_eq!(only(&[one, other, leased_card(1, ip(4))], one.mac), None);
+        assert_eq!(only(&both, one.mac), Some(one));
+        // A record of a kithd before this one has no card that was left.
+        let text = r#"{"certificate":"node","mac":[1,1,1,1,1,1],"address":"127.0.0.1:7000"}"#;
+        assert!(serde_json::from_str::<Published>(text).unwrap() == saved);
     }
 
     #[test]
@@ -3044,6 +3105,7 @@ pub(crate) mod pinned_peer {
             certificate: "previous".into(),
             mac: [1; 6],
             address: held,
+            left: None,
         };
         assert!(selected_lease(Some(&old), held, 7000, &[card]).is_some());
     }
@@ -3289,6 +3351,7 @@ pub(crate) mod pinned_peer {
             certificate: pb,
             mac: card.mac,
             address: local,
+            left: None,
         };
         std::fs::write(dir.join("published-lease.json"), serde_json::to_vec(&record).unwrap()).unwrap();
         let (_lease, hears) = tokio::sync::watch::channel(vec![card]);
@@ -3463,9 +3526,19 @@ pub(crate) mod pinned_peer {
     /// card has a lease again, and then at that one's, not for good on a network that may be nobody's.
     #[tokio::test]
     async fn a_node_goes_back_to_its_recorded_card_once_that_has_a_lease() {
+        goes_back("lease-back", false).await;
+    }
+
+    /// The owner starts a node again that nobody reaches: the other card is the recorded one by then.
+    #[tokio::test]
+    async fn a_node_started_again_goes_back_to_the_card_it_left() {
+        goes_back("lease-back-again", true).await;
+    }
+
+    async fn goes_back(name: &str, started_again: bool) {
         use std::net::Ipv4Addr;
         let ca = pki::Ca::create().unwrap();
-        let shared = shared_of("lease-back", Cluster::new(node(&ca, "a"), Some(ca)).unwrap(), &[]).await;
+        let shared = shared_of(name, Cluster::new(node(&ca, "a"), Some(ca)).unwrap(), &[]).await;
         let dir = crate::scratch::Scratch::new("lease");
         let port = 7000;
         let ip = |last: u8| Ipv4Addr::new(127, 0, 0, last);
@@ -3486,6 +3559,7 @@ pub(crate) mod pinned_peer {
             certificate: print.clone(),
             mac: [1; 6],
             address: at(1),
+            left: None,
         };
         let file = dir.join("published-lease.json");
         std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -3509,10 +3583,24 @@ pub(crate) mod pinned_peer {
                 .await
                 .unwrap_or_else(|_| panic!("not at card {card}'s address"));
         };
+        if started_again {
+            let (stop, stopping) = tokio::sync::watch::channel(false);
+            let first = async {
+                settles(2, 2).await;
+                stop.send_replace(true);
+            };
+            let hears = leased.subscribe();
+            tokio::join!(follow_lease(&shared, "a", port, None, &dir, hears, stopping), first);
+        }
         let drive = async {
+            settles(2, 2).await;
+            // (It is there a while: the card it left has no lease yet.)
+            tokio::time::sleep(Duration::from_millis(300)).await;
             settles(2, 2).await;
             leased.send_replace(vec![leased_card(2, ip(2)), leased_card(1, ip(3))]);
             settles(1, 3).await;
+            let kept: Published = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(kept.left, None, "it is back");
             // Back there it stays, whatever the other card gets.
             leased.send_replace(vec![leased_card(2, ip(4)), leased_card(1, ip(3))]);
             tokio::time::sleep(Duration::from_millis(300)).await;
