@@ -637,6 +637,18 @@ const missingEndpoint = async () => { throw Object.assign(new Error('not found')
 // The name and the warning are separate. A remote machine supplies no display text.
 const accessReport = (accessUnconfirmed) => ({ kind: 'Node', status: { state: 'ready', address: 'local', accessUnconfirmed } });
 assert.equal(summary(accessReport(true)), 'ready at local, node reports unconfirmed access');
+
+// A Cluster says every copy of its CA's key that may have left, and that it has more than one admin.
+{
+  const cluster = (status) => ({ kind: 'Cluster', metadata: { name: 'home' }, spec: {}, status });
+  const copy = (at) => ({ at, entry: 9, node: 'elm', recipient: '9a2db2e23f1504cd', signer: 'ab', digest: 'cd' });
+  assert.equal(summary(cluster(undefined)), '');
+  assert.equal(summary(cluster({ adminKeys: { home: 'ab' } })), '');
+  assert.equal(summary(cluster({ caCopies: [copy(1800000000)] })),
+    "a copy of the CA's key may have left elm at 2027-01-15 08:00 UTC for recipient 9a2db2e23f1504cd");
+  assert.equal(summary(cluster({ caCopies: [copy(1), copy(1800000000)], adminKeys: { home: 'ab', other: 'cd' } })),
+    "2 copies of the CA's key may have left, the last elm at 2027-01-15 08:00 UTC for recipient 9a2db2e23f1504cd; 2 admin keys: home, other");
+}
 assert.equal(summary(accessReport(false)), 'ready at local');
 assert.equal(summary(accessReport('untrusted')), 'ready at local');
 assert.equal(summary({ ...accessReport(true), kind: 'Service' }), 'ready at local');

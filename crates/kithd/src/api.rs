@@ -90,6 +90,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     router
         .route("/v1/apply", post(apply))
         .route("/v1/store/backup/{name}", post(crate::store_copy::export))
+        .route("/v1/ca/backup/{name}", post(crate::store_copy::ca::export))
         .route("/v1/signing", get(crate::access_sign::signing))
         .route("/v1/watch", get(watch))
         .route("/v1/resources", get(list))
@@ -490,6 +491,41 @@ fn seen<'a>(
         grants.may(&verb, &resource.kind, namespace, name)
     };
     store.list(kind).filter(may)
+}
+
+/// `resource` as whoever reads it is shown it: in a Cluster's status, the copies of the CA's key that may have
+/// left (`caCopies`) and, where more than one Cluster has an admin's key, each of those by name (`adminKeys`),
+/// for each signs as the admin. Both are of the store itself: what a status in it says of them is never shown,
+/// and `/v1/cluster` says them where there is no Cluster left.
+fn shown<'a>(store: &Store, resource: &'a Resource) -> std::borrow::Cow<'a, Resource> {
+    let mut shown = std::borrow::Cow::Borrowed(resource);
+    if resource.kind != "Cluster" {
+        return shown;
+    }
+    let keys = crate::access_sign::admin_keys_by_cluster(store);
+    let own = [
+        (
+            "caCopies",
+            (!store.ca_copies().is_empty()).then(|| serde_json::json!(store.ca_copies())),
+        ),
+        ("adminKeys", (keys.len() > 1).then(|| serde_json::json!(keys))),
+    ];
+    for (field, value) in own {
+        let said = resource.status.as_ref().and_then(|status| status.get(field));
+        if said.is_none() && value.is_none() {
+            continue;
+        }
+        let status = shown.to_mut().status.get_or_insert_with(|| serde_json::json!({}));
+        if !status.is_object() {
+            *status = serde_json::json!({});
+        }
+        let status = status.as_object_mut().expect("made one just now");
+        match value {
+            Some(value) => drop(status.insert(field.into(), value)),
+            None => drop(status.remove(field)),
+        }
+    }
+    shown
 }
 
 /// Make a change, and write down who did and how it went. On a task of its own: a
@@ -1046,7 +1082,9 @@ async fn list(
     let kind = options.kind.as_deref();
     sight(&shared, &caller, Verb::List, kind)?;
     read(&shared, |store| {
-        Ok(seen(store, &caller, Verb::List, kind).cloned().collect())
+        Ok(seen(store, &caller, Verb::List, kind)
+            .map(|resource| shown(store, resource).into_owned())
+            .collect())
     })
 }
 
@@ -1196,25 +1234,30 @@ async fn watch(
             "generation": now,
             "instance": own,
             // (What it may see is asked again here: the wait may have been long.)
-            "resources": seen(store, &caller, Verb::Watch, kind).collect::<Vec<_>>(),
+            "resources": seen(store, &caller, Verb::Watch, kind)
+                .map(|resource| shown(store, resource))
+                .collect::<Vec<_>>(),
         }))
     })
 }
 
 /// What a `watch` delta holds for `moved` (the keys changed since): the changed resources of
 /// `kind` that `caller` may watch, and the keys of those it may watch that are gone. `None` where
-/// what a caller may see may have changed (a Role, a RoleBinding or an Identity moved): then the
+/// what a caller may see may have changed (a Role, a RoleBinding or an Identity moved; or a Cluster, which
+/// says the admin's keys of the others too, [`shown`]): then the
 /// whole list is the answer.
 fn delta_of<'a>(
     store: &'a Store,
     caller: &Caller,
     kind: Option<&str>,
     moved: &std::collections::BTreeSet<&str>,
-) -> Option<(Vec<&'a Resource>, Vec<String>)> {
-    if moved
-        .iter()
-        .any(|key| matches!(key.split('/').next(), Some("Role" | "RoleBinding" | "Identity")))
-    {
+) -> Option<(Vec<std::borrow::Cow<'a, Resource>>, Vec<String>)> {
+    if moved.iter().any(|key| {
+        matches!(
+            key.split('/').next(),
+            Some("Role" | "RoleBinding" | "Identity" | "Cluster")
+        )
+    }) {
         return None;
     }
     let grants = Grants::of(caller, store);
@@ -1234,7 +1277,7 @@ fn delta_of<'a>(
             Some(resource) => {
                 let (namespace, name) = (resource.metadata.namespace.as_deref(), resource.metadata.name.as_str());
                 if grants.may(&Verb::Watch, &resource.kind, namespace, Some(name)) {
-                    changed.push(resource);
+                    changed.push(shown(store, resource));
                 }
             }
             None => {
@@ -1293,7 +1336,10 @@ async fn get_one(
     Path(key): Path<String>,
 ) -> Reply<Resource> {
     permit_key(&shared, &caller, Verb::Get, &key)?;
-    read(&shared, |store| store.get(&key).cloned().ok_or(Error::NotFound(key)))
+    read(&shared, |store| match store.get(&key) {
+        Some(resource) => Ok(shown(store, resource).into_owned()),
+        None => Err(Error::NotFound(key)),
+    })
 }
 
 #[derive(Deserialize)]
@@ -3536,6 +3582,51 @@ spec: {}
             Ok(Json(reply)) => reply,
             Err(_) => panic!("the watch was refused"),
         }
+    }
+
+    /// What a Cluster shows of the CA's copies and of the admin's keys is the store's: a status that says
+    /// otherwise, or says it where there is none, is not shown.
+    #[test]
+    fn a_cluster_shows_the_stores_record_whatever_its_status_says() {
+        use serde_json::json;
+        let cluster = |name: &str| -> Resource {
+            serde_json::from_value(json!({
+                "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": name },
+                "spec": { "adminKey": "ab".repeat(32) },
+            }))
+            .unwrap()
+        };
+        let mut store = Store::default();
+        store.apply(cluster("home")).unwrap();
+        let status = |store: &Store| shown(store, store.get("Cluster/home").unwrap()).status.clone();
+        assert_eq!(status(&store), None);
+        let forged = json!({ "home": { "holder": "elm" }, "caCopies": [], "adminKeys": { "x": "y" } });
+        store.set_status("Cluster/home", Some(forged)).unwrap();
+        assert_eq!(status(&store), Some(json!({ "home": { "holder": "elm" } })));
+        let copy = kith_api::store::CaCopy {
+            at: 1,
+            entry: 2,
+            node: "elm".into(),
+            recipient: "9a2d".into(),
+            signer: "ab".repeat(32),
+            digest: "cd".repeat(32),
+        };
+        store.ca_copied(copy.clone()).unwrap();
+        store.apply(cluster("other")).unwrap();
+        let said = status(&store).unwrap();
+        assert_eq!(
+            (&said["caCopies"], &said["home"]["holder"]),
+            (&json!([copy]), &json!("elm"))
+        );
+        assert_eq!(
+            said["adminKeys"],
+            json!({ "home": "ab".repeat(32), "other": "ab".repeat(32) })
+        );
+        // Written nowhere: what a reader sends back leaves the store's own status as it was.
+        assert_eq!(
+            store.get("Cluster/home").unwrap().status.as_ref().unwrap()["caCopies"],
+            json!([])
+        );
     }
 
     /// One changed key should cost one resource on the wire, even for a large list.

@@ -220,7 +220,8 @@ const FOR_IDENTITIES: [&str; 31] = [
 pub fn for_identities(path: &str) -> bool {
     // Only the direct voter route. Its handler also requires an admin
     // signature on TLS, even if the cluster takes ordinary writes unsigned.
-    if kith_api::store_copy(path) {
+    // So is the one route to the node that holds the CA.
+    if kith_api::store_copy(path) || kith_api::ca_copy(path).is_some() {
         return true;
     }
     // (The forge route of a test build: the admin's, as it checks for itself.)
@@ -621,7 +622,18 @@ mod tests {
                         | "/v1/migrate/{*key}"
                         | "/v1/volume-move/{namespace}/{name}"
                 );
-                if path == "/v1/store/backup/{name}" {
+                if path == "/v1/ca/backup/{name}" {
+                    assert!(for_identities("/v1/ca/backup/elm"));
+                    for other in [
+                        "/v1/ca",
+                        "/v1/ca/lan",
+                        "/v1/ca/mdns",
+                        "/v1/ca/backup/",
+                        "/v1/ca/backup/elm/more",
+                    ] {
+                        assert!(!for_identities(other), "{other}");
+                    }
+                } else if path == "/v1/store/backup/{name}" {
                     assert!(for_identities("/v1/store/backup/elm"));
                     assert!(!for_identities("/v1/store"));
                     assert!(!for_identities("/v1/store/backup/"));
@@ -632,7 +644,7 @@ mod tests {
                 seen.insert(path);
             }
         }
-        assert!(seen.contains("/v1/store/backup/{name}"));
+        assert!(seen.contains("/v1/store/backup/{name}") && seen.contains("/v1/ca/backup/{name}"));
         assert!(seen.contains("/v1/volume-move/{namespace}/{name}"));
         assert!(!for_identities("/v1/volume-move/default/data"));
         assert!(seen.contains("/v1/seats/{name}/activity"));

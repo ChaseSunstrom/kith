@@ -2042,6 +2042,8 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
             ];
             let format = raft::tend_format(shared.clone(), stopping.clone());
             let state = shared.logs.parent().unwrap_or(&shared.logs).to_path_buf();
+            // (In `pki`, whose files are the serving part's: `split::serving_owns`.)
+            let told = state.join("pki/ca-copies.told");
             let sampler = metrics::run(state, stopping.clone());
             // (Only a machine's first process keeps its clock: on another system something else does.)
             let clock = async {
@@ -2053,6 +2055,7 @@ fn serve(mut args: Args, rt: tokio::runtime::Runtime, opened: Opened) -> Result<
                 say_serves(shared.clone(), says, ports.waiting(), stopping.clone()),
                 format,
                 continuity::tend(shared.clone(), stopping.clone()),
+                store_copy::ca::tend(shared.clone(), told, stopping.clone()),
                 sampler,
                 clock
             );

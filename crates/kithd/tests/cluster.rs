@@ -6159,3 +6159,392 @@ fn store_copy_three_voters_under_required_signing() {
             .starts_with(b"kith-restore-"))
     );
 }
+
+/// `kithd store-key NAME` in `dir`: the public key of a recipient made up here.
+fn recipient_in(dir: &Path, name: &str) -> String {
+    let made = Command::new(env!("CARGO_BIN_EXE_kithd"))
+        .current_dir(dir)
+        .args(["store-key", name])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    String::from_utf8(made.stdout).unwrap().trim().to_owned()
+}
+
+/// A copy of the CA asked at `node`'s own socket, of the node the path names, with `header` (none: unsigned):
+/// the status, and what came (a sealed copy is no text).
+fn ca_copy(node: &Node, path: &str, header: Option<&str>, body: &str) -> (String, Vec<u8>) {
+    let mut curl = Command::new("curl");
+    curl.current_dir(&node.dir)
+        .args(["--unix-socket", "kithd.sock", "--output", "answer"]);
+    let _ = std::fs::remove_file(node.dir.join("answer"));
+    let headers: Vec<_> = header.map(|header| ("x-kith-signed", header)).into_iter().collect();
+    let (code, _) = ask(curl, "POST", &format!("http://kithd{path}"), &headers, Some(body));
+    (code, std::fs::read(node.dir.join("answer")).unwrap_or_default())
+}
+
+/// Saves what came as `dir`/`name`, without the digest before it: that digest.
+fn save_copy(dir: &Path, name: &str, came: &[u8]) -> String {
+    let (line, sealed) = came.split_at(65);
+    std::fs::write(dir.join(name), sealed).unwrap();
+    String::from_utf8(line[..64].to_vec()).unwrap()
+}
+
+/// `kithd verify-ca` of `dir`/`name` with the key in the file `key`: whether it holds, and what it says.
+fn verify_ca(dir: &Path, name: &str, key: &str, digest: &str) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_kithd"))
+        .current_dir(dir)
+        .args(["verify-ca", name, "--key", key, "--sha256", digest])
+        .output()
+        .unwrap();
+    let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+    (out.status.success(), said)
+}
+
+/// Every file under `dir` but those of `but` that has `secret` in it.
+fn files_with(dir: &Path, secret: &[u8], but: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        if kind.is_dir() && path != but {
+            found.extend(files_with(&path, secret, but));
+        } else if kind.is_file()
+            && std::fs::read(&path).is_ok_and(|bytes| bytes.windows(secret.len()).any(|part| part == secret))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The copy of the CA is given by the node that holds it alone, which need not lead, on the admin's signature
+/// alone, and every node keeps a record that outlives the Cluster.
+#[test]
+fn a_ca_copy_is_given_by_its_holder_alone_and_recorded_on_every_node() {
+    let (mut alpha, mut beta, mut gamma, id, key) = three_with_admin("ca_copy");
+    let status = |node: &Node| -> serde_json::Value {
+        let out = Command::new("curl")
+            .current_dir(&node.dir)
+            .args(["-s", "--unix-socket", "kithd.sock", "http://kithd/v1/cluster"])
+            .output()
+            .unwrap();
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    };
+    wait_for("the format of the record", || {
+        status(&alpha)["storeFormat"].as_u64() >= Some(11)
+    });
+    // The holder follows: another node leads once it was away.
+    alpha.stop();
+    wait_for("another leader", || {
+        status(&beta)["leader"].as_str().is_some_and(|name| name != "alpha")
+    });
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    wait_for("alpha to follow it", || {
+        status(&alpha)["leader"].as_str().is_some_and(|name| name != "alpha")
+    });
+
+    let recipient = recipient_in(&alpha.dir, "recovery");
+    let body = serde_json::to_string(&recipient).unwrap();
+    let path = "/v1/ca/backup/alpha";
+    let sign = |target: &str, path: &str, nonce| signed_by_admin(&id, target, "POST", path, body.as_bytes(), nonce);
+    let refused = |node: &Node, path: &str, header: Option<&str>, body: &str, code: &str, why: &str| {
+        let (got, said) = ca_copy(node, path, header, body);
+        let said = String::from_utf8_lossy(&said);
+        assert!(got == code && said.contains(why), "{path}: {got} {said}");
+    };
+    let copies = |node: &Node| status(node)["caCopies"].as_array().map_or(9, Vec::len);
+
+    let alone = "on the admin's signature alone";
+    refused(&alpha, path, None, &body, "403", alone);
+    refused(
+        &beta,
+        path,
+        Some(&sign("*", path, 900)),
+        &body,
+        "409",
+        "node alpha holds the CA",
+    );
+    let of_beta = "/v1/ca/backup/beta";
+    refused(
+        &beta,
+        of_beta,
+        Some(&sign("*", of_beta, 901)),
+        &body,
+        "409",
+        "node alpha holds the CA",
+    );
+    refused(
+        &alpha,
+        of_beta,
+        Some(&sign("*", of_beta, 902)),
+        &body,
+        "409",
+        "asked for the CA of beta",
+    );
+    refused(
+        &alpha,
+        path,
+        Some(&sign("alpha", path, 903)),
+        &body,
+        "403",
+        "signed for every node",
+    );
+    // Another recipient than the one signed for, another cluster's signature, and no key at all.
+    let mallory = serde_json::to_string(&recipient_in(&alpha.dir, "mallory")).unwrap();
+    refused(&alpha, path, Some(&sign("*", path, 904)), &mallory, "403", alone);
+    let foreign = signed_by_admin(&"0".repeat(64), "*", "POST", path, body.as_bytes(), 905);
+    refused(&alpha, path, Some(&foreign), &body, "403", alone);
+    let none = serde_json::to_string(&"0".repeat(64)).unwrap();
+    let header = signed_by_admin(&id, "*", "POST", path, none.as_bytes(), 906);
+    refused(&alpha, path, Some(&header), &none, "400", "recipient public key");
+    assert_eq!(
+        [&alpha, &beta, &gamma].map(copies),
+        [0; 3],
+        "a refusal leaves no record"
+    );
+    assert!(beta.ok(&["node", "status"]).contains("CA copies: none"));
+
+    let header = sign("*", path, 910);
+    let (code, came) = ca_copy(&alpha, path, Some(&header), &body);
+    assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
+    let digest = save_copy(&alpha.dir, "ca.copy", &came);
+    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest);
+    assert!(good && said.contains(&id) && said.contains("from alpha"), "{said}");
+    assert!(!verify_ca(&alpha.dir, "ca.copy", "mallory", &digest).0);
+    // The same request again is not another copy.
+    refused(&alpha, path, Some(&header), &body, "403", alone);
+
+    let nodes = [&alpha, &beta, &gamma];
+    wait_for("each node's record of the copy", || {
+        nodes
+            .iter()
+            .all(|node| copies(node) == 1 && node.console().matches("may have left node alpha").count() == 1)
+    });
+    for node in nodes {
+        let said = node.ok(&["node", "status"]);
+        assert!(said.contains("CA copies: 1") && said.contains(&digest), "{said}");
+        assert!(said.contains(&format!("signed by admin key {}", &key[..16])), "{said}");
+        let audit = std::fs::read_to_string(node.dir.join("state/audit.log")).unwrap();
+        assert!(audit.contains("\"ca-copy\"") && audit.contains(&digest), "{audit}");
+        assert!(
+            node.ok(&["get", "cluster"])
+                .contains("a copy of the CA's key may have left")
+        );
+    }
+
+    // A status that somebody writes in the Cluster does not show, and the Cluster deleted takes nothing with it.
+    let shown: serde_json::Value = serde_json::from_str(&beta.ok(&["get", "cluster/home", "-o", "json"])).unwrap();
+    let shown = shown.get(0).unwrap_or(&shown);
+    assert_eq!(shown["status"]["caCopies"][0]["digest"], digest, "{shown}");
+    let gone = "/v1/resources/Cluster/home";
+    let header = signed_by_admin(&id, "*", "DELETE", gone, b"", 920);
+    let mut curl = Command::new("curl");
+    curl.current_dir(&alpha.dir).args(["--unix-socket", "kithd.sock"]);
+    let deleted = ask(
+        curl,
+        "DELETE",
+        &format!("http://kithd{gone}"),
+        &[("x-kith-signed", &header)],
+        None,
+    );
+    assert_eq!(deleted.0, "200", "{}", deleted.1);
+    refused(
+        &alpha,
+        path,
+        Some(&sign("*", path, 921)),
+        &body,
+        "403",
+        "kith admin key",
+    );
+    assert_eq!(nodes.map(copies), [1; 3]);
+
+    // No majority to record it: no copy.
+    alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    beta.stop();
+    gamma.stop();
+    let (code, came) = ca_copy(&alpha, path, Some(&sign("*", path, 930)), &body);
+    let said = String::from_utf8_lossy(&came);
+    assert!(code == "503" && said.contains("no copy was given"), "{code} {said}");
+
+    // The key is on alpha's disk where it always was, and nowhere else: no log, audit, store or answer has it.
+    let pki = alpha.dir.join("state/pki");
+    let pem = std::fs::read_to_string(pki.join("ca.key")).unwrap();
+    let secret = pem.lines().nth(1).unwrap().as_bytes();
+    assert_eq!(files_with(&pki, secret, Path::new("")), [pki.join("ca.key")]);
+    let test = alpha.dir.parent().unwrap();
+    assert_eq!(files_with(test, secret, &pki), Vec::<PathBuf>::new());
+}
+
+/// The admin's signature is not enough where the node's own policy, which no API reaches, has `ca-copy` off.
+#[test]
+fn a_hardened_node_gives_a_ca_copy_only_where_its_policy_names_it() {
+    use ring::signature::KeyPair;
+    let policy = |words: &'static str| ["--node-policy", words];
+    let mut alpha = Node::start("ca_copy_policy", "alpha", &policy("hardened"));
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let token = alpha.ok(&["node", "token"]);
+    let id = token.trim().split('.').nth(2).unwrap().to_string();
+    let key: String = admin_key()
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cluster =
+        format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
+    std::fs::write(alpha.dir.join("cluster.yaml"), &cluster).unwrap();
+    alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    wait_for("the format of the record", || {
+        alpha.ok(&["node", "status"]).contains("store format: 11")
+    });
+    let recipient = recipient_in(&alpha.dir, "recovery");
+    let body = serde_json::to_string(&recipient).unwrap();
+    let path = "/v1/ca/backup/alpha";
+    let sign = |nonce| signed_by_admin(&id, "*", "POST", path, body.as_bytes(), nonce);
+    let (code, said) = ca_copy(&alpha, path, Some(&sign(1)), &body);
+    let said = String::from_utf8_lossy(&said);
+    assert!(code == "403" && said.contains("--node-policy ca-copy"), "{code} {said}");
+    assert!(alpha.ok(&["node", "status"]).contains("CA copies: none"));
+
+    // A second Cluster's key signs too, and both are named.
+    assert_eq!(
+        as_admin(&alpha, &id, "/v1/apply", 2, &serde_json::to_string(&[serde_json::json!({
+            "apiVersion": "kith.dev/v1", "kind": "Cluster", "metadata": { "name": "second" }, "spec": { "adminKey": "cd".repeat(32) },
+        })]).unwrap()).0,
+        "200"
+    );
+    let (_, _, said) = alpha.kith(&["node", "status"]);
+    assert!(
+        said.contains("2 Clusters have an admin key") && said.contains("second (cdcdcdcdcdcdcdcd)"),
+        "{said}"
+    );
+    assert!(alpha.ok(&["get", "cluster"]).contains("2 admin keys: home"));
+
+    alpha.stop();
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &policy("hardened,ca-copy"));
+    wait_for("alpha to serve again", || {
+        alpha.kith(&["node", "status"]).1.contains("leader:    alpha")
+    });
+    let (code, came) = ca_copy(&alpha, path, Some(&sign(3)), &body);
+    assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
+    let digest = save_copy(&alpha.dir, "ca.copy", &came);
+    assert!(verify_ca(&alpha.dir, "ca.copy", "recovery", &digest).0);
+}
+
+/// The rehearsal, with made-up keys: the node that held the CA has lost it, and has it back from the copy alone.
+/// The cluster is the same one: its id, and so the admin's key, the certificates it gave out, the signed entries
+/// of its log, its local roots, and a node can join.
+#[test]
+fn a_ca_copy_brings_back_the_ca_of_the_same_cluster() {
+    use ring::signature::KeyPair;
+    let test = "ca_copy_back";
+    let mut alpha = Node::start(test, "alpha", &[]);
+    wait_for("alpha to list itself", || {
+        alpha.kith(&["get", "node"]).0 == 0 && alpha.nodes().len() == 1
+    });
+    let id = alpha
+        .ok(&["node", "token"])
+        .trim()
+        .split('.')
+        .nth(2)
+        .unwrap()
+        .to_string();
+    let key: String = admin_key()
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cluster =
+        format!("apiVersion: kith.dev/v1\nkind: Cluster\nmetadata: {{ name: home }}\nspec: {{ adminKey: {key} }}\n");
+    std::fs::write(alpha.dir.join("cluster.yaml"), cluster).unwrap();
+    alpha.ok(&["apply", "-f", "cluster.yaml"]);
+    std::fs::create_dir(alpha.dir.join("alice")).unwrap();
+    alpha.ok(&["identity", "cert", "alice", "--out", "alice"]);
+    wait_for("the format of the record", || {
+        alpha.ok(&["node", "status"]).contains("store format: 11")
+    });
+    let map = |name: &str| {
+        serde_json::json!([{ "apiVersion": "kith.dev/v1", "kind": "ConfigMap", "metadata": { "name": name }, "spec": { "data": { "a": "b" } } }])
+            .to_string()
+    };
+    assert_eq!(as_admin(&alpha, &id, "/v1/apply", 1, &map("before")).0, "200");
+    let roots = [alpha.ok(&["ca", "export"]), alpha.ok(&["ca", "export", "--mdns"])];
+    let recipient = recipient_in(&alpha.dir, "recovery");
+    let body = serde_json::to_string(&recipient).unwrap();
+    let path = "/v1/ca/backup/alpha";
+    let header = signed_by_admin(&id, "*", "POST", path, body.as_bytes(), 2);
+    let (code, came) = ca_copy(&alpha, path, Some(&header), &body);
+    assert_eq!(code, "200", "{}", String::from_utf8_lossy(&came));
+    let digest = save_copy(&alpha.dir, "ca.copy", &came);
+    let (good, said) = verify_ca(&alpha.dir, "ca.copy", "recovery", &digest);
+    assert!(good && said.contains("inside: ca.key, lan.key, lan-ca.key"), "{said}");
+    alpha.stop();
+
+    // A new directory: the store and the node's own identity of the old one, and of the CA what the copy has.
+    let (old, new) = (alpha.dir.join("state"), alpha.dir.join("restored"));
+    let pki = new.join("pki");
+    std::fs::create_dir_all(&pki).unwrap();
+    let copied = Command::new("cp")
+        .arg("-r")
+        .arg(old.join("raft"))
+        .arg(&new)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    for file in ["name", "node.key", "node.crt"] {
+        std::fs::copy(old.join("pki").join(file), pki.join(file)).unwrap();
+    }
+    let secret: [u8; 32] = std::fs::read(alpha.dir.join("recovery")).unwrap().try_into().unwrap();
+    let clear = crypto_box::SecretKey::from_bytes(secret).unseal(&came[65..]).unwrap();
+    let clear = String::from_utf8(clear).unwrap();
+    let mut rest = clear
+        .strip_prefix(&format!("kith ca 1\n{id}\nalpha\n"))
+        .expect("the format");
+    while let Some((line, after)) = rest.split_once('\n') {
+        let (name, length) = line.split_once(' ').unwrap();
+        let (text, after) = after.split_at(length.parse().unwrap());
+        assert_eq!(
+            text,
+            std::fs::read_to_string(old.join("pki").join(name)).unwrap(),
+            "{name}"
+        );
+        std::fs::write(pki.join(name), text).unwrap();
+        rest = after;
+    }
+    std::fs::rename(&old, alpha.dir.join("lost")).unwrap();
+    std::fs::rename(&new, &old).unwrap();
+
+    let said_before = alpha.console().len();
+    alpha.child = Node::spawn(&alpha.dir, "alpha", alpha.port, &[]);
+    wait_for("the restored node to serve", || {
+        alpha.kith(&["node", "status"]).1.contains("leader:    alpha")
+    });
+    let status = alpha.ok(&["node", "status"]);
+    assert!(status.contains("CA copies: 1") && status.contains(&digest), "{status}");
+    assert!(alpha.ok(&["get", "configmap/before"]).contains("before"));
+    // The same passphrase's key, over a certificate the old CA gave: both hold.
+    let mut curl = Command::new("curl");
+    curl.current_dir(alpha.dir.join("alice"))
+        .args(["--cert", "alice.crt", "--key", "alice.key"]);
+    let body = map("after");
+    let header = signed_by_admin(&id, "*", "POST", "/v1/apply", body.as_bytes(), 3);
+    let url = format!("https://{}/v1/apply", alpha.address());
+    let (code, said) = ask(curl, "POST", &url, &[("x-kith-signed", &header)], Some(&body));
+    assert_eq!(code, "200", "{said}");
+    assert_eq!(
+        [alpha.ok(&["ca", "export"]), alpha.ok(&["ca", "export", "--mdns"])],
+        roots
+    );
+    let token = alpha.ok(&["node", "token"]);
+    assert_eq!(token.trim().split('.').nth(2), Some(id.as_str()));
+    let beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
+    wait_for("beta to join and have the store", || {
+        beta.kith(&["get", "configmap/after"]).0 == 0 && beta.nodes().len() == 2
+    });
+    assert!(beta.ok(&["node", "status"]).contains("CA copies: 1"));
+    let console = alpha.console();
+    assert!(!console[said_before..].contains("refused: a signed entry"), "{console}");
+}

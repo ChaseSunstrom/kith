@@ -1247,6 +1247,34 @@ fn over_tls_a_rollback_of_the_cluster_says_what_it_does_to_who_signs() {
     assert!(said.contains("does not show what this rollback"), "{said}");
 }
 
+/// The CA's own key: the admin signs for the node that holds it and for the recipient, wherever it is asked.
+#[test]
+fn ca_backup_signs_the_recipient_and_the_node_that_holds_the_ca() {
+    fn check(kithd: Kithd) {
+        let recipient = "ab".repeat(32);
+        let args = |more: &[&'static str]| {
+            let args = ["ca", "backup", "--recipient", "RECIPIENT", "--output", "copy"];
+            let args = args.iter().chain(more).map(|arg| arg.replace("RECIPIENT", &recipient));
+            args.collect::<Vec<_>>()
+        };
+        let named = args(&["--node", "elm"]);
+        let named: Vec<&str> = named.iter().map(String::as_str).collect();
+        let (done, _, changes) = kithd.kith(&named, &format!("{PASSPHRASE}\n"));
+        // (What the stand-in answers is no copy.)
+        assert!(!done && !kithd.dir.join("copy").exists());
+        let [one] = changes.as_slice() else {
+            panic!("expected one request: {changes:?}");
+        };
+        assert_eq!((one.method.as_str(), one.path.as_str()), ("POST", "/v1/ca/backup/elm"));
+        assert_eq!(serde_json::from_str::<String>(&one.body).unwrap(), recipient);
+        assert!(one.is_signed(&kithd.id));
+    }
+
+    check(Kithd::at_socket("ca-copy"));
+    #[cfg(feature = "remote")]
+    check(Kithd::over_tls("ca-copy-tls", false));
+}
+
 #[test]
 fn store_backup_signs_the_recipient_and_one_voter_without_relay() {
     fn check(kithd: Kithd) {

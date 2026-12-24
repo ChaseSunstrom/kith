@@ -1,5 +1,5 @@
 //! The server never sees the recipient's private key or the local filename.
-use crate::{Backend, fail, raw, signing};
+use crate::{Backend, Kithd, fail, raw, request, signing};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -10,15 +10,55 @@ pub fn backup(backend: Backend, node: &str, recipient: &str, output: &Path) -> R
         return fail("store backup needs a running voter");
     };
     kith_api::check_name(node).or_else(fail)?;
+    check(recipient, output)?;
+    fetch(&kithd, &format!("/v1/store/backup/{node}"), node, recipient, output)
+}
+
+/// `kith ca backup`: the same for the cluster's CA, of the node that holds it. Which one that is, the Nodes say;
+/// `node` names it where they cannot be listed.
+pub fn ca_backup(backend: Backend, node: Option<String>, recipient: &str, output: &Path) -> Result<(), String> {
+    let Backend::Daemon(kithd) = backend.typed() else {
+        return fail("the CA is kithd's: leave out --store");
+    };
+    check(recipient, output)?;
+    let node = match node {
+        Some(node) => node,
+        None => {
+            let nodes: Vec<serde_json::Value> = request(&kithd, "GET", "/v1/resources?kind=Node", b"")
+                .map_err(|e| format!("{e}\n(note: --node NAME names the node that holds the CA)"))?;
+            let holder = nodes.iter().find(|node| node["status"]["ca"] == true);
+            let holder = holder.and_then(|node| node["metadata"]["name"].as_str());
+            match holder {
+                Some(name) => name.to_string(),
+                None => return fail("no Node says that it holds the CA: name it with --node"),
+            }
+        }
+    };
+    kith_api::check_name(&node).or_else(fail)?;
+    fetch(&kithd, &format!("/v1/ca/backup/{node}"), &node, recipient, output)?;
+    let _ = writeln!(
+        std::io::stderr(),
+        "Whoever has this file and the recovery key is this cluster's CA, for good: keep the two apart.\n\
+         Check it now: kithd verify-ca {} --key FILE --sha256 DIGEST",
+        output.display()
+    );
+    Ok(())
+}
+
+fn check(recipient: &str, output: &Path) -> Result<(), String> {
     if recipient.len() != 64 || !recipient.bytes().all(|b| b.is_ascii_hexdigit()) {
         return fail("use the public recipient key printed by kithd store-key");
     }
     if output.try_exists().or_else(fail)? {
         return fail("backup destination already exists");
     }
-    let path = format!("/v1/store/backup/{node}");
+    Ok(())
+}
+
+/// Asks `path` for what is sealed for `recipient`, and saves it as `output` once it is whole.
+fn fetch(kithd: &Kithd, path: &str, node: &str, recipient: &str, output: &Path) -> Result<(), String> {
     let body = serde_json::to_vec(recipient).or_else(fail)?;
-    let response = raw(&kithd, "POST", &path, &body)?;
+    let response = raw(kithd, "POST", path, &body)?;
     let Some((line, bytes)) = response.split_at_checked(65) else {
         return fail("incomplete backup response");
     };
@@ -36,6 +76,51 @@ pub fn backup(backend: Backend, node: &str, recipient: &str, output: &Path) -> R
         bytes.len()
     );
     writeln!(std::io::stdout(), "{digest}").or_else(fail)
+}
+
+/// The copies of the CA's key that a status says may have left (`caCopies`), a line for each, oldest first.
+pub fn ca_copies(status: &serde_json::Value) -> Vec<String> {
+    let clean = |value: &serde_json::Value, most: usize| -> String {
+        let text = value.as_str().unwrap_or("?").chars().filter(|c| !c.is_control());
+        text.take(most).collect()
+    };
+    let copies = status["caCopies"].as_array().into_iter().flatten();
+    copies
+        .map(|copy| {
+            format!(
+                "{} from {} for recipient {}, signed by admin key {}, sha256 {}",
+                crate::rfc3339(copy["at"].as_u64().unwrap_or(0)),
+                clean(&copy["node"], 63),
+                clean(&copy["recipient"], 16),
+                clean(&copy["signer"], 16),
+                clean(&copy["digest"], 64)
+            )
+        })
+        .collect()
+}
+
+/// The admin's keys a status names (`adminKeys`), as `CLUSTER (KEY)`: each of them signs as the admin.
+pub fn admin_keys(status: &serde_json::Value) -> Vec<String> {
+    let keys = status["adminKeys"].as_object().into_iter().flatten();
+    keys.map(|(name, key)| {
+        let key: String = key.as_str().unwrap_or("?").chars().take(16).collect();
+        format!("{name} ({key})").replace(char::is_control, "")
+    })
+    .collect()
+}
+
+/// What of the two is said beside a Cluster in a table.
+pub fn cluster_summary(status: &serde_json::Value) -> Option<String> {
+    let (copies, keys) = (ca_copies(status), admin_keys(status));
+    let copies = copies.last().map(|last| match copies.len() {
+        1 => format!("a copy of the CA's key may have left: {last}"),
+        n => format!("{n} copies of the CA's key may have left, the last {last}"),
+    });
+    let keys = (keys.len() > 1).then(|| format!("{} admin keys: {}", keys.len(), keys.join(", ")));
+    match (copies, keys) {
+        (Some(copies), Some(keys)) => Some(format!("{copies}; {keys}")),
+        (copies, keys) => copies.or(keys),
+    }
 }
 
 // The backup command is single threaded. Delay termination only for the
@@ -82,6 +167,36 @@ fn save(output: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_copies_of_the_ca_and_every_admin_key_are_said_of_a_cluster() {
+        use serde_json::json;
+        assert_eq!(cluster_summary(&json!({})), None);
+        assert_eq!(cluster_summary(&json!({ "adminKeys": { "home": "ab" } })), None);
+        let copy = |n: u64| {
+            json!({ "at": 1_800_000_000 + n, "entry": 9, "node": "elm\u{1b}[2J", "recipient": "9a2db2e23f1504cd",
+                    "signer": "ab".repeat(32), "digest": "cd".repeat(32) })
+        };
+        let one = cluster_summary(&json!({ "caCopies": [copy(0)] })).unwrap();
+        assert!(
+            one.starts_with("a copy of the CA's key may have left: 2027-01-15T08:00:00Z from elm[2J for"),
+            "{one}"
+        );
+        assert!(
+            one.contains(&format!("admin key {}, sha256 {}", "ab".repeat(8), "cd".repeat(32))),
+            "{one}"
+        );
+        let both = json!({ "caCopies": [copy(0), copy(1)], "adminKeys": { "home": "ab".repeat(32), "other": "cd" } });
+        let both = cluster_summary(&both).unwrap();
+        assert!(
+            both.starts_with("2 copies of the CA's key may have left, the last 2027-01-15T08:00:01Z"),
+            "{both}"
+        );
+        assert!(
+            both.ends_with(&format!("; 2 admin keys: home ({}), other (cd)", "ab".repeat(8))),
+            "{both}"
+        );
+    }
 
     #[test]
     fn backup_file_appears_only_when_complete_and_never_replaces_another_file() {

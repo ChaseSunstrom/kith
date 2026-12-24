@@ -2,9 +2,15 @@
 //! it, encrypted to a recovery key. It has a format of its own, so that neither copy is taken for the
 //! other: a kind and a version, the cluster's id, the node it came from, and then each file as its name,
 //! its length and its text ([`Kept`]).
+//!
+//! The node that holds the CA gives one ([`export`]) on the admin's signature, always, and where its own policy
+//! lets it (`ca-copy`). Before a byte leaves, the log has a record of it ([`kith_store::Command::CaCopy`]), and
+//! what the log answers decides: the admin's keys are those at that place in it.
 
 use super::*;
 use crate::pki::kept::Kept;
+use kith_api::store::{CaCopy, Error};
+use kith_store::Command;
 
 /// How every version of the format begins.
 pub(super) const KIND: &str = "kith ca ";
@@ -13,7 +19,6 @@ const BAD: &str = "invalid copy of a CA";
 
 /// The text that is sealed. Made in memory of its whole size at once: one that grew would leave its first
 /// bytes behind, unwiped.
-#[cfg_attr(not(test), allow(dead_code))]
 fn clear(id: &str, node: &str, kept: &Kept) -> Zeroizing<Vec<u8>> {
     let files: usize = kept.files().map(|(name, text)| name.len() + text.len() + 24).sum();
     let size = KIND.len() + VERSION.len() + id.len() + node.len() + 3 + files;
@@ -35,6 +40,10 @@ pub struct Copy {
     pub node: String,
     /// When the CA's certificate ends, in seconds since 1970.
     pub ends: u64,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the restore of a cluster is to use it: T-1839")
+    )]
     pub kept: Kept,
 }
 
@@ -99,6 +108,182 @@ impl std::fmt::Display for Copy {
             &ends[6..8],
             inside.join(", ")
         )
+    }
+}
+
+/// What stands in the way of a copy before the CA is read: the status and why.
+fn hindered(
+    shared: &Shared,
+    caller: &Caller,
+    name: &str,
+    policy: &crate::policy::Policy,
+) -> Option<(StatusCode, String)> {
+    let state = shared.store.lock().expect("a handler panicked holding the store");
+    let store = &state.store;
+    // (Signed whatever the caller and the setting: at the local socket too, and where signing is open.)
+    if *caller != Caller::Admin || !access_sign::by_admin() {
+        let why = match access_sign::admin_keys_by_cluster(store).is_empty() {
+            true => {
+                "a copy of the CA's key is given on the admin's signature alone, and this cluster has no admin's \
+                 key yet: set one with `kith admin key`"
+            }
+            false => "a copy of the CA's key is given on the admin's signature alone: this request has none that holds",
+        };
+        return Some((StatusCode::FORBIDDEN, why.into()));
+    }
+    let me = access_sign::me(shared);
+    let holds = shared.cluster.as_ref().is_some_and(|cluster| cluster.ca.is_some());
+    if !holds || name != me {
+        let holder = store.list(Some("Node")).find(|node| {
+            let status = node.status.as_ref();
+            status.is_some_and(|status| status["ca"] == true)
+        });
+        let holder = holder.map_or("the node the cluster began on".to_string(), |node| {
+            format!("node {}", node.metadata.name)
+        });
+        let why = format!("asked for the CA of {name}, and this is {me}: {holder} holds the CA, ask it directly");
+        return Some((StatusCode::CONFLICT, why));
+    }
+    if let Some(why) = policy.refusal("caCopy") {
+        return Some((StatusCode::FORBIDDEN, why));
+    }
+    let format = kith_store::format_of(store);
+    (format < kith_store::FIELDS).then(|| {
+        let why = format!(
+            "a copy of the CA's key is recorded in store format {}, and this cluster's is {format}: update every \
+             member first",
+            kith_store::FIELDS
+        );
+        (StatusCode::CONFLICT, why)
+    })
+}
+
+/// `POST /v1/ca/backup/NODE`, its body the recipient's public key: the digest and a sealed copy of the CA.
+pub async fn export(
+    State(shared): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
+    Param(name): Param<String>,
+    body: Bytes,
+) -> Response {
+    let audit = shared.audit.clone();
+    let refusal = |status: StatusCode, why: String| {
+        audit.record(&caller, "ca-backup", vec![name.clone()], Err(why.clone()));
+        (status, why).into_response()
+    };
+    if let Some((status, why)) = hindered(&shared, &caller, &name, &crate::policy::get()) {
+        return refusal(status, why);
+    }
+    let recipient = (body.len() <= 96).then(|| serde_json::from_slice::<String>(&body).ok());
+    let public = recipient.flatten().ok_or("expected the recipient public key");
+    let (public, print) = match public.and_then(|key| recipient_key(&key)) {
+        Ok(public) => match access_sign::recipient_print(&body) {
+            Ok(print) => (public, print),
+            Err(why) => return refusal(StatusCode::BAD_REQUEST, why),
+        },
+        Err(why) => return refusal(StatusCode::BAD_REQUEST, why.into()),
+    };
+    let Some(signer) = access_sign::current().and_then(|signed| access_sign::admin_key_of(&shared, &signed)) else {
+        return refusal(StatusCode::CONFLICT, RETRY.1.into());
+    };
+    let Ok(permit) = EXPORT.try_acquire() else {
+        return refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "another backup is already in progress".into(),
+        );
+    };
+    let (of, node) = (shared.clone(), name.clone());
+    let sealed = tokio::task::spawn_blocking(move || {
+        let cluster = of.cluster.as_ref().ok_or("this node is of no cluster")?;
+        let kept = cluster.ca.as_ref().ok_or("this node does not hold the CA")?.kept()?;
+        let (id, _) = kept.check()?;
+        let sealed = public.seal(&mut OsRng, &clear(&id, &node, &kept));
+        sealed.map_err(|_| "cannot encrypt the copy of the CA")
+    });
+    let bytes = match sealed.await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(why)) => return refusal(StatusCode::INTERNAL_SERVER_ERROR, why.into()),
+        Err(_) => return refusal(StatusCode::INTERNAL_SERVER_ERROR, "could not make the copy".into()),
+    };
+    let digest = checksum(&bytes);
+    // The record first. Only an answer that it is in the log, and was taken there, lets the file go.
+    let record = Command::CaCopy {
+        node: name.clone(),
+        recipient: print.clone(),
+        signer,
+        digest: digest.clone(),
+    };
+    if let Err(e) = shared.submit_as(record, Some(&Caller::Admin)).await {
+        let status = match e {
+            Error::Io(_) => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::FORBIDDEN,
+        };
+        return refusal(
+            status,
+            format!("no copy was given, as its record is not known to be in the log: {e}"),
+        );
+    }
+    if !audit.record_checked(&caller, "ca-backup", vec![name, print, digest.clone()], Ok(())) {
+        let why = "no copy was given: it could not be written in the audit log";
+        return (StatusCode::INTERNAL_SERVER_ERROR, why).into_response();
+    }
+    deliver(bytes, &digest, permit)
+}
+
+/// What a node says of a record, on its console.
+fn said(copy: &CaCopy) -> String {
+    format!(
+        "a sealed copy of the cluster CA's key may have left node {} (recipient {}, on the word of the admin's key {}, \
+         SHA-256 {}). If you did not ask for it, whoever did can be this cluster: SECURITY.md, \"A copy of the CA's key\"",
+        copy.node, copy.recipient, copy.signer, copy.digest
+    )
+}
+
+/// Says each record of the store once, on this node's console and in its audit log: `told`, a file, has how
+/// many were. So every control node has a trace of it, whichever gave the copy.
+pub async fn tend(shared: Arc<Shared>, told: PathBuf, mut stopping: tokio::sync::watch::Receiver<bool>) {
+    let mut generation = shared.generation.subscribe();
+    let mut known = 0;
+    loop {
+        generation.borrow_and_update();
+        tell(&shared, &told, &mut known, &mut |line| eprintln!("kithd: {line}"));
+        tokio::select! {
+            changed = generation.changed() => if changed.is_err() { return },
+            _ = stopping.wait_for(|stop| *stop) => return,
+        }
+    }
+}
+
+/// `known`: how many this run has said, or found said (asked at every change of the store, so no file is read
+/// for it).
+fn tell(shared: &Shared, told: &Path, known: &mut usize, say: &mut dyn FnMut(String)) {
+    let copies = {
+        let state = shared.store.lock().expect("a handler panicked holding the store");
+        match state.store.ca_copies() {
+            copies if copies.len() == *known => return,
+            copies => copies.to_vec(),
+        }
+    };
+    let before = fs::read_to_string(told).ok();
+    let before: usize = before.and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+    *known = copies.len();
+    let Some(new) = copies.get(before..).filter(|new| !new.is_empty()) else {
+        return;
+    };
+    for copy in new {
+        say(said(copy));
+        let what = vec![
+            format!("Node/{}", copy.node),
+            copy.recipient.clone(),
+            copy.digest.clone(),
+            copy.signer.clone(),
+        ];
+        shared.audit.record(&Caller::Admin, "ca-copy", what, Ok(()));
+    }
+    if let Err(e) = crate::pki::write_whole(told, copies.len().to_string().as_bytes()) {
+        say(format!(
+            "{}: {e}: the copies of the CA's key are said again at the next start",
+            told.display()
+        ));
     }
 }
 
@@ -255,5 +440,52 @@ mod tests {
             code(&words(&digest)[..3]),
             format!("{:?}", std::process::ExitCode::SUCCESS)
         );
+    }
+
+    /// Each record is said once by a node, and once more by none of its later starts.
+    #[tokio::test]
+    async fn a_node_says_each_record_once() {
+        let dir = crate::scratch::Scratch::new("kithd-ca-told");
+        let shared = crate::replica(None, &dir, std::time::Duration::from_secs(300))
+            .await
+            .unwrap();
+        let told = dir.join("told");
+        let copied = |n: u8| {
+            let mut state = shared.store.lock().unwrap();
+            let copy = CaCopy {
+                at: 7,
+                entry: 9,
+                node: "elm".into(),
+                recipient: format!("{n:016x}"),
+                signer: "ab".repeat(32),
+                digest: format!("{n:064x}"),
+            };
+            state.store.ca_copied(copy).unwrap();
+        };
+        let run = |known: &mut usize| {
+            let mut lines = Vec::new();
+            tell(&shared, &told, known, &mut |line| lines.push(line));
+            lines
+        };
+        let mut known = 0;
+        assert!(run(&mut known).is_empty() && !told.exists());
+        copied(1);
+        let lines = run(&mut known);
+        assert!(
+            lines.len() == 1 && lines[0].contains("may have left node elm"),
+            "{lines:?}"
+        );
+        assert!(run(&mut known).is_empty());
+        copied(2);
+        // (A start: what was said before it is in the file.)
+        let lines = run(&mut 0);
+        assert!(
+            lines.len() == 1 && lines[0].contains(&format!("{:016x}", 2)),
+            "{lines:?}"
+        );
+        assert!(run(&mut 0).is_empty());
+        let audit = shared.audit.tail(10).unwrap();
+        let ours = audit.iter().filter(|entry| entry["verb"] == "ca-copy");
+        assert_eq!(ours.count(), 2);
     }
 }

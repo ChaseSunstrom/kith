@@ -1573,7 +1573,7 @@ async fn issue(
 /// Node says which Raft id is whose, and shown as that id otherwise.
 async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
     let metrics = shared.raft.metrics().borrow().clone();
-    let (names, format, required) = {
+    let (names, format, required, copies, admin_keys) = {
         let store = shared.store.lock().expect("a handler panicked holding the store");
         let named = |node: &kith_api::Resource| {
             let id = node.status.as_ref()?["raftId"].as_str()?;
@@ -1585,6 +1585,9 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
             names,
             kith_store::format_of(&store.store),
             kith_store::required(&store.store),
+            // (Said here too, and not in a Cluster alone: whoever has the admin's key can delete that.)
+            serde_json::json!(store.store.ca_copies()),
+            serde_json::json!(crate::access_sign::admin_keys_by_cluster(&store.store)),
         )
     };
     let me = shared.cluster.as_ref().map_or("this node", |cluster| &cluster.me.name);
@@ -1628,6 +1631,8 @@ async fn status(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
         "clusterId": id,
         "signing": signing,
         "storeFormat": format,
+        "caCopies": copies,
+        "adminKeys": admin_keys,
         "leader": metrics.current_leader.map(name),
         "learners": by_name(learners.collect()),
         "voters": by_name(voters),

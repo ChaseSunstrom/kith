@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// Each key: the word that names it in `--node-policy`, as a Node's status and the design
 /// record name it, and what it lets the store have this node do. A new way for the store
 /// to be root on a node gets a row here in the same change.
-pub const KEYS: [(&str, &str, &str); 11] = [
+pub const KEYS: [(&str, &str, &str); 12] = [
     (
         "exec-units",
         "execUnits",
@@ -56,6 +56,11 @@ pub const KEYS: [(&str, &str, &str); 11] = [
         "wipe",
         "wipe",
         "a NodeKey of the store erasing this node, or changing its duress keys",
+    ),
+    (
+        "ca-copy",
+        "caCopy",
+        "a sealed copy of the cluster CA's key given to whoever the admin signs for",
     ),
 ];
 
@@ -748,6 +753,25 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    /// The admin's key alone gives no copy of the CA's on a hardened node: its owner names it there.
+    #[test]
+    fn a_copy_of_the_ca_is_given_by_default_and_on_a_hardened_node_only_where_named() {
+        let refusal = |words: &str| words.parse::<Policy>().unwrap().refusal("caCopy");
+        assert_eq!((refusal(""), refusal("hardened,ca-copy")), (None, None));
+        for off in ["hardened", "no-ca-copy", "ca-copy,hardened"] {
+            let why = refusal(off).unwrap();
+            assert!(
+                why.contains("caCopy is off") && why.contains("--node-policy ca-copy"),
+                "{why}"
+            );
+        }
+        // (It is no way for the store to be root on the node.)
+        assert_eq!(
+            kept_mask(&"hardened,ca-copy".parse().unwrap()),
+            kept_mask(&Policy::hardened())
+        );
     }
 
     #[test]

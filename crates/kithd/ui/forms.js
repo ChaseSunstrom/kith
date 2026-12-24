@@ -270,6 +270,7 @@ export function summary(resource) {
 function statusLine(resource) {
   const status = resource.status;
   if (!status || typeof status !== 'object') return '';
+  if (resource.kind === 'Cluster') return clusterLine(status);
   if (Number.isInteger(status.ready) && Number.isInteger(status.replicas)) {
     const units = status.containers ?? [];
     // A pull that goes on is the news; a message beside it is from before.
@@ -282,6 +283,21 @@ function statusLine(resource) {
   if (state && message && state !== 'succeeded') return `${state}: ${firstLine(message)}`;
   if (state && status.address) return `${state} at ${status.address}`;
   return state ?? status.address ?? '';
+}
+
+/** What a Cluster says: every copy of the CA's key that may have left, and each admin key where there are several. */
+function clusterLine(status) {
+  const said = [];
+  const copies = Array.isArray(status.caCopies) ? status.caCopies : [];
+  const last = copies.at(-1);
+  if (last) {
+    const at = new Date(Number(last.at) * 1000).toISOString().slice(0, 16).replace('T', ' ');
+    const many = copies.length === 1 ? "a copy of the CA's key may have left" : `${copies.length} copies of the CA's key may have left, the last`;
+    said.push(`${many} ${last.node} at ${at} UTC for recipient ${last.recipient}`);
+  }
+  const keys = Object.keys(status.adminKeys ?? {});
+  if (keys.length > 1) said.push(`${keys.length} admin keys: ${keys.join(', ')}`);
+  return said.join('; ');
 }
 
 /** How a resource is doing, for its lamp: ok, wait, bad or none. */

@@ -472,6 +472,20 @@ enum CaCommand {
         mdns: bool,
         file: Option<PathBuf>,
     },
+    /// Keep a sealed copy of the cluster CA's own key, for the day its node is lost: the node that
+    /// holds the CA encrypts it to the public KEY, on the admin's signature, always, and the
+    /// cluster keeps a record of it. Whoever has the file and the private key is this cluster's CA
+    Backup {
+        /// Public key from kithd store-key, made for this alone
+        #[arg(long, value_name = "KEY")]
+        recipient: String,
+        /// The file to write: it must not be there yet
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+        /// The node that holds the CA, where the Nodes cannot be listed
+        #[arg(long, value_name = "NAME")]
+        node: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2366,7 +2380,9 @@ fn signature_for(
     }
     // Over TLS even an open cluster requires an admin signature on a
     // voter backup. The node and the recipient were both supplied by the user.
-    let backup = matches!(kithd.route, Route::Node { .. }) && kith_api::store_copy(path);
+    // (A copy of the CA is given on the signature alone, at the local socket and where signing is open too.)
+    let backup =
+        matches!(kithd.route, Route::Node { .. }) && kith_api::store_copy(path) || kith_api::ca_copy(path).is_some();
     let mut unsure = status["unsure"] == true && !refused && !backup;
     let mut signers = Vec::new();
     if status["signing"] != "required" && !refused && !backup {
@@ -2625,7 +2641,7 @@ fn exchange(
     let mut reply = Vec::new();
     let sent = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
     // kithd may refuse a request before reading all of it (too large): its reply still explains why.
-    let read = if kith_api::store_copy(path) {
+    let read = if kith_api::store_copy(path) || kith_api::ca_copy(path).is_some() {
         // Allow for the digest line and HTTP headers. A longer reply is invalid.
         let limit = kith_api::STORE_COPY_LIMIT + 64 * 1024;
         let read = stream.take(limit as u64 + 1).read_to_end(&mut reply);
@@ -3699,8 +3715,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             };
             let _ = PASSPHRASE.set(signer);
             let clusters = backend.list(Some("Cluster"))?;
-            let [mut cluster] = <[Resource; 1]>::try_from(clusters)
-                .map_err(|all| format!("error: {} Clusters: exactly one is needed to set its key", all.len()))?;
+            let [mut cluster] = <[Resource; 1]>::try_from(clusters).map_err(|all| {
+                let keys: serde_json::Map<_, _> = all
+                    .iter()
+                    .filter(|one| one.spec["adminKey"].is_string())
+                    .map(|one| (one.metadata.name.clone(), one.spec["adminKey"].clone()))
+                    .collect();
+                let keys = store_copy::admin_keys(&serde_json::json!({ "adminKeys": keys }));
+                let each = match keys.len() {
+                    0 => String::new(),
+                    n => format!(
+                        ". {n} of them have an admin key, and each signs as this cluster's admin: {}. Delete those \
+                             that are not yours",
+                        keys.join(", ")
+                    ),
+                };
+                format!(
+                    "error: {} Clusters: exactly one is needed to set its key{each}",
+                    all.len()
+                )
+            })?;
             cluster.spec["adminKey"] = serde_json::json!(public);
             backend.apply(vec![cluster], false)?;
             println!("The Cluster's spec.adminKey is set: writes signed with this passphrase are its admin's");
@@ -3753,6 +3787,14 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             );
             println!("It may do what Roles bound to it allow: nothing, until a RoleBinding names it.");
         }
+        Command::Ca {
+            command:
+                CaCommand::Backup {
+                    recipient,
+                    output,
+                    node,
+                },
+        } => store_copy::ca_backup(backend()?, node, &recipient, &output)?,
         Command::Ca {
             command: CaCommand::Export { file, mdns },
         } => {
@@ -3897,6 +3939,22 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     "this node: {}, change {}",
                     reply["node"].as_str().unwrap_or_default(),
                     reply["applied"]
+                );
+            }
+            if reply["caCopies"].is_array() {
+                let copies = store_copy::ca_copies(&reply);
+                match copies.is_empty() {
+                    true => println!("CA copies: none"),
+                    false => println!("CA copies: {}, each may have left its node", copies.len()),
+                }
+                copies.iter().for_each(|copy| println!("           {copy}"));
+            }
+            let keys = store_copy::admin_keys(&reply);
+            if keys.len() > 1 {
+                eprintln!(
+                    "kith: {} Clusters have an admin key, and each signs as this cluster's admin: {}",
+                    keys.len(),
+                    keys.join(", ")
                 );
             }
             if let Some(reason) = reply["accessWarning"].as_str() {
@@ -4322,8 +4380,19 @@ fn renew_tls(backend: &Backend, name: &str, namespace: &str, revision: u64, cert
     Ok(())
 }
 
-/// The STATUS column: what a controller reported, in a few words.
+/// The STATUS column: what a controller reported, in a few words, and of a Cluster who may be its CA or its
+/// admin besides (`store_copy::cluster_summary`).
 fn status_summary(resource: &Resource) -> String {
+    let said = reported_summary(resource);
+    let status = resource.status.as_ref().filter(|_| resource.kind == "Cluster");
+    match status.and_then(store_copy::cluster_summary) {
+        Some(more) if said.is_empty() => more,
+        Some(more) => format!("{said}; {more}"),
+        None => said,
+    }
+}
+
+fn reported_summary(resource: &Resource) -> String {
     // First line only, and nothing that could drive the terminal: messages quote image names and output.
     let clean = |m: &str| m.lines().next().unwrap_or_default().replace(char::is_control, "");
     // A Cluster's house address (T-0730): its endpoint, and which node holds it since when.
