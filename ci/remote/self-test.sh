@@ -86,11 +86,12 @@ EOF
     i=0
     for node in n1 n2 n3; do
         echo "$node" >"$t/dir/$i.node"
+        # Some shells interpret backslashes in echo, including the JSON escapes in the Job script.
         j=$(job_json "j$i" "$node" "$i" 3 "$c" "$bases" "--workspace")
-        echo "$j" | jq -e --arg v "ci-$node" '.[0] | .kind == "Job" and (.spec.template.containers[0].volumeMounts | map(.volume) | index($v)) != null' >/dev/null || die "Job $i names no Volume ci-$node"
-        echo "$j" | jq -e --arg i "$i" '.[0].spec.template.containers[0].env | (map(select(.name == "IDX" and .value == $i)) | length == 1) and (map(select(.name == "N" and .value == "3")) | length == 1)' >/dev/null || die "Job $i has no share"
-        echo "$j" | jq -e '.[0].spec.template.priority == "idle"' >/dev/null || die "Job $i is not idle: the node's own work does not come first"
-        script=$(echo "$j" | jq -r '.[0].spec.template.containers[0].command[2]')
+        printf '%s\n' "$j" | jq -e --arg v "ci-$node" '.[0] | .kind == "Job" and (.spec.template.containers[0].volumeMounts | map(.volume) | index($v)) != null' >/dev/null || die "Job $i names no Volume ci-$node"
+        printf '%s\n' "$j" | jq -e --arg i "$i" '.[0].spec.template.containers[0].env | (map(select(.name == "IDX" and .value == $i)) | length == 1) and (map(select(.name == "N" and .value == "3")) | length == 1)' >/dev/null || die "Job $i has no share"
+        printf '%s\n' "$j" | jq -e '.[0].spec.template.priority == "idle"' >/dev/null || die "Job $i is not idle: the node's own work does not come first"
+        script=$(printf '%s\n' "$j" | jq -r '.[0].spec.template.containers[0].command[2]')
         # shellcheck disable=SC2030 # (the PATH is the subshell's: the node's)
         out=$(
             export CACHE="$t/cache$i" WORK="$t/work$i" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" ARGS="--workspace" \
@@ -124,21 +125,21 @@ EOF
     ok "--fan: each cache folder is dropped over CAP_MB and kept under it"
     : >"$t/dir/failures.txt"
     rep=$(report "$t/dir" 3) && die "a failing test gave exit 0"
-    echo "$rep" | grep -qE '^FAILED: n[123]: mod::case_2$' || die "the report does not name node and test: $rep"
-    [ "$(echo "$rep" | grep -c '^FAILED: ')" = 1 ] || die "the report names more than the one failure"
+    printf '%s\n' "$rep" | grep -qE '^FAILED: n[123]: mod::case_2$' || die "the report does not name node and test: $rep"
+    [ "$(printf '%s\n' "$rep" | grep -c '^FAILED: ')" = 1 ] || die "the report names more than the one failure"
     ok "one merged report names the node and test of the failure, and fails"
     # --vm: a Device of the node's /dev/kvm that namespace ci alone may claim, a shared claim of it,
     # and a Job that names the claim and runs as 1000 with no field of the Job's security beyond fan's
     d=$(dev_json n1)
-    echo "$d" | jq -e '.[0] | .kind == "Device" and .metadata.name == "ci-kvm-n1" and .spec == {node: "n1", class: "other", path: "/dev/kvm"} and .metadata.labels["kith.dev/node"] == "n1" and .metadata.labels["kith.dev/namespaces"] == "ci"' >/dev/null || die "no Device of n1's /dev/kvm for ci alone: $d"
-    echo "$d" | jq -e '.[1] | .kind == "DeviceClaim" and .metadata.name == "ci-kvm-n1" and .spec == {device: "ci-kvm-n1", access: "shared"}' >/dev/null || die "no shared claim of it: $d"
+    printf '%s\n' "$d" | jq -e '.[0] | .kind == "Device" and .metadata.name == "ci-kvm-n1" and .spec == {node: "n1", class: "other", path: "/dev/kvm"} and .metadata.labels["kith.dev/node"] == "n1" and .metadata.labels["kith.dev/namespaces"] == "ci"' >/dev/null || die "no Device of n1's /dev/kvm for ci alone: $d"
+    printf '%s\n' "$d" | jq -e '.[1] | .kind == "DeviceClaim" and .metadata.name == "ci-kvm-n1" and .spec == {device: "ci-kvm-n1", access: "shared"}' >/dev/null || die "no shared claim of it: $d"
     j=$(vm_job_json j n1 alone "$c" "$bases")
-    echo "$j" | jq -e '.[0].spec.template | .deviceClaims == ["ci-kvm-n1"] and (.containers[0] | .runAsUser == 1000 and (keys - ["name", "image", "runAsUser", "userNamespaces", "env", "volumeMounts", "command"]) == [] and (.volumeMounts | map(.volume) | index("ci-n1")) != null and (.env | map(select(.name == "TEST" and .value == "alone")) | length == 1))' >/dev/null || die "the Job does not claim ci-kvm-n1 as 1000: $j"
-    echo "$j" | jq -e --arg cap "$cache_mb" '.[0].spec.template.containers[0].env | map(select(.name == "CAP_MB" and .value == $cap)) | length == 1' >/dev/null || die "the --vm Job has no CAP_MB for its cache: $j"
+    printf '%s\n' "$j" | jq -e '.[0].spec.template | .deviceClaims == ["ci-kvm-n1"] and (.containers[0] | .runAsUser == 1000 and (keys - ["name", "image", "runAsUser", "userNamespaces", "env", "volumeMounts", "command"]) == [] and (.volumeMounts | map(.volume) | index("ci-n1")) != null and (.env | map(select(.name == "TEST" and .value == "alone")) | length == 1))' >/dev/null || die "the Job does not claim ci-kvm-n1 as 1000: $j"
+    printf '%s\n' "$j" | jq -e --arg cap "$cache_mb" '.[0].spec.template.containers[0].env | map(select(.name == "CAP_MB" and .value == $cap)) | length == 1' >/dev/null || die "the --vm Job has no CAP_MB for its cache: $j"
     ok "--vm: a Device of each node's /dev/kvm, a shared claim, and a Job that names it, as 1000, with the cache's cap"
     # Check the packages the Job actually receives. The standard build has a tool loop
     # and a separate check for bc and mcopy. Signing tools are only used with --secure-boot.
-    packages=$(echo "$j" | jq -er '.[0].spec.template.containers[0].env[] | select(.name == "PKGS").value')
+    packages=$(printf '%s\n' "$j" | jq -er '.[0].spec.template.containers[0].env[] | select(.name == "PKGS").value')
     tools=$(sed -n 's/^for tool in \(.*\); do$/\1/p' "$here/../os/build.sh")
     [ -n "$tools" ] || die "cannot find the standard tool list in os/build.sh"
     for tool in bc mcopy $tools; do
@@ -166,10 +167,10 @@ EOF
     ok "--vm: a name that is a glob is refused, not expanded to the files of the folder it runs in"
     # the report prints a SUMMARY line as it prints the rest of a log: no control characters from a Job
     mkdir "$t/rep" && echo n1 >"$t/rep/0.node" && echo succeeded >"$t/rep/0.state" && : >"$t/rep/failures.txt"
-    printf 'SUMMARY exit=0 test=x why=\033[31mred\007\n' >"$t/rep/0.log"
+    printf 'SUMMARY exit=0 test=x why=\033[31mred\007 %s\n' '\0033[32m' >"$t/rep/0.log"
     rep=$(report "$t/rep" 1) || die "a passing SUMMARY gave a failing report"
-    [ -z "$(echo "$rep" | tr -d '[:print:]\n\t')" ] || die "the report carries a control character of the Job's log"
-    echo "$rep" | grep -q '^n1: exit=0 test=x why=\[31mred$' || die "the SUMMARY is not in the report: $rep"
+    [ -z "$(printf '%s\n' "$rep" | tr -d '[:print:]\n\t')" ] || die "the report carries a control character of the Job's log"
+    printf '%s\n' "$rep" | grep -qxF 'n1: exit=0 test=x why=[31mred \0033[32m' || die "the SUMMARY is not in the report: $rep"
     ok "the merged report holds no control character of a Job's SUMMARY"
     # all that a run applies and asks for, fan's and --vm's, is in namespace ci: the API stubbed
     : >"$t/applied" && : >"$t/paths" && mkdir "$t/ns"
@@ -276,7 +277,7 @@ EOF
     for node in n1 n2; do
         [ "$(grep " $node " "$t/sched" | cut -d' ' -f1 | uniq -c | awk '$1 != 1' | wc -l)" = 0 ] || die "$node ran two tests at once: $(cat "$t/sched")"
     done
-    echo "$rep" | grep -q '^result: all passed$' || die "no merged result: $rep"
+    printf '%s\n' "$rep" | grep -q '^result: all passed$' || die "no merged result: $rep"
     ok "--vm: tests spread over the nodes, one at a time on each, every one once, one merged result"
     # the Job's script, run here: the root and mounts of a user namespace stubbed, a ci/vm.sh in the
     # commit that passes alone, skips skipme and fails broken: a skip fails the run as a failure does
@@ -338,9 +339,9 @@ EOF
     [ "$(grep -c '^apt-get .* install .*qemu socat' "$t/ran")" = 1 ] || die "the tools were not installed once, then kept: $(cat "$t/ran")"
     rep=$(report "$t/vm" 3) && die "a skipped test gave exit 0: $rep"
     for x in 'n2: skipme' 'n3: broken'; do
-        echo "$rep" | grep -qx "FAILED: $x" || die "the report does not name $x: $rep"
+        printf '%s\n' "$rep" | grep -qx "FAILED: $x" || die "the report does not name $x: $rep"
     done
-    ! echo "$rep" | grep -q '^FAILED: n1' || die "the test that passed is named failed: $rep"
+    ! printf '%s\n' "$rep" | grep -q '^FAILED: n1' || die "the test that passed is named failed: $rep"
     ok "--vm: a skipped test fails the run as a failed one does, named with its node; the tools installed once and kept; tar leaves owners be"
     for d in target os src/target cargo apt xdg; do [ ! -e "$t/vc/$d/big" ] || die "--vm: $d over CAP_MB was kept"; done
     [ -s "$t/vc/ci-nocow.so" ] || die "--vm: no shim was built"

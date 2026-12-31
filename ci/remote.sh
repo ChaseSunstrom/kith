@@ -207,7 +207,7 @@ report() {
     echo "=== merged: $2 Jobs"
     i=0
     while [ "$i" -lt "$2" ]; do
-        echo "$(cat "$1/$i.node"): $(grep '^SUMMARY ' "$1/$i.log" | tail -1 | cut -c9- | tr -cd '[:print:]\n\t' || true)"
+        printf '%s: %s\n' "$(cat "$1/$i.node")" "$(grep '^SUMMARY ' "$1/$i.log" | tail -1 | cut -c9- | tr -cd '[:print:]\n\t' || true)"
         i=$((i + 1))
     done
     if [ -s "$1/failures.txt" ]; then
