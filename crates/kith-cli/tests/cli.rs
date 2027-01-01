@@ -819,6 +819,27 @@ fn kith_run_ends_with_128_and_the_signal_for_a_carrier_a_signal_ended() {
     assert_eq!(run_dirs(&sb), 0, "the run's directory stays");
 }
 
+/// A socket with a longer name than a Unix socket can have: `kith` says which, how long it is, what the limit is and
+/// what to do; not to start kithd, which could not have it either.
+#[test]
+fn a_socket_with_too_long_a_name_is_said_with_the_limit() {
+    let socket = format!("/tmp/{}/kithd.sock", "a".repeat(98));
+    assert_eq!(socket.len(), 114);
+    let asked = Command::new(env!("CARGO_BIN_EXE_kith"))
+        .args(["get", "node"])
+        .env("KITH_SOCKET", &socket)
+        .env_remove("KITH_STORE")
+        .env("HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&asked.stderr);
+    assert_eq!(asked.status.code(), Some(2), "{said}");
+    for part in [socket.as_str(), "114 bytes", "107 at most", "--socket ./kithd.sock"] {
+        assert!(said.contains(part), "no `{part}`: {said}");
+    }
+    assert!(!said.contains("SUN_LEN") && !said.contains("Start kithd"), "{said}");
+}
+
 /// A TMPDIR too long for the carrier's socket (past the 107 bytes of `sun_path`, as a build's
 /// is) is passed over: the carrier binds, the run goes, and no run directory is made there.
 #[test]

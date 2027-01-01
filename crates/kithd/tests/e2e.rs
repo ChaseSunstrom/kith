@@ -277,6 +277,36 @@ fn a_held_request_does_not_hold_a_stop() {
     );
 }
 
+/// A long alias can fail to connect even though removing it would unlink a live listener.
+#[test]
+fn too_long_a_socket_alias_leaves_the_listener_alone() {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = Path::new("/tmp").join(unique("socket-alias"));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let path = dir.join("é");
+    let listener = UnixListener::bind(&path).unwrap();
+    let alias = format!("{}é", "./".repeat(53));
+    assert_eq!(alias.len(), 108);
+    let out = Command::new(env!("CARGO_BIN_EXE_kithd"))
+        .current_dir(&dir)
+        .args(["--state", "state", "--registry-port", "0", "--socket", &alias])
+        .output()
+        .unwrap();
+    let reachable = UnixStream::connect(&path).is_ok();
+    let created = dir.join("state").exists();
+    drop(listener);
+    std::fs::remove_dir_all(dir).unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{said}");
+    assert!(reachable, "lost the original listener: {said}");
+    assert!(!created, "created state before rejecting the socket: {said}");
+    for part in [alias.as_str(), "108 bytes", "107 at most", "--socket ./kithd.sock"] {
+        assert!(said.contains(part), "no `{part}`: {said}");
+    }
+}
+
 /// A daemon serves from a folder whose path is longer than a Unix socket path may be (a builder
 /// worktree's TMPDIR is): its socket is still made, and a `kith` reaches it.
 #[test]

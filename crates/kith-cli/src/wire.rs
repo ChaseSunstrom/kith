@@ -54,6 +54,17 @@ impl Wire {
     pub fn connect(route: &Route, patience: Option<Duration>) -> io::Result<Wire> {
         match route {
             Route::Socket(path) => {
+                // Linux sun_path holds 108 bytes including the terminating NUL.
+                let bytes = path.as_os_str().len();
+                if bytes > 107 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "the socket path is {bytes} bytes long (Linux accepts 107 at most). \
+                             From its directory, use a relative path such as --socket ./kithd.sock"
+                        ),
+                    ));
+                }
                 let socket = UnixStream::connect(path)?;
                 socket.set_read_timeout(patience)?;
                 socket.set_write_timeout(patience)?;

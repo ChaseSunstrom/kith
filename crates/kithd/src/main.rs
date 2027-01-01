@@ -1272,6 +1272,15 @@ fn run(args: Args, mut boot: Option<init::Boot>) -> Result<(), String> {
         .ok_or("no socket path: set --socket")?;
     let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
 
+    // An overlong path can fail to connect yet still unlink a live socket during stale socket cleanup.
+    let bytes = socket.as_os_str().len();
+    if bytes > 107 {
+        return Err(format!(
+            "socket path {} is {bytes} bytes long (Linux accepts 107 at most). \
+             Use a shorter path or start in its directory with a relative path such as --socket ./kithd.sock",
+            socket.display()
+        ));
+    }
     if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         return Err(format!("another kithd is already serving {}", socket.display()));
     }

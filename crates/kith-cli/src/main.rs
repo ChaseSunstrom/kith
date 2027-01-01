@@ -1528,6 +1528,10 @@ fn connect(kithd: &Kithd) -> Result<Wire, String> {
     Wire::connect(&kithd.route, Some(kithd.timeout)).map_err(|e| {
         let name = kithd.route.name();
         let older = match kithd.route {
+            // Starting a daemon cannot fix an invalid socket path.
+            Route::Socket(_) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                return format!("error: cannot reach kithd at {name}: {e}");
+            }
             Route::Socket(_) => older_socket_hint(),
             _ => String::new(),
         };
