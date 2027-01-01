@@ -16,6 +16,8 @@ mod common;
 mod inside;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "../src/scratch.rs"]
+pub mod scratch;
 #[path = "common/serves.rs"]
 mod serves;
 use common::unique;
@@ -55,6 +57,8 @@ fn deadline_for(base: Duration) -> Duration {
     base.mul_f64(patience(load, cpus))
 }
 
+// Remote summaries keep the panic site even when they truncate the message.
+#[track_caller]
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + deadline_for(Duration::from_secs(30));
     while !done() {
@@ -69,8 +73,16 @@ fn free_port() -> u16 {
 }
 
 thread_local! {
+    // Keep all peers, restarts and console logs together until the test thread exits.
+    // A second run can share the Cargo target, but must never reuse a voter's state.
+    static ROOT: scratch::Scratch = scratch::Scratch::canonical("kithd-cluster");
+
     /// The kithd that the nodes a test starts run from here on; none: the one just built.
     static RUNS: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cluster_root() -> PathBuf {
+    ROOT.with(|root| root.to_path_buf())
 }
 
 /// The nodes this test starts from here on run `kithd` (none: the one just built).
@@ -122,8 +134,13 @@ impl Node {
             .status()
             .unwrap();
         assert!(built.success());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test).join(name);
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = cluster_root().join(test).join(name);
+        // A failed bind may have left state from the previous attempt.
+        if let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("cannot clear {dir:?}: {error}");
+        }
         std::fs::create_dir_all(&dir).unwrap();
         let mut node = Node {
             child: Node::spawn_in(ns, host, &dir, name, port, args),
@@ -305,7 +322,7 @@ fn nodes_join_over_mutual_tls() {
     // Without a certificate only the CA can be read: no resources, and no joining without a token.
     assert_eq!(status_without_certificate(&alpha.address(), "/v1/ca"), "200");
     assert_eq!(status_without_certificate(&alpha.address(), "/v1/resources"), "401");
-    let scratch = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let scratch = cluster_root().join(test);
     let join = |dir: &str, name: &str, token: &str| {
         let args = ["--name", name, "--join", &alpha.address(), "--token", token];
         let _ = std::fs::remove_dir_all(scratch.join(dir));
@@ -1039,7 +1056,7 @@ fn an_evicted_nodes_certificate_is_refused_at_once_and_stays_refused() {
     beta.ok(&["apply", "-f", "cm.yaml"]);
 
     // The certificate beta was given, as whoever took the machine would have it.
-    let taken = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test).join("taken");
+    let taken = cluster_root().join(test).join("taken");
     let _ = std::fs::remove_dir_all(&taken);
     std::fs::create_dir_all(&taken).unwrap();
     for file in ["node.crt", "node.key"] {
@@ -1119,7 +1136,7 @@ fn deleted_first_node_is_not_made_again_by_its_restart() {
     let token = alpha.ok(&["node", "token"]);
     let mut beta = Node::start(test, "beta", &["--join", &alpha.address(), "--token", token.trim()]);
     wait_for("beta to have the store", || beta.nodes().len() == 2);
-    let taken = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test).join("taken");
+    let taken = cluster_root().join(test).join("taken");
     let _ = std::fs::remove_dir_all(&taken);
     std::fs::create_dir_all(&taken).unwrap();
     for file in ["node.crt", "node.key"] {
@@ -1143,11 +1160,31 @@ fn deleted_first_node_is_not_made_again_by_its_restart() {
     assert_eq!(names, ["beta"]);
 }
 
+#[test]
+fn cluster_threads_own_and_remove_their_state() {
+    let start = || {
+        std::thread::spawn(|| {
+            let node = Node::start("same_name", "alpha", &[]);
+            let dir = node.dir.clone();
+            drop(node);
+            // Tests can still examine a stopped node's store and console.
+            assert!(dir.join("kithd.log").is_file());
+            dir
+        })
+        .join()
+        .unwrap()
+    };
+    let first = start();
+    let second = start();
+    assert_ne!(first, second);
+    assert!(!first.exists() && !second.exists());
+}
+
 /// A node starts, and answers, in a folder whose path is longer than a Unix socket's address holds
 /// (107 bytes): a lane's checks run under its worktree's target, and that path is longer still.
 #[test]
 fn a_node_starts_and_answers_under_a_path_longer_than_a_socket_holds() {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let base = cluster_root();
     let padding = 160usize.saturating_sub(base.as_os_str().len() + "/alpha".len());
     let test = format!("a_node_starts_under_a_long_path_{}", "p".repeat(padding));
     let alpha = Node::start(&test, "alpha", &[]);
@@ -2678,8 +2715,16 @@ fn ask_as_node_with(
     ask(curl, method, &format!("https://{address}{path}"), headers, body)
 }
 
+#[test]
+fn an_unanswered_request_reports_the_transport_error() {
+    let mut curl = Command::new("curl");
+    curl.args(["--disable", "--unix-socket", "/dev/null"]);
+    let (code, _) = ask(curl, "GET", "http://kithd/", &[], None);
+    assert_eq!(code, "000 (curl exit 7)");
+}
+
 /// `curl` (its own arguments given) asked `method url`; returns the status code and what was
-/// answered.
+/// answered. If there was no HTTP response, report why curl stopped (e.g. 28 for timeout).
 fn ask(mut curl: Command, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> (String, String) {
     curl.args(["-sk", "-w", "\n%{http_code}", "--max-time", "15", "-X", method]);
     for (name, value) in headers {
@@ -2689,9 +2734,13 @@ fn ask(mut curl: Command, method: &str, url: &str, headers: &[(&str, &str)], bod
         curl.args(["-H", "content-type: application/json", "-d", body]);
     }
     let out = curl.arg(url).output().unwrap();
-    let out = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (said, code) = out.rsplit_once('\n').unwrap_or(("", &out));
-    (code.to_string(), said.to_string())
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (said, code) = text.rsplit_once('\n').unwrap_or(("", &text));
+    let status = match (code, out.status.code()) {
+        ("000", Some(exit)) => format!("000 (curl exit {exit})"),
+        _ => code.to_string(),
+    };
+    (status, said.to_string())
 }
 
 /// The admin's `x-kith-signed` (the key of seed [7; 32]) over `method path body`, for the node
@@ -4286,7 +4335,7 @@ fn ingress_worker_is_sent_its_hosts_certificates_and_no_other_secret() {
     let test = "ingress";
     // A certificate authority of our own (never a real one): every host is 127.0.0.1 to it,
     // where the ingress worker answers its challenges on port 80.
-    let authority = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test).join("authority");
+    let authority = cluster_root().join(test).join("authority");
     let _ = std::fs::remove_dir_all(&authority);
     std::fs::create_dir_all(&authority).unwrap();
     std::fs::write(authority.join("fake_acme.py"), include_str!("fake_acme.py")).unwrap();
@@ -5144,7 +5193,7 @@ fn roaming_node_is_sent_the_store_over_the_mesh() {
     );
     // A node that comes with the laptop's mesh key is refused: two with one key would
     // both be cut off.
-    let twin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("roaming").join("twin");
+    let twin = cluster_root().join("roaming").join("twin");
     let _ = std::fs::remove_dir_all(&twin);
     std::fs::create_dir_all(twin.join("state/pki")).unwrap();
     let key = "state/pki/mesh.key";
