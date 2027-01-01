@@ -38,6 +38,17 @@
 //!                              it, and say how both went
 //!   pod litter DIR N           make N files in DIR, in ten directories, and say how many
 //!   pod put FILE TEXT          after three seconds, write TEXT to FILE
+//!   pod keep FILE TEXT         say what FILE holds (`keep: FILE holds ...`); where there is none, write
+//!                              TEXT to it, synced, and say so (`keep: FILE is new`)
+//!   pod disks DIR              run on a node: of each data disk kithd's state has an entry for in DIR
+//!                              (its `disks`), a line: "disks: ID STATE serial SERIAL key N size N"
+//!                              (the key's length and not the key; the bytes of the file system at
+//!                              its `data`), then "disks: all said"
+//!   pod local SOCKET [METHOD PATH BODY] ...
+//!                              run on a node: ask kithd each on its own socket, one after another, and
+//!                              say what it answers on its first serial line ("local N: STATUS BODY",
+//!                              N from 1; "local: all said" at the end), then stay. ID in a PATH is
+//!                              the last `id` an answer gave; an empty BODY is none
 //!   pod link TARGET PATH       make PATH a link to TARGET, and say how it went
 //!   pod tick [N]               say which process it is and when it started, then `tick N`
 //!                              each second, for as long as it runs (or N times, then end);
@@ -288,6 +299,25 @@ fn asked(host: &str, port: &str) -> std::io::Result<String> {
         answer.lines().last().unwrap_or_default(),
     );
     Ok(format!("{first} {last}"))
+}
+
+/// What this node's kithd answers on its own socket: the status and the body.
+fn local(socket: &str, method: &str, path: &str, body: &str) -> std::io::Result<(String, String)> {
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    let json = if body.is_empty() {
+        String::new()
+    } else {
+        format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: kith\r\nConnection: close\r\n{json}\r\n{body}"
+    )?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer)?;
+    let (head, said) = answer.split_once("\r\n\r\n").unwrap_or((&answer, ""));
+    let status = head.split(' ').nth(1).unwrap_or("none");
+    Ok((status.to_string(), said.to_string()))
 }
 
 /// A DNS question for `name`'s IPv4 address.
@@ -1048,6 +1078,73 @@ fn main() {
             std::fs::write(file, text).expect("the file it was told to write");
             println!("put: {file}");
         }
+        ["keep", file, text] => match std::fs::read_to_string(file) {
+            Ok(held) => println!("keep: {file} holds {held}"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut new = std::fs::File::create(file).expect("the file it keeps");
+                new.write_all(text.as_bytes()).expect("its text, written");
+                new.sync_all().expect("its text, on the disk");
+                println!("keep: {file} is new");
+            }
+            Err(e) => println!("keep: {file} cannot be read: {e}"),
+        },
+        ["disks", dir] => {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let at = entry.path();
+                let said = std::fs::read_to_string(at.join("entry")).unwrap_or_default();
+                let of = |key: &str| said.lines().find_map(|line| line.strip_prefix(key)).unwrap_or("none");
+                let key = std::fs::metadata(at.join("key")).map_or(0, |key| key.len());
+                // statfs(2), as `free` asks it: f_blocks is the 3rd word, f_frsize the 10th.
+                let data = at.join("data").into_os_string().into_encoded_bytes();
+                let data = std::ffi::CString::new(data).expect("a path");
+                let mut found = [0u64; 15];
+                syscall(137, [data.as_ptr() as u64, found.as_mut_ptr() as u64, 0, 0, 0]);
+                println!(
+                    "disks: {} {} serial {} key {key} size {}",
+                    entry.file_name().to_string_lossy(),
+                    of("state: "),
+                    of("serial: "),
+                    found[2] * found[9]
+                );
+            }
+            println!("disks: all said");
+        }
+        ["local", socket, asks @ ..] if !asks.is_empty() && asks.len() % 3 == 0 => {
+            // (The serial line and not /dev/console, which is the screen on kith OS. And its own output, for its log.)
+            let say = |line: String| {
+                println!("{line}");
+                let console = std::fs::OpenOptions::new().write(true).open("/dev/ttyS0");
+                if let Err(e) = console.and_then(|mut console| console.write_all(format!("{line}\n").as_bytes())) {
+                    println!("local: /dev/ttyS0: {e}");
+                }
+            };
+            say(format!("local: asking {socket}"));
+            let mut id = String::new();
+            for (n, ask) in asks.chunks(3).enumerate() {
+                let (path, body) = (ask[1].replace("ID", &id), ask[2]);
+                let mut tries = 0;
+                let (status, said) = loop {
+                    let answered = local(socket, ask[0], &path, body);
+                    tries += 1;
+                    match answered {
+                        // (kithd looks at the disks as it starts, and takes no verb meanwhile.)
+                        Ok((_, said)) if tries < 300 && said.contains("another disk verb is running") => {}
+                        Err(_) if tries < 300 => {}
+                        Ok(answered) => break answered,
+                        Err(e) => break ("none".into(), e.to_string()),
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                };
+                if let Some((given, _)) = said.split_once("\"id\":\"").and_then(|(_, rest)| rest.split_once('"')) {
+                    id = given.to_string();
+                }
+                say(format!("local {}: {status} {said}", n + 1));
+            }
+            say("local: all said".to_string());
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
         ["tell", paths @ ..] => {
             let status = std::fs::read_to_string("/proc/self/status").expect("a /proc to read itself in");
             let of = |key: &str| {
@@ -1496,7 +1593,7 @@ fn main() {
             }
         }
         _ => panic!(
-            "pod serve [FILE] | pod ask HOST PORT [HOST PORT ...] | pod lookup NAME... | pod seen DIR [SOCKET] | pod call SOCKET | pod self | pod node b|c NUMBERS PATH | pod put FILE TEXT | pod tell [PATH ...] | pod echo | pod check HOST PORT | pod fill FILE BYTES [unlinked] | pod quota STEP... | pod probe | pod knock TO | pod init SCRIPT | pod dns ADDRESS | pod shout TO WHAT"
+            "pod serve [FILE] | pod ask HOST PORT [HOST PORT ...] | pod lookup NAME... | pod seen DIR [SOCKET] | pod call SOCKET | pod self | pod node b|c NUMBERS PATH | pod put FILE TEXT | pod keep FILE TEXT | pod disks DIR | pod local SOCKET METHOD PATH BODY ... | pod tell [PATH ...] | pod echo | pod check HOST PORT | pod fill FILE BYTES [unlinked] | pod quota STEP... | pod probe | pod knock TO | pod init SCRIPT | pod dns ADDRESS | pod shout TO WHAT"
         ),
     }
 }

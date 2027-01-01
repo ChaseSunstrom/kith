@@ -175,8 +175,8 @@ a node with no cluster); with a cluster the NODE must be this node, and another 
    (`grow`, `lib.rs:155`), as `encrypted.rs` does for a volume; the **header is written last** and
    synced; the other `pending` entries of the same serial, left by adds no header followed, are
    forgotten (their keys zeroed and removed, T-1502); the entry is marked `ready`. A cut before the header leaves a disk whose first 4 KiB are
-   still zero: `add` again starts over, and nothing else ever finds a half-made disk
-   usable (`pending` with no header is "half-made: `disk add` again", and is reported).
+   still zero: `add` again starts over, under the same entry and key, and nothing else ever finds a
+   half-made disk usable (it is listed as any unknown disk, `not ours`: that an add began is not said).
    **A cut between the header and `ready`** leaves a header whose id is in a `pending` entry:
    the disk is unknown (known needs `ready`), and its first 4 KiB are no longer zero, so the
    step-2 rule would refuse it. `add` therefore **resumes** when the header's sum is right, its id is
@@ -264,20 +264,27 @@ shows, on a disk file:
    With `--quick` the same test asserts the opposite, that the usage map shows, as the answer says.
 4. **It opens by each way in the state does.** The node restarts with its state keyed by the
    key on disk (the disk mounts, the marker is read), by the recovery key typed at the console, and by
-   the passphrase typed: `ci/vm/blackout.sh` and the crypt test show how each is typed; the disk
-   follows without a line of its own.
-5. **Duress erases it.** A duress code is typed (`ci/vm.sh --test duress`): the lock record is
-   erased, the node powers off, and on the disk file's next start the node cannot open its
-   state; the header is there and the marker is not, and no key to read it with exists anywhere.
+   the passphrase typed; the disk follows without a line of its own. A node alone in its cluster keeps
+   its key on its disk and asks for nothing, so before the two typed starts the test takes the `key:`
+   line out of the lock record on the disk file, as the node does itself once another node holds the key.
+5. **Duress erases it.** A duress code is typed at the waiting console: it is answered as a wrong key
+   is, the lock record is erased, and the passphrase and the recovery key that opened the state before
+   open nothing. At the next start the node finds the record erased and powers off; the data disk is
+   byte for byte as it was, its header there and the marker not, and no key to read it with exists anywhere.
 6. **Remove, and a cut add.** `disk remove` leaves an unknown disk with its header zeroed that
    the node does not touch (checksum as before the next start); a node killed between `pending`
-   and the header, and started again, reports "half-made" and `add` again completes; **a node
-   killed between the header and `ready`** (the leftover `pending` entry with a header) reports
-   it, and `add` again resumes and completes without `--wipe`.
+   and the header (in the overwrite), and started again, lists the disk as not its own, and `add`
+   again completes under the entry that was left; **a node killed between the header and `ready`** (the
+   leftover `pending` entry with a header; the test holds back the writes to the state's disk, so
+   `ready` cannot be written) lists it as not its own too, and `add` again resumes and completes
+   without `--wipe`. Another disk given the same header is refused.
 7. **A disk bigger than the seed's default cap.** A sparse file of 16 GiB or larger is added
-   and grown; the file system's size under the mount is within a block group of the disk's, which
-   an 8 MiB seed without `resize=` could not reach (section 2).
-8. **A node with no cluster** adds, lists and removes a disk (section 2).
+   and grown; the file system's size under the mount is within 256 MiB of the disk's (its inode
+   tables, its journal and the blocks kept for growing are not counted in it), which an 8 MiB seed
+   without `resize=` could not reach (section 2).
+8. **A node with no cluster** adds, lists and removes a disk (section 2). It listens on no address: a
+   program on the node asks on kithd's own socket. The same machine with its state in the clear is the
+   refusal of item 2.
 
 None of it reaches a real disk, a real TPM or a real key.
 

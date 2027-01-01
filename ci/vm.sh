@@ -152,8 +152,13 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
                    makes a data disk, one with a GPT on it (refused), one nobody names.
                    Expected: the first added, mounted, listed and audited, mounted again at
                    the next start from its header and key, then removed (its header zero,
-                   nobody's again); the other two unchanged byte for byte; needs what
-                   install needs (curl, python3, cpio, mtools, socat)
+                   nobody's again); the other two unchanged byte for byte. Then adds and a
+                   remove cut by a power cut and asked again, a wipe, the node's own disk
+                   refused, a file on a data disk read after each way the state is opened,
+                   and a duress code; and a machine in no cluster, asked on its own socket,
+                   its state in the clear (refused) and encrypted; needs what install needs
+                   (curl, python3, cpio, mtools, socat), and rustc for
+                   x86_64-unknown-linux-musl, mkfs.ext4, sfdisk and od
   --test rollout   instead: three nodes on a network of their own, claimed and joined
                    over TLS, their image built with a release key; a first release by
                    another key (refused), one with another file's signature (refused), a signed
