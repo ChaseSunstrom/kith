@@ -14,11 +14,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod common;
 #[path = "common/memory.rs"]
 mod memory;
+#[path = "../src/scratch.rs"]
+pub mod scratch;
 #[path = "common/serves.rs"]
 mod serves;
 use common::unique;
@@ -26,6 +29,7 @@ use common::unique;
 /// One kithd, an Identity that may do everything, and a kubeconfig that is that Identity.
 struct Cluster {
     child: Child,
+    scratch: Arc<scratch::Scratch>,
     dir: PathBuf,
     kubectl: String,
     /// The port kithd listens on, on 127.0.0.1.
@@ -68,9 +72,10 @@ impl Cluster {
             .args(["build", "--quiet", "-p", "kith-cli", "--features", "remote"])
             .status();
         assert!(built.unwrap().success());
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        // A previous run can leave files that cannot be removed. Never start on
+        // its state or count its audit entries. Only identities of this boot share it.
+        let scratch = Arc::new(scratch::Scratch::short(test));
+        let dir = scratch.to_path_buf();
         // The images the manifests here name, as ones the node has already: nothing in
         // these tests asks a registry. (Each is an empty root: its units do not start,
         // and nothing asked of the API here needs them to.)
@@ -102,6 +107,7 @@ impl Cluster {
         let config = dir.join("kubeconfig");
         let cluster = Cluster {
             child,
+            scratch,
             dir,
             kubectl,
             port,
@@ -145,6 +151,7 @@ impl Cluster {
         Cluster {
             // (Nothing to stop: `true` has ended by the time this one is dropped.)
             child: Command::new("true").spawn().unwrap(),
+            scratch: Arc::clone(&self.scratch),
             dir: self.dir.clone(),
             kubectl: self.kubectl.clone(),
             port: self.port,
@@ -359,6 +366,20 @@ impl Drop for Cluster {
             .status();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn repeated_cluster_boot_keeps_each_audit_with_its_own_cluster() {
+    let first = Cluster::boot("kube-repeat");
+    let previous = first.dir.clone();
+    let reader = first.as_("bob");
+    drop(first);
+    assert!(previous.join("state/audit.log").is_file());
+    let next = Cluster::boot("kube-repeat");
+    assert_ne!(previous, next.dir);
+    drop(reader);
+    assert!(!previous.exists());
+    assert!(next.dir.join("state/audit.log").is_file());
 }
 
 /// Every image a manifest of these tests names, as a node writes the name of one it has.
