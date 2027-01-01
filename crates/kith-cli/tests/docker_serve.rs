@@ -956,30 +956,86 @@ fn the_docker_cli_execs_with_a_terminal() {
     let _ = std::fs::remove_dir_all(&rig.dir);
 }
 
+/// A private file store and socket, shared by the clients of a single bridge.
+struct LocalDir(std::path::PathBuf);
+
+impl LocalDir {
+    fn new(tag: &str) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn serve(&self, socket: &Path) -> Stop {
+        let server = Stop(
+            Command::new(env!("CARGO_BIN_EXE_kith"))
+                .env_clear()
+                .env("HOME", &self.0)
+                .arg("--store")
+                .arg(self.0.join("state.json"))
+                .args(["docker", "serve", "--node", "alpha", "--listen"])
+                .arg(socket)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_socket(socket);
+        server
+    }
+}
+
+impl Drop for LocalDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// Compose takes down the network and volume in parallel. Both paths acquire the store
+// lock even for absent names, so an empty store gives a known answer on every turn.
+#[test]
+fn simultaneous_local_removals_never_conflict_with_the_same_bridge() {
+    const REQUESTS: usize = 512;
+    let dir = LocalDir::new("removals");
+    let socket = dir.0.join("d.sock");
+    let _server = dir.serve(&socket);
+    std::thread::scope(|scope| {
+        for kind in ["networks", "volumes", "networks", "volumes"] {
+            let mut client = UnixStream::connect(&socket).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            client.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            scope.spawn(move || {
+                // Pipeline requests so there are waiters when a mutation finishes.
+                let head = format!("DELETE /{kind}/missing HTTP/1.1\r\nHost: kith\r\n");
+                let mut requests = format!("{head}\r\n").repeat(REQUESTS - 1);
+                requests.push_str(&format!("{head}Connection: close\r\n\r\n"));
+                client.write_all(requests.as_bytes()).unwrap();
+                let mut answers = String::new();
+                client.read_to_string(&mut answers).unwrap();
+                assert!(!answers.contains("another Docker request"), "false conflict on {kind}");
+                assert_eq!(answers.matches("HTTP/1.1 404 ").count(), REQUESTS, "{kind}");
+            });
+        }
+    });
+}
+
 #[test]
 fn docker_compose_reuses_the_project_and_removes_its_network_and_volume() {
-    use std::os::unix::fs::DirBuilderExt;
     let docker = Path::new("/usr/bin/docker");
     if !docker.exists() && std::env::var_os("KITH_SKIP_DOCKER_CLI").is_some_and(|v| v == "1") {
         eprintln!("SKIPPED: docker CLI missing");
         return;
     }
-    struct Clean(std::path::PathBuf);
-    impl Drop for Clean {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir = std::env::temp_dir().join(format!("compose-{}", std::process::id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    let _clean = Clean(dir.clone());
+    let local = LocalDir::new("compose");
+    let dir = &local.0;
     let socket = dir.join("d.sock");
     let cli = || {
         let mut cmd = Command::new(docker);
         cmd.env_clear()
-            .current_dir(&dir)
+            .current_dir(dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &dir)
+            .env("HOME", dir)
             .env("DOCKER_CONFIG", dir.join("config"))
             .env("COMPOSE_DISABLE_ENV_FILE", "1")
             .env("DOCKER_HOST", format!("unix://{}", socket.display()));
@@ -1008,20 +1064,7 @@ volumes:
 "#,
     )
     .unwrap();
-    let _server = Stop(
-        Command::new(env!("CARGO_BIN_EXE_kith"))
-            .env_clear()
-            .env("HOME", &dir)
-            .arg("--store")
-            .arg(dir.join("state.json"))
-            .args(["docker", "serve", "--node", "alpha", "--listen"])
-            .arg(&socket)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_for_socket(&socket);
+    let _server = local.serve(&socket);
     let run = |args: &[&str]| {
         let mut cmd = cli();
         cmd.args(args);

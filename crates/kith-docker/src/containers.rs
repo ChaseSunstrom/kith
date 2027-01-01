@@ -155,7 +155,7 @@ impl Containers {
         })
     }
 
-    fn lock(&self) -> Result<(MutexGuard<'_, ()>, Option<std::fs::File>), Reply> {
+    fn lock(&self) -> Result<(Option<std::fs::File>, MutexGuard<'_, ()>), Reply> {
         let held = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let file = self.store.mutation_lock().map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
@@ -164,7 +164,9 @@ impl Containers {
                 store_failed(format!("locking the Docker store: {err}"))
             }
         })?;
-        Ok((held, file))
+        // Tuple fields drop in order. Close the file before waking the next local
+        // request, or its try_lock can mistake this bridge for a competing one.
+        Ok((file, held))
     }
 
     fn execs(&self) -> MutexGuard<'_, HashMap<String, Exec>> {
