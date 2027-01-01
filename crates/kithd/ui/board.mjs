@@ -68,7 +68,7 @@ class Element {
 // The scroll handlers app.js registers on the window, in order.
 const scrolls = [];
 
-async function board(count, hash = '#/') {
+async function board(count, hash = '#/', extra = []) {
   const html = readFileSync(new URL('index.html', import.meta.url), 'utf8');
   const page = Object.fromEntries(Array.from(html.matchAll(/<(\w+)[^>]*\sid="([^"]+)"/g),
     ([, tag, id]) => [id, new Element(tag)]));
@@ -102,6 +102,10 @@ async function board(count, hash = '#/') {
         status: { containers: ready.map((ready) => ({ ready })) } });
     }
   }
+  resources.push(...extra);
+  const kinds = ['Node', 'Workload', 'UpdatePlan'].map((kind) => ({
+    kind, namespaced: kind === 'Workload', columns: [], may: ['list'],
+  }));
   let polling = false;
   globalThis.fetch = async (url) => {
     // Leave the independent history requests outstanding while testing the live board.
@@ -113,13 +117,13 @@ async function board(count, hash = '#/') {
     }
     const result = {
       '../v1/watch': { generation: 1, resources },
-      '../v1/schemas': { kinds: [{ kind: 'Node', columns: [], may: ['list'] }], caller: 'test' },
+      '../v1/schemas': { kinds, caller: 'test' },
       '../v1/lock': {},
     }[url];
     assert.ok(result, 'unexpected fetch ' + url);
     return { ok: true, text: async () => JSON.stringify(result) };
   };
-  await import('./app.js?nodes=' + count);
+  await import('./app.js?nodes=' + count + hash);
   await new Promise(setImmediate);
   assert.ok(polling, 'the board did not finish its first draw');
   return page;
@@ -136,6 +140,46 @@ for (const count of [0, 3, 9]) {
     pulse_viewbox_matches_width(page.pulse, width, width >= 760 ? 150 : count ? 206 : 178);
     pulse_draws_a_circle_per_node(page.pulse, count, capacity);
   }
+}
+
+// The pull's byte total is at the end of the status, beyond the usual single-line cell.
+{
+  const pull = { layers: 3, layersTotal: 7, bytes: 12e6, bytesTotal: 40e6 };
+  const workload = (name, unit) => ({
+    kind: 'Workload', metadata: { namespace: 'default', name }, spec: {},
+    status: { replicas: 1, ready: unit.ready ? 1 : 0, containers: [unit] },
+  });
+  const page = await board(0, '#/Workload', [workload('web', { pull }), workload('db', { ready: true })]);
+  assert.equal(page.pane.children[0].children[0], 'Pick a resource from the list.');
+  const [pulling, ready] = page.table.children.find((el) => el.tag === 'tbody').children.map((row) => row.children[2]);
+  assert.equal(pulling.children[0], '0/1 ready: pulling 3 of 7 layers, 12 of 40 MB');
+  assert.equal(pulling.attrs.class, 'wrap-status');
+  assert.equal(ready.children[0], '1/1 ready');
+  assert.equal(ready.attrs.class, undefined);
+}
+
+// Node access warnings use the same wrapping even though they have no container status.
+{
+  const node = { kind: 'Node', metadata: { name: 'node' }, spec: {}, status: { state: 'ready', accessUnconfirmed: true } };
+  const page = await board(0, '#/Node', [node]);
+  const warning = page.table.children.find((el) => el.tag === 'tbody').children[0].children[1];
+  assert.equal(warning.children[0], 'ready, node reports unconfirmed access');
+  assert.equal(warning.attrs.class, 'wrap-status');
+}
+
+// A rollout's reason can be wider than its column. A phase alone still fits on one line.
+{
+  const reason = 'slot failed while draining the node and moving the last two running replicas to another node';
+  const plan = (name, status) => ({ kind: 'UpdatePlan', metadata: { name }, spec: {}, status });
+  const page = await board(0, '#/UpdatePlan', [
+    plan('next', { phase: 'Paused', reason: reason + '\nmore' }),
+    plan('last', { phase: 'Done' }),
+  ]);
+  const [paused, done] = page.table.children.find((el) => el.tag === 'tbody').children.map((row) => row.children[1]);
+  assert.equal(paused.children[0], 'Paused: ' + reason);
+  assert.equal(paused.attrs.class, 'wrap-status');
+  assert.equal(done.children[0], 'Done');
+  assert.equal(done.attrs.class, undefined);
 }
 
 // A long list is drawn 200 rows at a time: the next 200 when its box is scrolled near its end,

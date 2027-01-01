@@ -349,7 +349,10 @@ function drawTable() {
   const body = rows.slice(0, rowsShown).map((resource) => {
     const key = keyOf(resource);
     const moved = !first && drawnRevisions.get(key) !== resource.metadata.revision;
-    const warning = unconfirmed(resource);
+    const units = resource.status?.containers;
+    const wrapStatus = unconfirmed(resource) ||
+      (resource.kind === 'UpdatePlan' && resource.status?.reason) ||
+      (Array.isArray(units) && units.some((unit) => unit?.pull));
     const cell = (column) => {
       const value = column.path ? at(resource, column.path) : summary(resource);
       return value == null ? '' : short(value);
@@ -358,7 +361,7 @@ function drawTable() {
       kind.namespaced && h('td', { class: 'dim' }, resource.metadata.namespace ?? ''),
       h('td', {}, h('span', { class: `lamp-text ${health(resource)}`, 'aria-hidden': 'true' }, '●'), ' ',
         h('a', { href: `#/${path(key)}` }, resource.metadata.name)),
-      columns.map((column) => h('td', { class: warning && !column.path ? 'access-warning' : null }, cell(column))),
+      columns.map((column) => h('td', { class: wrapStatus && !column.path ? 'wrap-status' : null }, cell(column))),
       h('td', { class: 'num dim' }, String(resource.metadata.revision ?? '')),
     );
   });
@@ -802,7 +805,9 @@ function drawDetail() {
     tabs.replaceChildren();
     $('detail-said').textContent = '';
     say($('check'), '');
-    return pane.replaceChildren(h('p', { class: 'dim' }, state.key ? `${state.key} is not there (any more).` : 'Pick a resource in 03, or make a new one.'));
+    const hint = state.key ? `${state.key} is not there (any more).`
+      : `Pick a resource from the list${may('apply') ? ', or make a new one' : ''}.`;
+    return pane.replaceChildren(h('p', { class: 'dim' }, hint));
   }
   const offered = TABS.filter(([, , when]) => when());
   tabs.replaceChildren(...offered.map(([tab, title]) =>
