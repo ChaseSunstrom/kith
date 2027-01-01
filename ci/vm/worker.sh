@@ -77,7 +77,13 @@ EOF
             # nothing until a control node answers (what was moved off it while it was away
             # is not known to it), as any node that starts with no leader in reach.
             monitor 2 system_reset
-            console_says 2 'Kernel command line' 2 "that it starts again"
+            # (Counted in the console as it is: `said_count` leaves the kernel's own lines out.)
+            waited=0
+            until [ "$(grep -ac 'Kernel command line' "$work/n2.log")" -ge 2 ]; do
+                waited=$((waited + 1))
+                [ "$waited" -lt 300 ] || fail "the worker did not start again"
+                sleep 1
+            done
             console_says 2 'workloads start once this node has' 1 "that it waits for a control node before it runs anything"
             sleep 10
             ! hears 2 | grep -q . || fail "the worker, started with no control node in reach, runs what it ran: $(hears 2)"

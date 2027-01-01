@@ -604,6 +604,9 @@ if [ "$selftest" = said ]; then
     # actual kernel records, and raw image checks have no console text to join.
     raw=$(grep -nE '(until|while) .*grep -[a-zA-Z]+.*\.log' "$(dirname "$0")"/vm/*.sh | grep -v 'Kernel command line') || true
     [ -z "$raw" ] || { echo "vm.sh: selftest: FAIL: raw console wait" >&2; echo "$raw" >&2; bad=1; }
+    # And a count of kernel records in the joined console, which has none, is nought for ever.
+    none=$(grep -nE '(said_count|console_says) .*Kernel command line' "$(dirname "$0")"/vm/*.sh) || true
+    [ -z "$none" ] || { echo "vm.sh: selftest: FAIL: kernel records counted where there are none" >&2; echo "$none" >&2; bad=1; }
     printf 'worker 7 is re%s\r\nady\r\nworker 8 is ready\r\n' "$rec" >"$st/workers"
     workers='worker [0-9] is ready'
     [ "$(said_count "$st/workers" "$workers" G)" = 2 ] || { echo "vm.sh: selftest: FAIL: split pattern count" >&2; bad=1; }
