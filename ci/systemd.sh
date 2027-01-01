@@ -6,7 +6,7 @@
 #
 # Needs a user manager (systemctl --user), systemd 254 or newer and cgroup v2, as the unit
 # does. It checks what the unit's lines promise: kithd answers from the unit's `supervisor`
-# cgroup (Delegate, DelegateSubgroup), runs an exec Workload in a cgroup beside it, and on
+# cgroup (Delegate, DelegateSubgroup), runs an exec Workload under a sibling runtime, and on
 # `systemctl --user stop` (KillMode=mixed: SIGTERM to kithd alone) stops it and exits within
 # TimeoutStopSec. Nothing is installed; the unit is gone when the script ends.
 set -eu
@@ -54,12 +54,12 @@ EOF
 i=0
 procs=
 until [ -n "$procs" ]; do
-    procs=$(cat /sys/fs/cgroup"$group"/kith-*/cgroup.procs 2>/dev/null || :)
+    procs=$(cat /sys/fs/cgroup"$group"/runtime-*/kith-*/cgroup.procs 2>/dev/null || :)
     i=$((i + 1))
-    [ "$i" -lt 60 ] || { "$kith" get workload/trial -o yaml >&2 || :; fail "the Workload has no process beside kithd in 30 s"; }
+    [ "$i" -lt 60 ] || { "$kith" get workload/trial -o yaml >&2 || :; fail "no Workload process in the unit's runtime cgroup in 30 s"; }
     sleep 0.5
 done
-echo "systemd: the Workload runs beside kithd: $(echo "$procs" | tr '\n' ' ')"
+echo "systemd: the Workload runs under the unit's runtime cgroup: $(echo "$procs" | tr '\n' ' ')"
 
 limit=$(sed -n 's/^TimeoutStopSec=//p' "$file")
 start=$(date +%s)

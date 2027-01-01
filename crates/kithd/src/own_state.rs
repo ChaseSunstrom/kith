@@ -849,10 +849,18 @@ mod tests {
         std::fs::create_dir_all(sys.join("devices/virtual/block/dm-1/dm")).unwrap();
         std::fs::write(sys.join("devices/virtual/block/dm-1/dm/uuid"), "LVM-abc-real\n").unwrap();
         assert!(disks((253, 3)).unwrap().share(&disks((253, 0)).unwrap(), false));
-        // A loop device's file is known; one that is gone, or a device that is not there, is an error.
-        assert_eq!(disks((7, 0)).unwrap().files[0].at, file);
+        assert!(disks((8, 99)).is_err());
+        // When the temporary directory is on disk, the loop also leads to that disk.
+        // It may already be one of the devices in the test sysfs.
+        let (major, minor) = dev_of(std::fs::metadata(&file).unwrap().dev());
+        if major != 0 {
+            std::fs::create_dir_all(sys.join(format!("dev/block/{major}:{minor}"))).unwrap();
+        }
+        let device = disks((7, 0)).unwrap();
+        assert_eq!(device.files[0].at, file);
+        assert_eq!(device.all.contains(&(major, minor)), major != 0);
         std::fs::remove_file(&file).unwrap();
-        assert!(disks((7, 0)).is_err() && disks((8, 99)).is_err());
+        assert!(disks((7, 0)).is_err());
         // A btrfs is on all of its disks.
         let mut btrfs = Disks::default();
         btrfs.add_btrfs(&sys, (8, 1)).unwrap();

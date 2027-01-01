@@ -14,8 +14,8 @@ After=network-online.target
 [Service]
 ExecStart=%h/.cargo/bin/kithd
 Restart=on-failure
-# kithd gets this unit's cgroup subtree: it sits in `supervisor`, each container
-# in a cgroup next to it.
+# kithd sits in `supervisor`. Each runtime gets a sibling cgroup,
+# with one child per container.
 Delegate=yes
 DelegateSubgroup=supervisor
 # SIGTERM goes to kithd alone, which stops its containers itself.
