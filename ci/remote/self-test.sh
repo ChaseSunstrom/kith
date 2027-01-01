@@ -58,6 +58,7 @@ self_test() {
     cat >"$t/bin/cargo" <<'EOF'
 #!/bin/sh
 case "$*" in *--list*) sed 's/$/: test/' "$FAKE_LIST"; echo; echo "$(wc -l <"$FAKE_LIST") tests, 0 benchmarks"; exit 0 ;; esac
+printf '%s\n' "${RUST_TEST_THREADS-unset}" >"$WORK/threads"
 while [ "$1" != --exact ]; do shift; done; shift; f=0
 for x in "$@"; do
     echo "$x" >>"$FAKE_RAN"
@@ -97,11 +98,13 @@ EOF
             export CACHE="$t/cache$i" WORK="$t/work$i" REPO="file://$t/gh.git" COMMIT="$c" BASES="$bases" ARGS="--workspace" \
                 IDX="$i" N=3 PART="$part" CAP_MB=100 PATH="$t/bin:$PATH" FAKE_LIST="$t/list" FAKE_RAN="$t/ran" FAKE_FAIL=mod::case_2
             mkdir -p "$CACHE/in" && cp "$t/dir/in/"* "$CACHE/in/"
+            unset RUST_TEST_THREADS
             sh -c "$script" 2>&1
         ) || true
         echo "$out" >"$t/dir/$i.log"
         echo failed >"$t/dir/$i.state"
         [ "$(cat "$t/cache$i/src/g")" = x ] || die "node $i did not check out the unpushed commit"
+        [ "$(cat "$t/work$i/threads")" = 1 ] || die "node $i did not run its tests one at a time"
         i=$((i + 1))
     done
     [ "$(sort "$t/ran")" = "$(cat "$t/uniq")" ] || die "the three nodes did not run each test once: $(sort "$t/ran" | tr '\n' ' ')"

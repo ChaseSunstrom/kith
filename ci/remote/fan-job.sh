@@ -28,6 +28,9 @@ fi
 tb=$(date +%s)
 sed -n "s/: test\$//p" "$work/raw.txt" | LC_ALL=C sort -u >"$work/all.txt"
 awk -v N="$N" -v I="$IDX" "$PART" "$work/all.txt" >"$work/mine.txt"
+# One test can start several voters on the same disk. Run the shards in parallel
+# across workers, but keep two busy clusters off the same worker's disk.
+export RUST_TEST_THREADS=1
 xargs -r -d "\n" cargo test --no-fail-fast $ARGS -- --exact <"$work/mine.txt" >"$work/out.txt" 2>&1
 code=$?; [ "$code" = 0 ] || code=101
 sed -n "s/^test \(.*\) \.\.\. FAILED\$/FAILED \1/p" "$work/out.txt"
