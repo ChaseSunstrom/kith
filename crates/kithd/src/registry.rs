@@ -864,37 +864,64 @@ async fn fetch(shared: &Shared, wanted: &Wanted) -> Fallible<(Option<Resource>, 
 }
 
 /// Keep the Releases that name a Repository supplied with Packages from it, as long as
-/// this node leads the store: asked when what is wanted changes, and every `poll`.
+/// this node leads the store: asked when what is wanted changes, and every `poll`; sooner where it failed.
 pub async fn run(shared: Arc<Shared>, poll: Duration, mut stopping: watch::Receiver<bool>) {
     let mut generation = shared.generation.subscribe();
-    let mut asked: BTreeMap<Wanted, tokio::time::Instant> = BTreeMap::new();
+    let mut asked: BTreeMap<Wanted, Asked> = BTreeMap::new();
+    // (The term it was asked in: another node that led since may have asked, and said how it went.)
+    let mut filled_in: Option<u64> = None;
     loop {
         let metrics = shared.raft.metrics().borrow().clone();
+        let mut next = poll;
         if metrics.current_leader == Some(metrics.id) {
+            if !crate::sources::fresh_for_term(&mut filled_in, metrics.current_term) {
+                asked.clear();
+            }
             round(&shared, &mut asked, poll).await;
+            let left = asked.values().map(|last| last.left(poll)).min();
+            next = left.map_or(poll, |left| left.max(Duration::from_secs(1)));
         }
         tokio::select! {
             _ = generation.changed() => {}
-            () = tokio::time::sleep(poll) => {}
+            () = tokio::time::sleep(next) => {}
             _ = stopping.changed() => break,
         }
+    }
+}
+
+/// How long what a registry could not be asked for, or failed, is left: this, and twice as long each time, to `poll`.
+const AGAIN: Duration = Duration::from_secs(30);
+
+/// What came of asking a registry for one [`Wanted`].
+#[derive(Debug)]
+struct Asked {
+    at: tokio::time::Instant,
+    /// As the Repository's status says it.
+    said: (&'static str, Option<String>),
+    /// It failed: how long it is left.
+    pause: Option<Duration>,
+}
+
+impl Asked {
+    /// How long until it is asked for again.
+    fn left(&self, poll: Duration) -> Duration {
+        self.pause.unwrap_or(poll).min(poll).saturating_sub(self.at.elapsed())
     }
 }
 
 /// One round, while this node leads: what each Repository's wants were not asked within `poll` is asked,
 /// and what came back is said in the Repositories' status. A lost lead ends this round, never the task: a
 /// want that was not finished is not marked as asked, so the next round that leads asks it again.
-async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instant>, poll: Duration) {
+async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, Asked>, poll: Duration) {
     let wanted = {
         let state = shared.store.lock().expect("nothing panics holding the store");
         wanted(&state.store)
     };
-    asked.retain(|was, at| wanted.contains(was) && at.elapsed() < poll);
-    let mut said: BTreeMap<String, (&str, Option<String>)> = BTreeMap::new();
+    asked.retain(|was, _| wanted.contains(was));
     // (The wants this round has asked, as far as it went.)
     let mut answered: Vec<Wanted> = Vec::new();
     for wanted in wanted {
-        if asked.contains_key(&wanted) {
+        if asked.get(&wanted).is_some_and(|last| !last.left(poll).is_zero()) {
             continue;
         }
         let (state, message) = match fetch(shared, &wanted).await {
@@ -928,17 +955,33 @@ async fn round(shared: &Shared, asked: &mut BTreeMap<Wanted, tokio::time::Instan
                 }
             }
         };
-        // (The first thing wrong with a repository is what its status says.)
-        let now = said
-            .entry(format!("Repository/{}", wanted.repository))
-            .or_insert(("ok", None));
-        if now.1.is_none() {
-            *now = (state, message);
-        }
+        let last = asked.get(&wanted).and_then(|last| last.pause);
+        let this = Asked {
+            at: tokio::time::Instant::now(),
+            said: (state, message),
+            pause: (state == "error").then(|| crate::renew::pause_after(last, AGAIN, poll)),
+        };
         answered.push(wanted.clone());
-        asked.insert(wanted, tokio::time::Instant::now());
+        asked.insert(wanted, this);
     }
-    report(shared, said).await;
+    report(shared, verdicts(asked, &answered)).await;
+}
+
+/// How it stands with each Repository that was asked for one of `answered`: the first thing wrong with it is what its
+/// status says, and that may be of a want this round left alone; else the first there is to say.
+fn verdicts(asked: &BTreeMap<Wanted, Asked>, answered: &[Wanted]) -> BTreeMap<String, (&'static str, Option<String>)> {
+    let mut said = BTreeMap::new();
+    for (wanted, last) in asked {
+        if !answered.iter().any(|was| was.repository == wanted.repository) {
+            continue;
+        }
+        let key = format!("Repository/{}", wanted.repository);
+        let now: &mut (&str, Option<String>) = said.entry(key).or_insert(("ok", None));
+        if now.0 == "ok" && (last.said.0 != "ok" || now.1.is_none()) {
+            *now = last.said.clone();
+        }
+    }
+    said
 }
 
 /// Say in each Repository's status how asking it went, if that is news.
@@ -1635,15 +1678,11 @@ mod tests {
         }
     }
 
-    /// A round that finds its node leads no more ends there, and does not mark the want as asked: the
-    /// task goes on, and once the node leads again the next round asks and the Package is stored.
-    #[tokio::test]
-    async fn a_round_that_loses_the_lead_leaves_its_want_to_be_asked_once_the_node_leads() {
-        let (port, _) = fake(registry_of(package_blob())).await;
+    /// A node that does not lead, with a Release that wants `maps` from the registry at `port`.
+    async fn with_release(tag: &str, port: u16) -> Arc<Shared> {
+        use crate::cluster::pinned_peer::{node, shared_with};
         let ca = crate::pki::Ca::create().unwrap();
-        let shared =
-            crate::cluster::pinned_peer::shared_with("registry-lead", crate::cluster::pinned_peer::node(&ca, "a"), &[])
-                .await;
+        let shared = shared_with(tag, node(&ca, "a"), &[]).await;
         let source = format!(
             "apiVersion: kith.dev/v1\nkind: Repository\nmetadata: {{ name: ours }}\nspec: {{ url: '{}' }}\n---\n\
              apiVersion: kith.dev/v1\nkind: Release\n\
@@ -1651,12 +1690,110 @@ mod tests {
              spec: {{ package: {{ name: maps, repo: ours, version: '^1' }} }}\n",
             url(port)
         );
-        {
+        for resource in Resource::from_source(&source).unwrap() {
             let mut state = shared.store.lock().expect("nothing panics holding the store");
-            for resource in Resource::from_source(&source).unwrap() {
-                state.store.apply(resource.unwrap()).unwrap();
-            }
+            state.store.apply(resource.unwrap()).unwrap();
         }
+        shared
+    }
+
+    async fn lead(shared: &Shared) {
+        let id = shared.raft.metrics().borrow().id;
+        let alone = BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]);
+        shared.raft.initialize(alone).await.unwrap();
+        let leads = shared.raft.wait(Some(Duration::from_secs(30)));
+        leads.current_leader(id, "leads").await.unwrap();
+    }
+
+    /// A Repository that could not be asked is asked again soon, not after the whole `poll`; then less and less, and
+    /// never later than by `poll`. Until then it is left alone, and its status keeps what is wrong with it.
+    #[tokio::test]
+    async fn a_repository_that_failed_is_asked_again_before_the_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let poll = Duration::from_secs(3600);
+        let down = Arc::new(AtomicBool::new(true));
+        let (whole, is_down) = (registry_of(package_blob()), down.clone());
+        let (port, seen) = fake(move |port, path, authed| match is_down.load(Ordering::SeqCst) {
+            true => (503, vec![], vec![]),
+            false => whole(port, path, authed),
+        })
+        .await;
+        let shared = with_release("registry-again", port).await;
+        lead(&shared).await;
+        let status = || {
+            let held = shared.store.lock().expect("nothing panics holding the store");
+            let found = held.store.get("Repository/ours").and_then(|found| found.status.clone());
+            found.unwrap_or_default()
+        };
+        let only = |asked: &BTreeMap<Wanted, Asked>| {
+            let last = asked.values().next().expect("asked");
+            (last.left(poll), last.pause)
+        };
+        let mut asked = BTreeMap::new();
+        round(&shared, &mut asked, poll).await;
+        let (left, pause) = only(&asked);
+        assert!(left <= AGAIN && pause == Some(AGAIN), "left for {left:?}");
+        assert_eq!(status()["state"], "error");
+        // (Not asked at once: a round is made at each change of the store. Its time is set, not waited for.)
+        let begun = |asked: &mut BTreeMap<Wanted, Asked>, at| asked.values_mut().next().unwrap().at = at;
+        begun(&mut asked, tokio::time::Instant::now() + poll);
+        let so_far = seen.lock().unwrap().len();
+        round(&shared, &mut asked, poll).await;
+        assert_eq!(seen.lock().unwrap().len(), so_far, "asked before its pause was over");
+
+        let ago = |asked: &mut BTreeMap<Wanted, Asked>| begun(asked, tokio::time::Instant::now() - poll);
+        let mut pauses = Vec::new();
+        for _ in 0..8 {
+            ago(&mut asked);
+            round(&shared, &mut asked, poll).await;
+            pauses.extend(only(&asked).1.map(|pause| pause.as_secs()));
+        }
+        assert_eq!(pauses, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+        down.store(false, Ordering::SeqCst);
+        ago(&mut asked);
+        round(&shared, &mut asked, poll).await;
+        assert!(holds(&shared, "Package/maps-1.0.0"), "{:?}", status());
+        assert_eq!(status()["state"], "ok");
+        assert_eq!(only(&asked).1, None, "one that came through is left for the poll");
+    }
+
+    /// Of two packages of one Repository, asked for in different rounds, the one that fails is what its status says:
+    /// not that the other came through, nor what was passed over for it.
+    #[test]
+    fn a_repositorys_status_says_what_is_wrong_with_it_whichever_was_asked_last() {
+        let wanted = |name: &str, repository: &str| Wanted {
+            origin: "from".into(),
+            repository: repository.into(),
+            url: "oci://registry.invalid".into(),
+            public_key: None,
+            name: name.into(),
+            asked: None,
+        };
+        let came = |state: &'static str, message: Option<&str>| Asked {
+            at: tokio::time::Instant::now(),
+            said: (state, message.map(String::from)),
+            pause: None,
+        };
+        let (first, second, other) = (wanted("a", "ours"), wanted("b", "ours"), wanted("a", "theirs"));
+        let mut asked = BTreeMap::from([
+            (first.clone(), came("ok", Some("passed over: 2.0.0"))),
+            (second.clone(), came("error", Some("no answer"))),
+            (other, came("error", Some("not asked now"))),
+        ]);
+        let wrong = BTreeMap::from([("Repository/ours".to_string(), ("error", Some("no answer".to_string())))]);
+        assert_eq!(verdicts(&asked, std::slice::from_ref(&first)), wrong);
+        assert_eq!(verdicts(&asked, std::slice::from_ref(&second)), wrong);
+        asked.insert(second.clone(), came("ok", None));
+        let said = verdicts(&asked, &[second])["Repository/ours"].clone();
+        assert_eq!(said, ("ok", Some("passed over: 2.0.0".to_string())));
+    }
+
+    /// A round that finds its node leads no more ends there,and does not mark the want as asked: the
+    /// task goes on, and once the node leads again the next round asks and the Package is stored.
+    #[tokio::test]
+    async fn a_round_that_loses_the_lead_leaves_its_want_to_be_asked_once_the_node_leads() {
+        let (port, _) = fake(registry_of(package_blob())).await;
+        let shared = with_release("registry-lead", port).await;
         // Not the leader: the round ends at the write, and the want is not marked as asked.
         let mut asked = BTreeMap::new();
         round(&shared, &mut asked, Duration::from_secs(300)).await;
@@ -1670,18 +1807,7 @@ mod tests {
             "a Package was stored while the node led no more"
         );
         // It leads again.
-        let id = shared.raft.metrics().borrow().id;
-        shared
-            .raft
-            .initialize(BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]))
-            .await
-            .unwrap();
-        shared
-            .raft
-            .wait(Some(Duration::from_secs(30)))
-            .current_leader(id, "leads")
-            .await
-            .unwrap();
+        lead(&shared).await;
         round(&shared, &mut asked, Duration::from_secs(300)).await;
         let status = shared
             .store

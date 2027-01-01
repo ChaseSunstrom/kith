@@ -104,6 +104,10 @@ pub fn handover_error(to: &str, at: u64, why: &str) -> Value {
 const ROUND: Duration = Duration::from_secs(5);
 /// How often a copy is brought up to date, when the Volume does not say.
 const SYNC: u64 = 300;
+/// How long a copy is left after a try that failed: this, and twice as long each time, to the Volume's own `sync`.
+/// (Often the primary has not read yet that it is one, or starts. One that can never succeed, a Volume past its
+/// size say, comes to be tried no more often than by `sync`: each try may read and send all of it.)
+const AGAIN: Duration = Duration::from_secs(10);
 /// A primary that sends nothing for this long is given up on, for this time.
 const QUIET: Duration = Duration::from_secs(30);
 
@@ -1020,118 +1024,206 @@ async fn expire_previous(shared: &Shared, state: &Path, dir: &Dir, key: &str, no
     }
 }
 
+/// What a copy is of: the node that has the Volume now, and its epoch as the primary.
+type Of = (String, String);
+
+/// The last try of this node to bring its copy of a Volume up to date, where it failed. (One that came through is
+/// in the Volume's status, `synced-NODE`, and nowhere else: a failure never counts as one.)
+struct Failed {
+    of: Of,
+    /// The handover ask it was an answer to, if there was one.
+    ask: Option<u64>,
+    /// When it was over: it can take minutes to fail.
+    at: u64,
+    /// How long the copy is left then.
+    pause: Duration,
+}
+
+impl Failed {
+    /// The one that is over at `at`, after `last`. `every`: the Volume's `sync`.
+    fn after(last: Option<&Failed>, of: Of, ask: Option<u64>, at: u64, every: u64) -> Failed {
+        // (A new ask starts over: it is given up on after a while, which a pause of older failures could outlast.)
+        let last = last.filter(|last| last.of == of && (ask.is_none() || last.ask == ask));
+        let last = last.map(|last| last.pause);
+        let pause = crate::renew::pause_after(last, AGAIN, Duration::from_secs(every));
+        Failed { of, ask, at, pause }
+    }
+}
+
+/// Is the copy here of the Volume `key`, which is one of `of`, to be brought up to date at `now`? `synced`: when it
+/// last was; `ask`: a handover's, not answered yet; `every`: the Volume's `sync`. After a failure the pause is up
+/// to a quarter longer, by the Volume's name: of many that failed at once (their node was away) not all are asked
+/// for again in the same round.
+fn is_due(
+    (key, of): (&str, &Of),
+    (synced, ask): (Option<u64>, Option<u64>),
+    failed: Option<&Failed>,
+    every: u64,
+    now: u64,
+) -> bool {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // (Another node has it now, or it is asked for by an ask that was not tried: the failure holds nothing back.)
+    let failed = failed.filter(|failed| failed.of == *of && (ask.is_none() || failed.ask == ask));
+    let Some(failed) = failed else {
+        return ask.is_some() || synced.is_none_or(|last| now >= last + every);
+    };
+    let mut name = DefaultHasher::new();
+    key.hash(&mut name);
+    let pause = failed.pause.as_secs();
+    now >= failed.at + (pause + name.finish() % (pause / 4 + 1)).min(every)
+}
+
 /// Keeps this node's copies of other nodes' volumes up to date.
 pub async fn run(shared: Arc<Shared>, state: PathBuf, mut stopping: watch::Receiver<bool>) {
-    let me = shared.members.me().to_string();
-    // (When each was last tried, so that one that fails is not asked for every round.)
-    let mut tried: BTreeMap<String, u64> = BTreeMap::new();
-    // (And what went wrong with each, said once and not every round.)
-    let mut said: BTreeMap<String, String> = BTreeMap::new();
-    // (The handover asks this node has answered, done or not: each is answered once.)
-    let mut answered: BTreeMap<String, u64> = BTreeMap::new();
+    let mut known = Known::default();
     // (What a stop in the middle of a sync left behind.)
     clear_unfinished(&state);
     let mut hurry = false;
     loop {
-        if !std::mem::take(&mut hurry) {
+        if !hurry {
             tokio::select! {
                 _ = tokio::time::sleep(ROUND) => {}
                 _ = stopping.changed() => return,
             }
         }
-        let Some(cluster) = &shared.cluster else { continue };
-        let now = kith_api::store::now();
-        let mut due = {
-            let held = shared.store.lock().expect("a handler panicked holding the store");
-            let store = &held.store;
-            // (What this node is not a copy of any more goes first: a primary's own, or a Volume gone.)
-            settle(&state, store, &me);
-            let mut due = Vec::new();
-            // A drain asks for a copy now, whatever the interval: only the primary's own node
-            // is a copy's source, and the ask is answered at most once.
-            let asks: BTreeMap<String, u64> = asked(store, &me).into_iter().map(|(key, _, at)| (key, at)).collect();
-            answered.retain(|key, _| asks.contains_key(key));
-            for (key, dir, _) in crate::volumes::replicated(store) {
-                if dir.node == me {
-                    continue;
-                }
-                let Some(volume) = store.get(&key) else { continue };
-                let status = volume.status.clone().unwrap_or_default();
-                if !names(&status["replicas"]).contains(&me) {
-                    continue;
-                }
-                let every = volume.spec["sync"]
-                    .as_str()
-                    .and_then(kith_api::kinds::every)
-                    .unwrap_or(SYNC);
-                let last = synced_at(&status).get(&me).copied().max(tried.get(&key).copied());
-                let there = store.get(&format!("Node/{}", dir.node));
-                let there = there.and_then(crate::view::Upstream::of);
-                let ask = asks.get(&key).copied().filter(|at| answered.get(&key) != Some(at));
-                if let (true, Some(there)) = (ask.is_some() || last.is_none_or(|last| now >= last + every), there) {
-                    due.push((key, dir, there, ask));
-                }
+        hurry = round(&shared, &state, &mut known, kith_api::store::now()).await;
+    }
+}
+
+/// What this node knows of its copies from one round to the next, each by its Volume.
+#[derive(Default)]
+struct Known {
+    /// So that one that fails is not asked for every round.
+    failed: BTreeMap<String, Failed>,
+    /// And what went wrong with each, said once and not every round.
+    said: BTreeMap<String, String>,
+    /// The handover asks this node has answered, done or not, in the Volume's status: each is answered once.
+    answered: BTreeMap<String, u64>,
+}
+
+/// One round, begun at `now`: brings up to date each copy that is due. Whether the next is to be made at once.
+async fn round(shared: &Arc<Shared>, state: &Path, known: &mut Known, now: u64) -> bool {
+    let Some(cluster) = &shared.cluster else { return false };
+    let (me, begun) = (shared.members.me().to_string(), std::time::Instant::now());
+    let Known { failed, said, answered } = known;
+    let mut due = {
+        let held = shared.store.lock().expect("a handler panicked holding the store");
+        let store = &held.store;
+        // (What this node is not a copy of any more goes first: a primary's own, or a Volume gone.)
+        settle(state, store, &me);
+        let mut due = Vec::new();
+        // A drain asks for a copy now, whatever the interval: only the primary's own node
+        // is a copy's source, and the ask is answered at most once.
+        let asks: BTreeMap<String, u64> = asked(store, &me).into_iter().map(|(key, _, at)| (key, at)).collect();
+        answered.retain(|key, _| asks.contains_key(key));
+        let mut copies = BTreeSet::new();
+        for (key, dir, _) in crate::volumes::replicated(store) {
+            if dir.node == me {
+                continue;
             }
-            due
+            let Some(volume) = store.get(&key) else { continue };
+            let status = volume.status.clone().unwrap_or_default();
+            if !names(&status["replicas"]).contains(&me) {
+                continue;
+            }
+            let every = volume.spec["sync"]
+                .as_str()
+                .and_then(kith_api::kinds::every)
+                .unwrap_or(SYNC);
+            copies.insert(key.clone());
+            let of = (dir.node.clone(), epoch_of(store, &dir));
+            let synced = synced_at(&status).get(&me).copied();
+            let ask = asks.get(&key).copied().filter(|at| answered.get(&key) != Some(at));
+            let time = is_due((&key, &of), (synced, ask), failed.get(&key), every, now);
+            let there = store.get(&format!("Node/{}", dir.node));
+            let there = there.and_then(crate::view::Upstream::of);
+            if let (true, Some(there)) = (time, there) {
+                due.push((key, dir, there, (of, every), ask));
+            }
+        }
+        // (What is a copy no more, a Volume that came here or is gone, starts over if it is one again.)
+        failed.retain(|key, _| copies.contains(key));
+        said.retain(|key, _| copies.contains(key));
+        due
+    };
+    // (What a drain waits for goes before the rest: its wait is for one transfer.)
+    kith_sort::by_key(&mut due, |(.., ask)| ask.is_none());
+    for (key, dir, there, (of, every), ask) in due {
+        // (The node that has the Volume, and not another at its address: its files are its own.)
+        let synced = match cluster.to(&there) {
+            Ok(client) => sync(shared, &client, &there.address, state, &dir, now).await,
+            Err(why) => Err(why),
         };
-        // (What a drain waits for goes before the rest: its wait is for one transfer.)
-        kith_sort::by_key(&mut due, |(.., ask)| ask.is_none());
-        for (key, dir, there, ask) in due {
-            tried.insert(key.clone(), now);
-            // (The node that has the Volume, and not another at its address: its files are its own.)
-            let synced = match cluster.to(&there) {
-                Ok(client) => sync(&shared, &client, &there.address, &state, &dir, now).await,
-                Err(why) => Err(why),
-            };
-            let mut fields = Map::new();
-            let good = synced.is_ok();
-            match synced {
+        let mut fields = Map::new();
+        let mut wrong = None;
+        match synced {
+            Ok(_) => {
+                // Only this node's own field: a Patch of the whole `synced` would, with two
+                // replicas writing at once, put the other's time back.
+                fields.insert(format!("{SYNCED}{me}"), Value::from(now));
+                // The answer to a drain's ask: this copy is current, as of a sync begun after it.
+                // (The ask itself, so that it names this node and that very ask.)
+                fields.extend(ask.map(|at| ("handover-done".to_string(), json!({ "to": me, "at": at }))));
+            }
+            Err(e) => {
+                // (The leader lets the ask go, with this said in the plan.)
+                fields.extend(ask.map(|at| ("handover-error".to_string(), handover_error(&me, at, &e))));
+                wrong = Some(format!(
+                    "the copy here was not brought up to date from node {}: {e}",
+                    dir.node
+                ));
+            }
+        }
+        if !fields.is_empty() {
+            let statuses = vec![(key.clone(), fields)];
+            match shared.submit(Command::Patch { statuses }).await {
+                // (A copy nobody knows is current is no copy to take over from, and an ask is answered when the
+                // leader can read it: both are said again, by the next try.)
+                Err(e) => wrong = wrong.or(Some(format!("that its copy is up to date was not said: {e}"))),
                 Ok(_) => {
-                    said.remove(&key);
-                    // Only this node's own field: a Patch of the whole `synced` would, with two
-                    // replicas writing at once, put the other's time back.
-                    fields.insert(format!("{SYNCED}{me}"), Value::from(now));
-                    // The answer to a drain's ask: this copy is current, as of a sync begun after it.
-                    // (The ask itself, so that it names this node and that very ask.)
-                    fields.extend(ask.map(|at| ("handover-done".to_string(), json!({ "to": me, "at": at }))));
-                }
-                Err(e) => {
-                    // (The leader lets the ask go, with this said in the plan.)
-                    fields.extend(ask.map(|at| ("handover-error".to_string(), handover_error(&me, at, &e))));
-                    let saying = format!("not brought up to date from node {}: {e}", dir.node);
-                    if said.get(&key) != Some(&saying) {
-                        eprintln!("kithd: volume {key}: the copy here was {saying}");
-                        said.insert(key.clone(), saying);
+                    answered.extend(ask.map(|at| (key.clone(), at)));
+                    if wrong.is_none() {
+                        expire_previous(shared, state, &dir, &key, now).await;
                     }
                 }
             }
-            if let Some(at) = ask {
-                answered.insert(key.clone(), at);
+        }
+        if wrong.is_some() {
+            let over = now + begun.elapsed().as_secs();
+            let this = Failed::after(failed.get(&key), of, ask, over, every);
+            failed.insert(key.clone(), this);
+        } else {
+            failed.remove(&key);
+        }
+        // (Each reason once, however often it is tried again, and then that it is over.)
+        match (wrong, said.get(&key)) {
+            (Some(wrong), was) if was != Some(&wrong) => {
+                eprintln!("kithd: volume {key}: {wrong} (it is tried again)");
+                said.insert(key.clone(), wrong);
             }
-            if !fields.is_empty() {
-                let statuses = vec![(key.clone(), fields)];
-                if let Err(e) = shared.submit(Command::Patch { statuses }).await {
-                    eprintln!("kithd: volume {key}: that its copy is up to date was not said: {e}");
-                } else if good {
-                    expire_previous(&shared, &state, &dir, &key, now).await;
-                }
+            (None, Some(_)) => {
+                eprintln!("kithd: volume {key}: the copy here is up to date again");
+                said.remove(&key);
             }
-            // An ask made while this round ran goes now, not after the rest of it (each may take
-            // 600 s, the ask's wait is 900): the round is made again at once, asks first.
-            // ponytail: an ask this node cannot run (no way to its primary) makes a round at once
-            // for each sync that happens, no more: the others are not due again.
-            let waiting = {
-                let state = shared.store.lock().expect("a handler panicked holding the store");
-                asked(&state.store, &me)
-                    .iter()
-                    .any(|(key, _, at)| answered.get(key) != Some(at))
-            };
-            if waiting {
-                hurry = true;
-                break;
-            }
+            _ => {}
+        }
+        // An ask made while this round ran goes now, not after the rest of it (each may take
+        // 600 s, the ask's wait is 900): the round is made again at once, asks first.
+        // ponytail: an ask this node cannot run (no way to its primary) makes a round at once
+        // for each sync that happens, no more: the others are not due again.
+        // (One that was tried and not answered, as nothing could be written, waits for its pause.)
+        let waiting = {
+            let state = shared.store.lock().expect("a handler panicked holding the store");
+            let tried = |key: &str, at| failed.get(key).is_some_and(|failed| failed.ask == Some(at));
+            asked(&state.store, &me)
+                .iter()
+                .any(|(key, _, at)| answered.get(key) != Some(at) && !tried(key, *at))
+        };
+        if waiting {
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -1476,6 +1568,222 @@ mod tests {
         assert_eq!(key, KEY);
         let epoch = fields["primary-epoch"].as_str().unwrap_or_default();
         assert!(fields["primary"] == "b" && epoch.starts_with("b-"), "{fields:?}");
+    }
+
+    /// A copy that could not be brought up to date is tried again soon, not after the Volume's whole `sync`: one was
+    /// left for an hour because the new primary had not read yet that it is one. The pauses grow, and none is
+    /// longer than `sync`. One that came through is left for `sync`, as before.
+    #[test]
+    fn a_copy_that_failed_is_tried_again_soon_and_one_that_came_through_after_its_sync() {
+        let of = |node: &str, epoch: &str| (node.to_string(), epoch.to_string());
+        let (hour, day, a) = (3600, 86_400, of("a", "a-1"));
+        let due = |of: &Of, at: (Option<u64>, Option<u64>), failed: Option<&Failed>, every: u64, now: u64| {
+            is_due((KEY, of), at, failed, every, now)
+        };
+        // How long it is left after each of `n` failures in a row, each a minute long.
+        let waits = |every: u64, n: usize| -> Vec<u64> {
+            let (mut now, mut failed, mut waits) = (1000, None, Vec::new());
+            for _ in 0..n {
+                now += 60;
+                failed = Some(Failed::after(failed.as_ref(), a.clone(), None, now, every));
+                let wait = (0..).find(|wait| due(&a, (None, None), failed.as_ref(), every, now + wait));
+                waits.extend(wait);
+                now += wait.unwrap();
+            }
+            waits
+        };
+        let long = waits(hour, 12);
+        assert!((10..=12).contains(&long[0]) && (20..=25).contains(&long[1]), "{long:?}");
+        assert!(long.is_sorted() && long[11] == hour, "{long:?}");
+        assert!(waits(30, 12).iter().all(|wait| *wait <= 30), "longer than its `sync`");
+        // (Each try may read and send the whole volume: one that can never succeed costs in the end what it did.)
+        assert_eq!(
+            waits(day, 16)[15],
+            day,
+            "one that fails for good is tried more often than by `sync`"
+        );
+
+        // One that came through is left for `sync`, and one that never did is due; also where this node had the
+        // Volume itself meanwhile, which takes the time of its own last sync out of the status.
+        assert!(!due(&a, (Some(1020), None), None, hour, 1020 + hour - 1));
+        assert!(due(&a, (Some(1020), None), None, hour, 1020 + hour));
+        assert!(due(&a, (None, None), None, hour, 1021));
+        // The Volume is at another node now, or at this one again: what was said before holds nothing back.
+        let mut lasting = Failed::after(None, a.clone(), None, 6000, hour);
+        for _ in 0..9 {
+            lasting = Failed::after(Some(&lasting), a.clone(), None, 6000, hour);
+        }
+        assert!(!due(&a, (None, None), Some(&lasting), hour, 6001));
+        for now_at in [of("c", "c-2"), of("a", "a-3")] {
+            assert!(due(&now_at, (None, None), Some(&lasting), hour, 6001));
+            let first = Failed::after(Some(&lasting), now_at, None, 6001, hour);
+            assert_eq!(first.pause, AGAIN);
+        }
+        // An ask goes at once, whatever failed before it; but one that was tried itself waits for the pause.
+        assert!(due(&a, (Some(5999), Some(6000)), Some(&lasting), hour, 6001));
+        // (Its own first one, however long the copy failed before.)
+        let asked = Failed::after(Some(&lasting), a.clone(), Some(6000), 6001, hour);
+        assert_eq!(asked.pause, AGAIN);
+        assert_eq!(
+            Failed::after(Some(&asked), a.clone(), Some(6000), 6001, hour).pause,
+            2 * AGAIN
+        );
+        assert!(!due(&a, (Some(5999), Some(6000)), Some(&asked), hour, 6002));
+        assert!(due(&a, (Some(5999), Some(6000)), Some(&asked), hour, 6016));
+        assert!(due(&a, (Some(5999), Some(6005)), Some(&asked), hour, 6006));
+    }
+
+    /// The new primary has not read yet that it is one, and refuses the node that is to have a copy (which led, and
+    /// knew first): that one asks again once the pause is over, not after the Volume's `sync` of an hour. Until it
+    /// is over nobody is asked; and the copy counts as brought up to date only when it was.
+    #[tokio::test]
+    async fn a_copy_refused_by_a_primary_that_does_not_know_yet_is_brought_up_to_date_soon_after() {
+        use crate::cluster::pinned_peer::{at, node, shared_of};
+        use crate::cluster::{Cluster, Peer};
+        let ca = crate::pki::Ca::create().unwrap();
+        let (a, b) = (node(&ca, "a"), node(&ca, "b"));
+        let print = |id: &crate::pki::Identity| Some(crate::pki::print_of(&id.cert).unwrap());
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap().to_string();
+        let listener = crate::cluster::listen(tcp, crate::pki::server_config(&a).unwrap()).unwrap();
+        let (there, here) = (at("a", &address, print(&a)), at("b", "", print(&b)));
+        let primary = shared_of("retry-primary", Cluster::new(a, None).unwrap(), &[here]).await;
+        let replica = shared_of("retry-replica", Cluster::new(b, None).unwrap(), &[there]).await;
+        // (The copy's node writes when it was brought up to date: it leads a cluster of its own here, once it does.)
+        let id = replica.raft.metrics().borrow().id;
+        let alone = BTreeMap::from([(id, kith_store::openraft::BasicNode::new(""))]);
+        let volume = json!({ "apiVersion": "kith.dev/v1", "kind": "Volume", "metadata": { "name": "data", "namespace": "default" },
+                             "spec": { "node": "a", "path": "d", "replicas": 2, "sync": "1h" } });
+        let says = |shared: &Shared, status: Value| {
+            let mut held = shared.store.lock().unwrap();
+            held.store.put(serde_json::from_value(volume.clone()).unwrap());
+            held.store.set_status(KEY, Some(status)).unwrap();
+            crate::volumes::replicated(&held.store).remove(0).1
+        };
+        let from = says(
+            &primary,
+            json!({ "primary": "a", "replicas": [], "primary-epoch": "a-1" }),
+        );
+        let to = says(
+            &replica,
+            json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" }),
+        );
+        let state = |shared: &Shared| shared.logs.parent().unwrap().to_path_buf();
+        let files = crate::root_part::volume(&state(&primary), &from).unwrap();
+        std::fs::write(files.held().join("file"), "before").unwrap();
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = answers.clone();
+        let note = move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let noted = noted.clone();
+            async move {
+                let answer = next.run(request).await;
+                noted.lock().unwrap().push(answer.status().as_u16());
+                answer
+            }
+        };
+        let app = crate::cluster::node_router(primary.clone()).layer(axum::middleware::from_fn(note));
+        let app = app.into_make_service_with_connect_info::<Peer>();
+        tokio::spawn(async move { drop(axum::serve(listener, app).await) });
+
+        let mut known = Known::default();
+        let asked = async |known: &mut Known, now: u64| {
+            round(&replica, &state(&replica), known, now).await;
+            std::mem::take(&mut *answers.lock().unwrap())
+        };
+        let synced = || {
+            let held = replica.store.lock().unwrap();
+            synced_at(held.store.get(KEY).unwrap().status.as_ref().unwrap())
+                .get("b")
+                .copied()
+        };
+        // It is asked to take the Volume over, and comes up to date; but nothing can be written, with no leader. So the
+        // ask is not answered, and stays; and it is not tried again at once, for as long as that lasts.
+        let ask = json!({ "to": "b", "at": 500 });
+        let copied = |epoch: &str| json!({ "primary": "a", "replicas": ["b"], "primary-epoch": epoch });
+        says(&primary, copied("a-0"));
+        let mut handover = copied("a-0");
+        handover["handover"] = ask.clone();
+        says(&replica, handover);
+        let given = asked(&mut known, 1000).await;
+        assert!(given.contains(&200), "{given:?}");
+        assert!(
+            known.answered.is_empty() && synced().is_none(),
+            "answered, and nobody can read it"
+        );
+        let over = known.failed[KEY].at;
+        let state_of = state(&replica);
+        assert!(
+            !round(&replica, &state_of, &mut known, over + 5).await,
+            "a round after a round"
+        );
+        assert_eq!(std::mem::take(&mut *answers.lock().unwrap()), [0u16; 0]);
+        replica.raft.initialize(alone).await.unwrap();
+        let leads = replica.raft.wait(Some(Duration::from_secs(30)));
+        leads.current_leader(id, "leads").await.unwrap();
+        assert!(!asked(&mut known, over + 15).await.is_empty());
+        let done = replica
+            .store
+            .lock()
+            .unwrap()
+            .store
+            .get(KEY)
+            .unwrap()
+            .status
+            .clone()
+            .unwrap();
+        assert_eq!(done["handover-done"], ask, "the ask is lost: {done}");
+        assert_eq!(synced(), Some(over + 15));
+
+        // The Volume was elsewhere meanwhile, and is at `a` again, which has not read that yet.
+        std::fs::write(files.held().join("file"), "fresh").unwrap();
+        says(
+            &primary,
+            json!({ "primary": "b", "replicas": [], "primary-epoch": "b-0" }),
+        );
+        says(&replica, copied("a-1"));
+        let refused = asked(&mut known, 1000).await;
+        assert!(refused.contains(&403) && !refused.contains(&200), "{refused:?}");
+        assert_eq!(synced(), None, "a try that failed is no sync");
+        // (When it is over is what the round itself put down: this machine may have taken a while for it.)
+        let over = known.failed[KEY].at;
+        assert_eq!(
+            asked(&mut known, over + 5).await,
+            [0u16; 0],
+            "asked before the pause was over"
+        );
+        // It has read now that it is the primary, and of whom.
+        says(
+            &primary,
+            json!({ "primary": "a", "replicas": ["b"], "primary-epoch": "a-1" }),
+        );
+        let soon = over + 15;
+        let given = asked(&mut known, soon).await;
+        assert!(
+            given.contains(&200),
+            "not asked again for the Volume's whole `sync`: {given:?}"
+        );
+        let copy = crate::root_part::volume(&state(&replica), &to).unwrap();
+        assert_eq!(std::fs::read_to_string(copy.held().join("file")).unwrap(), "fresh");
+        assert_eq!(synced(), Some(soon));
+        assert!(known.said.is_empty(), "{:?}", known.said);
+        // And then as the Volume says.
+        assert_eq!(asked(&mut known, soon + 3599).await, [0u16; 0]);
+        assert!(!asked(&mut known, soon + 3600).await.is_empty());
+    }
+
+    /// Of many copies that failed at once not all are due again at once.
+    #[test]
+    fn copies_that_failed_together_are_not_all_tried_again_together() {
+        let (mut failed, of) = (None, ("a".to_string(), "a-1".to_string()));
+        for _ in 0..5 {
+            failed = Some(Failed::after(failed.as_ref(), of.clone(), None, 1000, 3600));
+        }
+        let wait = |n: u64| {
+            let key = format!("Volume/default/v{n}");
+            (0..).find(|wait| is_due((&key, &of), (None, None), failed.as_ref(), 3600, 1000 + wait))
+        };
+        let waits: BTreeSet<Option<u64>> = (0..40).map(wait).collect();
+        assert!(waits.len() > 10, "{waits:?}");
     }
 
     fn store(status: Value) -> Store {

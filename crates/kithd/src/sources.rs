@@ -920,7 +920,7 @@ fn is_due(prev: Option<(&Value, Duration, u32)>, about: &Value, every: Duration)
 /// Whether the fetch caches were filled in `term`: `filled` is the term they were last filled in,
 /// and is set to `term` now. Another term means another leader may have applied since, so the
 /// caches are not fresh (the caller clears them).
-fn fresh_for_term(filled: &mut Option<u64>, term: u64) -> bool {
+pub(crate) fn fresh_for_term(filled: &mut Option<u64>, term: u64) -> bool {
     let fresh = *filled == Some(term);
     *filled = Some(term);
     fresh

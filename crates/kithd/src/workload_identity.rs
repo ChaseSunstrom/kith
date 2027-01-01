@@ -45,8 +45,11 @@ static ANSWERED: Mutex<Option<String>> = Mutex::new(None);
 pub const MOUNTED_AT: &str = "/run/kith/identity";
 /// How often the files are looked at, to be made again or taken away.
 const ROUND: Duration = Duration::from_secs(60);
-/// How long a pod the CA holder refused waits before it is asked for again.
-const REFUSED_FOR: Duration = Duration::from_secs(600);
+/// How long a pod the CA holder refused waits before it is asked for again: this, and twice as long each time,
+/// to [`REFUSED_MOST`]. (The holder may not have read yet what this node has, that the pod is here or runs as
+/// another Identity now: its next word is another then.)
+const REFUSED_FOR: Duration = Duration::from_secs(30);
+const REFUSED_MOST: Duration = Duration::from_secs(600);
 
 /// The Identity the Workload `namespace`/`name` runs as, if the node `node` may have a
 /// certificate for it now (for its replica `replica`, where one is named); else why not.
@@ -352,11 +355,28 @@ fn take_away(shared: &Shared, pod: &Path) -> std::io::Result<()> {
     take_units(shared, pod)
 }
 
+/// A pod's last refusal: when, how long it waits before it is asked for again, and why.
+struct Refusal {
+    at: std::time::Instant,
+    wait: Duration,
+    why: String,
+}
+
+impl Refusal {
+    /// The refusal for `why` that comes now, after `last`, and whether the reason is news.
+    fn after(last: Option<&Refusal>, why: String) -> (Refusal, bool) {
+        let news = last.is_none_or(|last| last.why != why);
+        let wait = crate::renew::pause_after(last.map(|last| last.wait), REFUSED_FOR, REFUSED_MOST);
+        let at = std::time::Instant::now();
+        (Refusal { at, wait, why }, news)
+    }
+}
+
 /// Makes each pod's certificate again at half its life, or at once when its Workload runs as
 /// another Identity now; takes it away when the CA holder refuses, and asks again in
 /// [`REFUSED_FOR`].
 pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
-    let mut refused: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+    let mut refused: BTreeMap<String, Refusal> = BTreeMap::new();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(ROUND) => {}
@@ -382,7 +402,7 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                 held.and_then(|held| held.spec["identity"].as_str().map(str::to_string))
             };
             if identity.as_deref().is_some_and(|identity| fresh(&dir, identity))
-                || refused.get(&pod).is_some_and(|at| at.elapsed() < REFUSED_FOR)
+                || refused.get(&pod).is_some_and(|last| last.at.elapsed() < last.wait)
             {
                 continue;
             }
@@ -394,10 +414,14 @@ pub async fn run(shared: Arc<Shared>, mut stopping: watch::Receiver<bool>) {
                     }
                 }
                 Err(Unmade::Refused(why)) => {
-                    refused.insert(pod.clone(), std::time::Instant::now());
+                    let (refusal, news) = Refusal::after(refused.get(&pod), why.clone());
+                    refused.insert(pod.clone(), refusal);
                     let gone = take_away(&shared, &dir).map_err(|e| e.to_string());
                     let gone = gone.err().map(|e| format!(" ({e})")).unwrap_or_default();
-                    eprintln!("kithd: {pod}: its Identity's certificate is taken away{gone}: {why}");
+                    // (Each reason once.)
+                    if news || !gone.is_empty() {
+                        eprintln!("kithd: {pod}: its Identity's certificate is taken away{gone}: {why}");
+                    }
                 }
                 Err(Unmade::Failed(why)) => eprintln!("kithd: {pod}: its certificate is not made again yet: {why}"),
             }
@@ -642,6 +666,22 @@ spec: {trust: worker}
         assert_eq!(got.unwrap(), ("cert".to_string(), "127.0.0.1:2".to_string()));
         assert_eq!(*asked.lock().unwrap(), ["alpha", "beta"]);
         assert_eq!(*answered.lock().unwrap(), Some("beta".to_string()));
+    }
+
+    #[test]
+    fn workload_identity_a_refused_pod_is_asked_for_again_soon_and_less_and_less() {
+        // (At the very next look: the holder may only have been behind. Ten minutes apart at most.)
+        let (first, news) = Refusal::after(None, "not placed on node b".into());
+        assert!(news && first.wait < ROUND, "{:?}", first.wait);
+        let (mut last, mut waits) = (first, Vec::new());
+        for _ in 0..6 {
+            let (next, news) = Refusal::after(Some(&last), "not placed on node b".into());
+            assert!(!news, "said again");
+            waits.push(next.wait.as_secs());
+            last = next;
+        }
+        assert_eq!(waits, [60, 120, 240, 480, 600, 600]);
+        assert!(Refusal::after(Some(&last), "runs as no Identity".into()).1);
     }
 
     #[tokio::test]

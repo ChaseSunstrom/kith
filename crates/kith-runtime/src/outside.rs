@@ -80,13 +80,17 @@ pub(crate) async fn within<T, E: std::fmt::Display>(
     }
 }
 
-/// What `reply` says, at most `limit` bytes of it: more is an error naming the limit, and nothing
-/// past the chunk that crossed it is read.
+/// Reject a known oversized body before reading it. Enforce the same limit while streaming,
+/// including for chunked responses with no declared length.
 pub async fn read_capped(mut reply: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let too_large = || err(format!("more than {}", human(limit)));
+    if reply.content_length().is_some_and(|bytes| bytes > limit as u64) {
+        return too_large();
+    }
     let mut body = Vec::new();
     while let Some(chunk) = reply.chunk().await.ctx("reading the registry's answer")? {
-        if body.len() + chunk.len() > limit {
-            return err(format!("more than {}", human(limit)));
+        if chunk.len() > limit - body.len() {
+            return too_large();
         }
         body.extend_from_slice(&chunk);
     }
@@ -369,5 +373,45 @@ mod layer_wait_tests {
         // Alone on the link, a layer has its own size's time; none or negative is the metadata wait.
         assert_eq!(layer_wait(metadata, 100 << 10, 1), metadata + Duration::from_secs(1));
         assert_eq!(layer_wait(metadata, -5, 0), metadata);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, Write};
+
+    #[tokio::test]
+    async fn registry_body_limit_checks_the_length_and_the_stream() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let read = async |response: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in io::BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n{response}").unwrap();
+            });
+            let reply = http.get(format!("http://{address}/")).send().await.unwrap();
+            server.join().unwrap();
+            read_capped(reply, 4).await
+        };
+        assert_eq!(read("Content-Length: 4\r\n\r\ndata").await.unwrap(), b"data");
+        // The first reply ends at its headers. Reading even once would report a truncated body.
+        for answer in [
+            "Content-Length: 5\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n1\r\n!\r\n0\r\n\r\n",
+        ] {
+            assert_eq!(read(answer).await.unwrap_err().to_string(), "more than 4 bytes");
+        }
     }
 }

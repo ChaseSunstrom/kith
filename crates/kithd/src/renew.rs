@@ -365,8 +365,9 @@ where
     live.serve(&pem)
 }
 
-/// How long a node leaves it at an answer of ten years, after it left it for `last`: `first`, and at most `most`.
-fn pause_after(last: Option<Duration>, first: Duration, most: Duration) -> Duration {
+/// How long to leave what was left for `last` the time before (none: this is the first): `first`, then twice as long
+/// each time, and at most `most`.
+pub(crate) fn pause_after(last: Option<Duration>, first: Duration, most: Duration) -> Duration {
     last.map_or(first, |last| (last * 2).min(most))
 }
 
