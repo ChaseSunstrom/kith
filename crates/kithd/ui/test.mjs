@@ -116,6 +116,36 @@ function release_history_drawn_as_versions() {
 
 function updateplan_rollout_drawn_per_node() {
   const status = { phase: 'Draining', nodes: { b: 'draining', a: 'done', c: 'waiting for space' } };
+  for (const [phase, lamp] of Object.entries({
+    Waiting: 'wait', Draining: 'wait', Progressing: 'wait', Paused: 'wait', Done: 'ok',
+  })) {
+    const plan = { kind: 'UpdatePlan', status: { phase } };
+    assert.equal(summary(plan), phase);
+    assert.equal(health(plan), lamp);
+  }
+  const planStatus = (phase, reason) => summary({ kind: 'UpdatePlan', status: { phase, reason } });
+  assert.equal(planStatus('Paused', 'slot failed\nmore'), 'Paused: slot failed');
+  assert.equal(planStatus('Waiting', ''), 'Waiting');
+  assert.equal(planStatus('Drai\tning', 'moving\x1b replicas\r\nmore'), 'Draining: moving replicas');
+  assert.equal(planStatus('Done', 'all nodes ready'), 'Done: all nodes ready');
+  const failed = { kind: 'UpdatePlan', status: { phase: 'Paused', nodes: { a: 'done', b: 'failed' } } };
+  assert.equal(health(failed), 'bad');
+  // A node that left the selector can still be in the plan's history.
+  assert.equal(health({ ...failed, spec: { paused: true } }), 'wait');
+  assert.equal(health({ kind: 'UpdatePlan', status: { phase: 'Done', nodes: { old: 'failed' } } }), 'ok');
+  assert.equal(health({ kind: 'UpdatePlan', status: { phase: 'Unknown' } }), 'none');
+  assert.equal(summary({ kind: 'UpdatePlan', status: {} }), '');
+  // Kubernetes response phases and nested migration phases are not plan status.
+  for (const other of [
+    { kind: 'Namespace', status: { phase: 'Active' } },
+    { kind: 'Pod', status: { phase: 'Running' } },
+    { kind: 'PersistentVolumeClaim', status: { phase: 'Bound' } },
+    { kind: 'Workload', status: { migrations: { 0: { phase: 'streaming' } } } },
+    { kind: 'Other', status: { phase: 'Done' } },
+  ]) {
+    assert.equal(summary(other), '');
+    assert.equal(health(other), 'none');
+  }
   const view = rolloutView({ h: element, plan: { status } });
   assert.match(content(view), /Draining/);
   assert.deepEqual(findTags(view, 'tr').slice(1).map(content), ['a done', 'b draining', 'c waiting for space']);

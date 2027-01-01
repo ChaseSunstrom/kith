@@ -278,6 +278,11 @@ function statusLine(resource) {
     const why = pull ?? firstLine(units.map((unit) => unit.message).find(Boolean) ?? '');
     return `${status.ready}/${status.replicas} ready${why ? `: ${why}` : ''}`;
   }
+  if (resource.kind === 'UpdatePlan' && typeof status.phase === 'string') {
+    const phase = firstLine(status.phase).replace(/\p{Cc}/gu, '');
+    const reason = firstLine(status.reason ?? '').replace(/\p{Cc}/gu, '');
+    return reason ? `${phase}: ${reason}` : phase;
+  }
   const state = status.state ?? status.controller?.state;
   const message = status.message ?? status.controller?.message;
   if (state && message && state !== 'succeeded') return `${state}: ${firstLine(message)}`;
@@ -304,6 +309,15 @@ function clusterLine(status) {
 export function health(resource) {
   const status = resource.status;
   if (!status || typeof status !== 'object') return 'none';
+  if (resource.kind === 'UpdatePlan') {
+    const phase = status.phase;
+    if (phase === 'Done') return 'ok';
+    if (phase === 'Paused') {
+      // An explicit pause can retain failed nodes outside the current selector.
+      return !resource.spec?.paused && Object.values(status.nodes ?? {}).includes('failed') ? 'bad' : 'wait';
+    }
+    return phase === 'Waiting' || phase === 'Draining' || phase === 'Progressing' ? 'wait' : 'none';
+  }
   const state = String(status.state ?? status.controller?.state ?? '');
   if (/error|fail|refused|unreachable/.test(state)) return 'bad';
   if (unconfirmed(resource)) return 'wait';

@@ -4413,6 +4413,16 @@ fn reported_summary(resource: &Resource) -> String {
             .unwrap_or_else(|| "unknown".into());
         return format!("TLS owner unknown, expiry {expiry}. To allow renewal, run {command}");
     }
+    if resource.kind == "UpdatePlan"
+        && let Some(phase) = status["phase"].as_str()
+    {
+        let mut summary = clean(phase);
+        if let Some(reason) = status["reason"].as_str().map(clean).filter(|s| !s.is_empty()) {
+            summary.push_str(": ");
+            summary.push_str(&reason);
+        }
+        return summary;
+    }
     match (status["ready"].as_u64(), status["replicas"].as_u64()) {
         (Some(ready), Some(replicas)) => {
             // Why it is not ready, if a container said so.
@@ -5241,6 +5251,27 @@ mod drain_tests {
             workload(json!({ "ready": 1, "replicas": 1, "containers": [{ "name": "a" }] })),
             "1/1 ready"
         );
+    }
+
+    #[test]
+    fn update_plan_status_shows_the_phase_and_one_clean_reason_line() {
+        let summary = |kind, status| {
+            let resource = json!({
+                "apiVersion": "kith.dev/v1", "kind": kind, "metadata": { "name": "next" },
+                "spec": {}, "status": status,
+            });
+            super::status_summary(&serde_json::from_value(resource).unwrap())
+        };
+        let paused = json!({ "phase": "Paused", "reason": "slot failed\nmore" });
+        assert_eq!(summary("UpdatePlan", paused.clone()), "Paused: slot failed");
+        assert_eq!(summary("Other", paused), "");
+        assert_eq!(
+            summary("UpdatePlan", json!({ "phase": "Waiting", "reason": "" })),
+            "Waiting"
+        );
+        assert_eq!(summary("UpdatePlan", json!({ "phase": "Done" })), "Done");
+        let controls = json!({ "phase": "Drai\tning", "reason": "moving\u{1b} replicas\r\nmore" });
+        assert_eq!(summary("UpdatePlan", controls), "Draining: moving replicas");
     }
 
     #[test]
