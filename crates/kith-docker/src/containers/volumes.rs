@@ -181,11 +181,11 @@ impl Containers {
 
     /// `GET /volumes/json`: the volumes `docker volume` made.
     fn volume_list(&self, query: &str) -> Out {
-        let filter = Labels::parse(query)?;
+        let filter = ListFilter::parse(query)?;
         let mut volumes = Vec::new();
         for doc in self.store.list("Volume", NAMESPACE).map_err(store_failed)? {
             if let Some(name) = docker_name_of(&doc)
-                && filter.matches(&doc["metadata"]["labels"])
+                && filter.matches(name, &doc["metadata"]["labels"])
             {
                 volumes.push(volume_json(name, &doc));
             }

@@ -324,7 +324,13 @@ docker compose stop
 docker compose down
 ```
 
-The bridge keeps Compose labels and filters lists by label. Repeating `up` with
+The bridge keeps Compose labels. You can filter containers, networks and volumes
+by name and label. For example, `docker network ls --filter name=garden_`
+matches names containing `garden_`, including `garden_default`. With several
+filters, a result must match at least one of the requested name fragments and
+all the requested labels. Name fragments are literal and case-sensitive.
+
+Repeating `up` with
 the same settings reuses the container. To change its settings, run `down`
 before `up`. In-place replacement and local image builds are unsupported.
 Use `down --volumes` to remove the project's volume records as well.
@@ -362,7 +368,7 @@ IPC, UTS, user or cgroup namespaces, `networkMode` host or `container:`); a host
 (`-v /host:/path`); an anonymous volume (`-v /data`); `-P`; `docker rmi`; and a name another resource
 in the store already has (a 409).
 
-Answered 501 with a JSON `message`, never left waiting: `ps` with filters other than labels; ulimits;
+Answered 501 with a JSON `message`, never left waiting: `ps` with filters other than name or label; ulimits;
 `--rm`; memory, CPU and PID limits; DNS, extra hosts and links; a hostname, a health check and a stop
 signal; exposed ports that no `-p` publishes; `--tmpfs`, `--volumes-from`, a read-only root and
 `--runtime`; other network modes; `docker build`; and any other call not listed above.

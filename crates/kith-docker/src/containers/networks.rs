@@ -223,14 +223,14 @@ impl Containers {
 
     /// `GET /networks`: the bridge, then the records.
     fn network_list(&self, query: &str) -> Out {
-        let filter = Labels::parse(query)?;
+        let filter = ListFilter::parse(query)?;
         let mut networks = Vec::new();
-        if filter.matches(&Value::Null) {
+        if filter.matches(BRIDGE, &Value::Null) {
             networks.push(network_json(BRIDGE, &json!({})));
         }
         for doc in self.store.list("ConfigMap", NAMESPACE).map_err(store_failed)? {
             if let Some(name) = network_name_of(&doc)
-                && filter.matches(&doc["metadata"]["labels"])
+                && filter.matches(name, &doc["metadata"]["labels"])
             {
                 networks.push(network_json(name, &doc["metadata"]["labels"]));
             }

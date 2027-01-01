@@ -355,7 +355,7 @@ impl Containers {
 
     /// `GET /containers/json`: the running ones, or all with `all=1`.
     fn list(&self, query: &str) -> Out {
-        let filter = Labels::parse(query)?;
+        let filter = ListFilter::parse(query)?;
         let all = flag(query, "all");
         // `-l` and `-n N`: the newest N containers, stopped or not, newest first (`limit` 0 or less
         // is no limit). Without one, the running ones (or all with `all`).
@@ -368,7 +368,7 @@ impl Containers {
         let mut found: Vec<Value> = self
             .records()?
             .into_iter()
-            .filter(|doc| filter.matches(&doc["metadata"]["labels"]))
+            .filter(|doc| filter.matches(name_of(doc), &doc["metadata"]["labels"]))
             .collect();
         if limit > 0 {
             found.sort_by_key(|doc| std::cmp::Reverse(created(doc)));
@@ -687,45 +687,52 @@ fn template(container: Value, restart_policy: &str) -> Value {
     json!({"containers": [container], "restartPolicy": restart_policy})
 }
 
-/// Docker sends either a list or the older object whose keys are checked labels.
-/// Keep only the requested labels and decode the query once per list call.
+/// Docker sends either lists of values or objects whose enabled keys are the values.
 #[derive(Default)]
-struct Labels(Vec<String>);
+struct ListFilter {
+    labels: Vec<String>,
+    names: Vec<String>,
+}
 
-impl Labels {
+impl ListFilter {
     fn parse(query: &str) -> Result<Self, Reply> {
         let Some(raw) = param(query, "filters").filter(|s| !s.is_empty()) else {
             return Ok(Self::default());
         };
-        let invalid = || message(400, "kith: expected Docker label filters");
+        let invalid = || message(400, "kith: expected Docker name or label filters");
         let text = images::unescape(&raw.replace('+', " "));
         let filters = serde_json::from_str::<Value>(&text).map_err(|_| invalid())?;
-        let mut labels = Vec::new();
+        let mut filter = Self::default();
         for (key, values) in filters.as_object().ok_or_else(invalid)? {
-            if key != "label" {
-                return Err(message(501, format!("kith: unsupported filter {key}")));
-            }
+            let selected = match key.as_str() {
+                "label" => &mut filter.labels,
+                "name" => &mut filter.names,
+                _ => return Err(message(501, format!("kith: unsupported filter {key}"))),
+            };
             match values {
                 Value::Array(list) => {
                     for value in list {
-                        labels.push(value.as_str().ok_or_else(invalid)?.to_owned());
+                        selected.push(value.as_str().ok_or_else(invalid)?.to_owned());
                     }
                 }
                 Value::Object(map) => {
-                    for (label, on) in map {
+                    for (value, on) in map {
                         if on.as_bool().ok_or_else(invalid)? {
-                            labels.push(label.clone());
+                            selected.push(value.clone());
                         }
                     }
                 }
                 _ => return Err(invalid()),
             }
         }
-        Ok(Self(labels))
+        Ok(filter)
     }
 
-    fn matches(&self, labels: &Value) -> bool {
-        self.0.iter().all(|test| match test.split_once('=') {
+    fn matches(&self, name: &str, labels: &Value) -> bool {
+        if !self.names.is_empty() && !self.names.iter().any(|part| name.contains(part)) {
+            return false;
+        }
+        self.labels.iter().all(|test| match test.split_once('=') {
             Some((key, value)) => labels[key].as_str() == Some(value),
             None => labels.get(test).is_some(),
         })
@@ -3538,6 +3545,31 @@ mod tests {
     }
 
     #[test]
+    fn compose_filters_networks_by_the_docker_name_before_creating_one() {
+        let (_, c) = fixture();
+        // Compose 5.1.3 lists by name after inspecting a missing network.
+        let query = "/networks?filters=%7B%22name%22%3A%5B%22garden_default%22%5D%7D";
+        assert_eq!(call(&c, "GET", query, ""), (200, json!([])));
+        let config = r#"{"Name":"garden_default","Labels":{"project":"garden"}}"#;
+        assert_eq!(call(&c, "POST", "/networks/create", config).0, 201);
+        assert_eq!(call(&c, "POST", "/volumes/create", config).0, 201);
+        for path in [query, r#"/volumes?filters={"name":{"_default":true}}"#] {
+            let (code, result) = call(&c, "GET", path, "");
+            assert_eq!(code, 200, "{result}");
+            let items = result.get("Volumes").unwrap_or(&result);
+            assert_eq!(items[0]["Name"], "garden_default");
+        }
+        let (_, networks) = call(
+            &c,
+            "GET",
+            r#"/networks?filters={"name":{"brid":true,"garden":false}}"#,
+            "",
+        );
+        assert_eq!(networks.as_array().unwrap().len(), 1);
+        assert_eq!(networks[0]["Name"], "bridge");
+    }
+
+    #[test]
     fn compose_filters_every_list_by_the_saved_labels() {
         let (_, c) = fixture();
         for project in ["one", "two"] {
@@ -3553,6 +3585,8 @@ mod tests {
             for filters in [
                 r#"%7B%22label%22%3A%5B%22com.docker.compose.project%3Done%22%2C%22note%3Da%2Bb+%26+c%3Dd%22%5D%7D"#,
                 r#"{"label":{"com.docker.compose.project=one":true,"note":true}}"#,
+                r#"{"name":["missing","on"],"label":["note"]}"#,
+                r#"{"name":["one","two"],"label":["com.docker.compose.project=one"]}"#,
             ] {
                 let path = format!("{endpoint}?all=1&filters={filters}");
                 let (code, result) = call(&c, "GET", &path, "");
@@ -3561,13 +3595,21 @@ mod tests {
                 assert_eq!(items.len(), 1, "{path}: {items:?}");
                 assert_eq!(items[0]["Labels"]["com.docker.compose.project"], "one");
             }
-            let path = format!(r#"{endpoint}?filters={{"label":["note","missing"]}}"#);
-            let (_, result) = call(&c, "GET", &path, "");
-            assert_eq!(result.get("Volumes").unwrap_or(&result), &json!([]));
+            for filters in [
+                r#"{"label":["note","missing"]}"#,
+                r#"{"name":["two"],"label":["com.docker.compose.project=one"]}"#,
+            ] {
+                let path = format!("{endpoint}?all=1&filters={filters}");
+                let (code, result) = call(&c, "GET", &path, "");
+                assert_eq!(code, 200, "{result}");
+                assert_eq!(result.get("Volumes").unwrap_or(&result), &json!([]));
+            }
             for (filters, expected) in [
                 ("bad", 400),
                 ("[]", 400),
                 (r#"{"label":[1]}"#, 400),
+                (r#"{"name":[1]}"#, 400),
+                (r#"{"name":{"x":"true"}}"#, 400),
                 (r#"{"other":["x"]}"#, 501),
             ] {
                 let path = format!("{endpoint}?filters={filters}");
