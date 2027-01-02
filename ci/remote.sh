@@ -136,7 +136,7 @@ vm_job_json() {
     jq -n --arg name "$1" --arg node "$2" --arg test "$3" --arg commit "$4" --arg bases "$5" --arg script "$vm_script" \
         --arg repo "$repo" --arg pkgs "$pkgs" --arg cap "$cache_mb" --argjson timeout "$timeout" --arg ns "$ns" '[{
   apiVersion: "kith.dev/v1", kind: "Job", metadata: {name: $name, namespace: $ns},
-  spec: {retries: 0, timeoutSeconds: $timeout, template: {pod: true, deviceClaims: [("ci-kvm-" + $node)], containers: [{
+  spec: {retries: 0, timeoutSeconds: $timeout, template: {pod: true, priority: "idle", deviceClaims: [("ci-kvm-" + $node)], containers: [{
     name: "test", image: "docker.io/library/rust:1.99.1", runAsUser: 1000, userNamespaces: true,
     env: [{name: "RUSTUP_TOOLCHAIN", value: "1.99.1"}, {name: "REPO", value: $repo}, {name: "COMMIT", value: $commit},
           {name: "BASES", value: $bases}, {name: "TEST", value: $test}, {name: "PKGS", value: $pkgs}, {name: "CAP_MB", value: $cap},

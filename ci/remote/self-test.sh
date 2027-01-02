@@ -137,6 +137,7 @@ EOF
     printf '%s\n' "$d" | jq -e '.[0] | .kind == "Device" and .metadata.name == "ci-kvm-n1" and .spec == {node: "n1", class: "other", path: "/dev/kvm"} and .metadata.labels["kith.dev/node"] == "n1" and .metadata.labels["kith.dev/namespaces"] == "ci"' >/dev/null || die "no Device of n1's /dev/kvm for ci alone: $d"
     printf '%s\n' "$d" | jq -e '.[1] | .kind == "DeviceClaim" and .metadata.name == "ci-kvm-n1" and .spec == {device: "ci-kvm-n1", access: "shared"}' >/dev/null || die "no shared claim of it: $d"
     j=$(vm_job_json j n1 alone "$c" "$bases")
+    printf '%s\n' "$j" | jq -e '.[0].spec.template.priority == "idle"' >/dev/null || die "VM Job does not yield to the node's own work"
     printf '%s\n' "$j" | jq -e '.[0].spec.template | .deviceClaims == ["ci-kvm-n1"] and (.containers[0] | .runAsUser == 1000 and (keys - ["name", "image", "runAsUser", "userNamespaces", "env", "volumeMounts", "command"]) == [] and (.volumeMounts | map(.volume) | index("ci-n1")) != null and (.env | map(select(.name == "TEST" and .value == "alone")) | length == 1))' >/dev/null || die "the Job does not claim ci-kvm-n1 as 1000: $j"
     printf '%s\n' "$j" | jq -e --arg cap "$cache_mb" '.[0].spec.template.containers[0].env | map(select(.name == "CAP_MB" and .value == $cap)) | length == 1' >/dev/null || die "the --vm Job has no CAP_MB for its cache: $j"
     ok "--vm: a Device of each node's /dev/kvm, a shared claim, and a Job that names it, as 1000, with the cache's cap"

@@ -93,14 +93,14 @@ DIR holding the cluster's `ca.crt` and a client's `root.crt` and `root.key`.
 - **Check it.** `sh ci/remote.sh --self-test` runs offline: the bundle of a commit GitHub lacks,
   shares of 1 to 5 nodes covering each test once, a Job of three nodes against a folder for a
   GitHub, the merged report and the fallback.
-- **Out of the way.** Each `--fan` Job is `priority: idle` ([idle work](workloads.md#idle-work)): it
-  takes the CPU and disk the node's own work leaves.
+- **Out of the way.** Both `--fan` and `--vm` Jobs use
+  [`priority: idle`](workloads.md#idle-work) so the node's own work gets first use of CPU and disk.
 
 Measured (2026-12, warm caches, 2581 tests): three kith OS nodes of 16, 8 and 12 threads took
 376 s, the slowest share 342 s; the same code on one 16-thread machine at load 26 took 342 s.
-The gain is the machine it frees, not the time. Not yet: 14 tests fail only inside a
-Job's pod (entering a container's namespaces, the update's redirect tests, port-forward
-sessions), so a run there is not yet a gate.
+In that run the cluster freed the local machine for other work. Kith's workspace gate now
+runs `sh ci/remote.sh --tree` on the working tree. Check the merged report for a result from
+each node. A local fallback verifies the code but leaves the remote setup untested.
 
 The VM tests (`sh ci/vm.sh --test NAME`) can go to the same cluster:
 `KITH_REMOTE=ADDR KITH_REMOTE_CREDS=DIR sh ci/remote.sh --vm TEST[,TEST...] [COMMIT]`.
