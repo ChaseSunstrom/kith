@@ -3861,6 +3861,47 @@ mod tests {
     const PEEKS: &str = "apiVersion: kith.dev/v1\nkind: ConfigMap\nmetadata: { name: {{ name }}-peek }\n\
                          spec: { data: { peer: \"{{ (lookup('ConfigMap', release.namespace, 'upstream').data | default({})).addr | default('none') }}\" } }\n";
 
+    /// The template is the only file that mentions lookup. The render job needs its
+    /// snapshot before it reads the file back, while it may still see just a blob name.
+    async fn render_package_file(bytes: usize, enabled: bool) {
+        use kith_store::Command;
+        let (shared, _dir) = crate::blobs::shared_with_blobs("release-file", &[]).await;
+        if enabled {
+            shared.write_at(Command::MarkFields).await.unwrap();
+        }
+        let text = format!("{PEEKS}#{}", "x".repeat(bytes - PEEKS.len() - 1));
+        let resources = vec![package("1.0.0", &[("peek.yaml", &text)])];
+        shared.submit(Command::Apply { resources, at: 1 }).await.unwrap();
+        if !enabled {
+            // Upgrade a store that already holds the text, without pushing it again.
+            shared.write_at(Command::MarkFields).await.unwrap();
+        }
+        let mut job = {
+            let mut state = shared.store.lock().unwrap();
+            apply(&mut state.store, RELEASE);
+            apply(&mut state.store, &UPSTREAM.replace("{addr}", "found"));
+            pending(&state.store, &Renders::new()).pop().unwrap().2
+        };
+        let file = &job.files["templates/peek.yaml"];
+        assert_eq!(crate::blobs::reference(file).is_some(), enabled && bytes >= 64 << 10);
+        crate::blobs::read_files(&shared, &mut job.files).await.unwrap();
+        assert_eq!(job.files["templates/peek.yaml"], text);
+        let output = render(&job).unwrap();
+        assert_eq!(output.resources[0].spec["data"]["peer"], "found");
+        assert!(output.looked.contains("ConfigMap/shop/upstream"));
+    }
+
+    #[tokio::test]
+    async fn releases_render_from_a_package_file_kept_as_a_blob() {
+        render_package_file(64 << 10, true).await;
+    }
+
+    #[tokio::test]
+    async fn releases_still_read_inline_files_below_the_limit_and_before_the_upgrade() {
+        render_package_file((64 << 10) - 1, true).await;
+        render_package_file(64 << 10, false).await;
+    }
+
     /// The NOTES file looks things up too, and a package that does so in NOTES alone is
     /// rendered again when what it looked up changes.
     #[test]
