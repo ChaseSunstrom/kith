@@ -19,21 +19,6 @@
 # touched: the result is files, kith-os.raw, kith-os.qcow2, kith-os-installer.raw and kith-installer.iso.
 set -eu
 
-kernel_version=6.18.63
-kernel_sha256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
-kernel_url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kernel_version.tar.xz
-firmware_date=20261019
-firmware_sha256=a10d1ab5baf2c74ba92e8c7cf313e691696c26bddfa6df00db795e48d70cd4ca
-firmware_url=https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-$firmware_date.tar.xz
-# NVIDIA's open GPU kernel modules, for the `all` image only: the source (built out of tree
-# against that kernel's tree and signed with its key) and the release's own .run file, which is
-# only read for the GSP firmware the modules load (nvidia/VERSION/gsp_*.bin: linux-firmware
-# has another layout, for nouveau). Both are the files of this version, by their hashes.
-nvidia_version=595.112.07
-nvidia_sha256=6bf8f19b9d7fa6ca0029100fe09f8a72d413df67e08ad4428b1b358ec10d28c0
-nvidia_url=https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/$nvidia_version.tar.gz
-nvidia_run_sha256=1a38ecd538a2da6232a7330184063af59e9fc946c908cca555bd07909848b9f0
-nvidia_run_url=https://download.nvidia.com/XFree86/Linux-x86_64/$nvidia_version/NVIDIA-Linux-x86_64-$nvidia_version.run
 ca_date=2026-11-05
 ca_sha256=427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285
 ca_url=https://curl.se/ca/cacert-$ca_date.pem
@@ -42,7 +27,6 @@ ca_url=https://curl.se/ca/cacert-$ca_date.pem
 export SOURCE_DATE_EPOCH=1700000000
 seed=6b697468-0000-4000-8000-00006f730001
 salt=6b697468206f732076657269747920736c743a206e6f74206120736563726574
-limit=$((300 * 1024 * 1024))
 
 usage() {
     cat <<'EOF'
@@ -188,6 +172,10 @@ flock 9
 # Keep the kernel, firmware and CA bundle under the same cache lock.
 # shellcheck source=os/kernel.sh
 . "$root/os/kernel.sh"
+: "${kernel:?}" "${kernel_version:?}" "${mods:?}"
+if [ -n "$mfw" ]; then
+    : "${fwall:?}" "${fwlist:?}"
+fi
 sh "$root/os/fetch.sh" "$ca_url" "$ca_sha256" "$cache/cacert-$ca_date.pem"
 exec 9>&-
 # (KITH_OS_BIN: a folder with kithd and kith to build from, where they are not ci/musl.sh's:
@@ -293,7 +281,7 @@ assemble() { # DIR
         mkdir -p "$mi/lib/firmware"
         cp -a "$mods/lib/modules" "$mi/lib/modules"
         if [ -n "$mfw" ]; then
-            (cd "$fwall" && cpio -pd --quiet "$mi/lib/firmware") <"$fwlist"
+            cpio -D "$fwall" -pd --quiet "$mi/lib/firmware" <"$fwlist"
             find "$mi/lib/firmware" -xtype l -delete
         fi
         find "$mi/lib/firmware" -maxdepth 0 -empty -delete
@@ -318,6 +306,7 @@ assemble() { # DIR
         find "$mi" -delete
     fi
     if [ -n "$rootmods" ]; then
+        : "${nvfw:?}" "${nvidia_version:?}"
         # The modules (signed, with depmod's index and the list of what is built in, so the
         # loader skips those) and the firmware they name, in the root: it is checked block
         # by block, and the 64 MB ESP stays as it is.
@@ -325,7 +314,7 @@ assemble() { # DIR
         mkdir -p "$r/lib/firmware"
         cp -a "$mods/lib/modules" "$r/lib/modules"
         # (Links stay links, as in linux-firmware: a file once, under both its names.)
-        (cd "$fwall" && cpio -pd --quiet "$r/lib/firmware") <"$fwlist"
+        cpio -D "$fwall" -pd --quiet "$r/lib/firmware" <"$fwlist"
         # (A link whose file the list lacks is not kept.)
         find "$r/lib/firmware" -xtype l -delete
         # NVIDIA's GSP firmware, where the modules ask for it: nvidia/VERSION/ (VERSION is the
@@ -360,7 +349,7 @@ assemble() { # DIR
     hash=$(awk '/^Root hash/ { print $3 }' "$w/verity.txt")
     blocks=$(($(stat -c %s "$w/root.squashfs") / 4096))
 
-    make_media
+    make_media "$hash" "$blocks"
 }
 
 assemble "$out"
@@ -370,6 +359,8 @@ sizes="kernel $kernel_version, $(($(stat -c %s "$kernel") / 1024 / 1024)) MB; ro
 [ -z "$mstate" ] || sizes="$sizes; modules image $(stat -c %s "$out/kith-modules.img") bytes and its tree $(stat -c %s "$out/kith-modules.img.verity"), on the state partition"
 echo "build.sh: $out/kith-os.raw: $((size / 1024 / 1024)) MB ($(($(stat -c %s "$out/kith-os.qcow2") / 1024 / 1024)) MB as qcow2); $sizes"
 if [ -n "$check" ]; then
+    limit=$((300 * 1024 * 1024))
+    [ -z "$modules" ] || limit=$((4096 * 1024 * 1024))
     [ "$size" -lt "$limit" ] || die "the image is $size bytes: over $((limit / 1024 / 1024)) MB"
     qemu-img compare -q -f raw -F qcow2 "$out/kith-os.raw" "$out/kith-os.qcow2" || die "the qcow2 image is not the raw one"
 fi

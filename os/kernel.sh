@@ -1,7 +1,23 @@
 # shellcheck shell=sh
 # Sourced by build.sh with the cache locked. Read the spec, prepare the kernel,
 # modules and firmware, and keep the signing key cleanup in the building shell.
-: "${root:?source this file from os/build.sh}" "${cache:?}" "${kernel_version:?}"
+: "${root:?source this file from os/build.sh}" "${cache:?}" "${out:?}"
+
+kernel_version=6.18.63
+kernel_sha256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
+kernel_url=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kernel_version.tar.xz
+firmware_date=20261019
+firmware_sha256=a10d1ab5baf2c74ba92e8c7cf313e691696c26bddfa6df00db795e48d70cd4ca
+firmware_url=https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-$firmware_date.tar.xz
+# NVIDIA's open GPU kernel modules, for the `all` image only: the source (built out of tree
+# against that kernel's tree and signed with its key) and the release's own .run file, which is
+# only read for the GSP firmware the modules load (nvidia/VERSION/gsp_*.bin: linux-firmware
+# has another layout, for nouveau). Both are the files of this version, by their hashes.
+nvidia_version=595.112.07
+nvidia_sha256=6bf8f19b9d7fa6ca0029100fe09f8a72d413df67e08ad4428b1b358ec10d28c0
+nvidia_url=https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/$nvidia_version.tar.gz
+nvidia_run_sha256=1a38ecd538a2da6232a7330184063af59e9fc946c908cca555bd07909848b9f0
+nvidia_run_url=https://download.nvidia.com/XFree86/Linux-x86_64/$nvidia_version/NVIDIA-Linux-x86_64-$nvidia_version.run
 
 # The spec: `features:` and `firmware:`, each a list, `[a, b]` or one `- a` a line. Any
 # other line is refused, so a misspelt key is not a feature left out in silence.
@@ -89,7 +105,6 @@ $(sed -n 's/^# firmware:[ \t]*//p' "$root/os/features/$f.config")"
             command -v "$tool" >/dev/null 2>&1 || lacks "$tool (kmod, openssl: modules are signed and indexed)"
         done
         fwextra=$globs
-        limit=$((4096 * 1024 * 1024))
     elif [ -n "$globs" ]; then
         # shellcheck disable=SC2116,SC2086 # (the echo joins the lines of a list; globbing is off)
         case " $(echo $globs) " in *" all "*) die "--spec: firmware: [all] is for a kernel with modules (os/examples/all.yaml)" ;; esac
@@ -145,7 +160,7 @@ if ! [ -r "$kernel" ]; then
     [ ! -d "$mods" ] || find "$mods" -delete
     [ ! -d "$mods.part" ] || find "$mods.part" -delete
     (
-        cd "$tree"
+        cd "$tree" || exit 1
         export KBUILD_BUILD_TIMESTAMP='Thu Jan  1 00:00:00 UTC 1970' KBUILD_BUILD_USER=kith KBUILD_BUILD_HOST=kith
         if [ -n "$fresh" ]; then
             make -s x86_64_defconfig
@@ -327,7 +342,7 @@ if [ -n "$mfw" ]; then
             { find "$mods/lib/modules" -name '*.ko' -exec modinfo -F firmware {} + ; echo "$fwextra"; } |
                 tr ' ' '\n' | LC_ALL=C sort -u >"$fwlist.named"
             (
-                cd "$fwall"
+                cd "$fwall" || exit 1
                 set +f
                 while read -r name; do
                     case $name in '' | /* | *..*) continue ;; esac

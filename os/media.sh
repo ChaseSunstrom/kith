@@ -1,7 +1,11 @@
 # shellcheck shell=sh
 # The boot files, update, disks and installer for the verified root that
 # assemble just built in $w. Called once for each build under --twice.
-make_media() {
+make_media() { # ROOT_HASH BLOCKS
+    hash=${1:?} blocks=${2:?}
+    : "${w:?}" "${r:?}" "${kernel:?}" "${efi:?}" "${bin:?}" "${root:?}"
+    : "${salt:?}" "${seed:?}" "${version:?}"
+
     # The kernel is told its root's hash on its command line, which is inside the one
     # file the firmware starts: change the root and it is refused, block by block. One
     # such file per slot, since the command line names the slot's partitions.
