@@ -292,6 +292,14 @@ EOF
                         types "$1" "${recovery##* }"
                         hears "$1" 'kithd: init: opened with the recovery key'
                         hears "$1" 'kithd: init: state on /dev/dm-'
+                        # The keeper records that someone has the recovery key after the
+                        # mount. Wait for that write before cutting power to the machine.
+                        tries=0
+                        until says "$work/beta.disk" | grep -qw seen; do
+                            tries=$((tries + 1))
+                            [ "$tries" -lt 150 ] && kill -0 "$vm" 2>/dev/null || fail "$1 did not record recovery key use"
+                            sleep 0.2
+                        done
                         off
                     }
                     trial() { # LOG TRIES: a start of the slot on trial with no node in reach, and no key for it: it waits (kithd restarts it after 300 s: killed before, the boot loader has counted the try), and has TRIES tries left
