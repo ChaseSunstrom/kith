@@ -272,8 +272,9 @@ has said something of kithd's (a line containing "kithd"), 1 if it did not.
   --test vms       instead: boot the vms image, start a Job with a VM unit and check its kernel's
                    serial output in the Job log (needs nested KVM)
   --test devpod    instead: one node of the vms image with the pod packages/kith-dev renders
-                   (its image made of this machine's bash and tmux): its tmux session and its
-                   Volume's files are there after the node starts again; as its Identity it
+                   (its image made of this machine's bash and tmux). Attach a terminal to tmux
+                   through kith exec before and after reboot and read back a saved message.
+                   The pod keeps its Volume's files. As its Identity it
                    changes the one OSRelease the guide's Role names, the owner's UpdatePlan
                    turns to it, and it is refused the plan, another release, a delete and a
                    Node; and a Job it applies boots a VM (nested KVM) whose own kithd runs a

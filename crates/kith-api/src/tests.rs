@@ -3373,9 +3373,16 @@ fn session_recipe_reconnects_through_an_internal_service() {
         assert_eq!(session.metadata.labels.get(key).map(String::as_str), value.as_str());
     }
     let port = &service.spec["ports"][0];
-    let app = &session.spec["template"]["containers"][0]["ports"][0];
+    let template = &session.spec["template"];
+    assert_eq!(
+        template["pod"], true,
+        "the session needs its own network to bind the Service port"
+    );
+    let container = &template["containers"][0];
+    let app = &container["ports"][0];
     assert!(app["name"].is_string());
     assert_eq!(port["targetPort"], app["name"]);
+    assert_eq!(container["readiness"]["tcp"]["port"], app["port"]);
     assert!(service.spec["expose"].is_null());
     let address = format!("{}.default.kith:{}", service.metadata.name, port["port"]);
     assert!(session_section().contains(&address), "missing {address}");

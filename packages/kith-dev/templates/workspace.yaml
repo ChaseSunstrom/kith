@@ -58,6 +58,10 @@ spec:
         # (a restart clears them).
         env:
           - { name: HOME, value: {{ values.mountPath | tojson }} }
+          {%- if values.resume %}
+          # A terminal opened by kith exec uses the container's environment.
+          - { name: TERM, value: xterm }
+          {%- endif %}
           - { name: CARGO_HOME, value: {{ (sc ~ "/cargo") | tojson }} }
           - { name: RUSTUP_HOME, value: {{ (sc ~ "/rustup") | tojson }} }
           - { name: CARGO_TARGET_DIR, value: {{ (sc ~ "/target") | tojson }} }

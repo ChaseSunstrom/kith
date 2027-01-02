@@ -1115,6 +1115,10 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     let says = serde_json::json!({ "name": "KITH_IDENTITY", "value": "/run/kith/identity" });
     assert!(env.contains(&says), "{out}");
     assert!(
+        env.contains(&serde_json::json!({"name": "TERM", "value": "xterm"})),
+        "{out}"
+    );
+    assert!(
         notes.contains("kith exec dev-kith-dev-0 -n default -- tmux attach -t resume"),
         "{notes}"
     );
@@ -1127,6 +1131,7 @@ fn the_kith_dev_package_renders_a_volume_and_a_pod_workload() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("        runAsUser: 1000\n"), "{out}");
     assert!(out.contains("  replicas: 1\n  sync: 6h\n"), "{out}");
+    assert!(!out.contains("name: TERM"), "{out}");
     assert!(!out.contains("encrypted"), "{out}");
     // The default claim follows the node named: node=n1 asks for ci-kvm-n1, not the placeholder.
     assert!(out.contains("    deviceClaims:\n      - ci-kvm-n1\n"), "{out}");

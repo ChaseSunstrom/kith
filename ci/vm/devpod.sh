@@ -52,7 +52,10 @@ EOF
             # The package, as the guide renders it. What it goes on with says which start of the machine it is
             # (the kernel's boot id), on the Volume, and stays.
             # shellcheck disable=SC2016 # (the pod's shell expands it, not this one)
-            goes_on='cat /proc/sys/kernel/random/boot_id >>"$HOME/starts"; exec sleep infinity'
+            goes_on='cat /proc/sys/kernel/random/boot_id >>"$HOME/starts";
+                if [ -f "$HOME/message" ]; then echo "restored-$(cat "$HOME/message")"; fi;
+                echo session-ready;
+                while read -r text; do echo "$text" >"$HOME/message"; echo "accepted-$text"; done'
             "$root/target/debug/kith" package render "$root/packages/kith-dev" --name dev --set node=n1 --set image=kith.test/dev:1 \
                 --set 'deviceClaims=[]' --set 'reserve={cpu: "1", memory: 256Mi, storage: 64Mi}' --set identity=dev-roller \
                 --set "resume='$goes_on'" >"$work/dev.yaml" || fail "the package kith-dev was not rendered"
@@ -63,6 +66,11 @@ EOF
                     && [ "$(wc -l <"$work/starts")" = "$1" ] && [ "$(sort -u "$work/starts" | wc -l)" = "$1" ]
             }
             until_true "the session that resumes" 60 resumed 1
+            attach() {
+                python3 "$root/ci/vm/devpod-terminal.py" "$1" "$remote" --server "127.0.0.1:$((port + 1))" \
+                    --identity "$work/me" exec dev-kith-dev-0 -- tmux attach -t resume || fail "tmux attach on start $1"
+            }
+            attach 1
             in_pod sh -c 'echo kept >/work/checkout' || fail "the pod's user cannot write its Volume"
             echo "vm.sh: the pod of kith-dev is up, with its tmux session" >&2
 
@@ -134,6 +142,8 @@ EOF
             again() { [ "$(starts 1 a)" -gt "$boots" ]; }
             until_true "the node to start again" 120 again
             until_true "the session after the restart" 240 resumed 2
+            attach 2
+            echo "vm.sh: the desktop terminal exchanged messages on both starts and the first message came back" >&2
             [ "$(in_pod cat /work/checkout)" = kept ] || fail "the Volume lost what the pod wrote before the restart"
             until_true "the pod's Identity after the restart" 90 as_dev get osrelease/dev
             ! grep -al 'Kernel panic' "$work"/n?.log || fail "a kernel panicked"

@@ -16,7 +16,8 @@ scratch: /var/tmp
 # What the pod runs. The image's own entrypoint, if this is empty.
 command: [sleep, infinity]
 # What to go on with whenever the pod starts, after its node did too: a shell command, run from
-# mountPath in a tmux session named resume (the image has tmux and a UTF-8 locale). What the command
+# mountPath in a tmux session named resume. The image needs tmux, xterm terminfo and a UTF-8 locale.
+# The package sets TERM=xterm for this session so you can attach with kith exec. What the command
 # says it kept there is what comes back: `claude --continue`, an editor's session file. Not with a
 # command of your own.
 resume: ""

@@ -501,10 +501,12 @@ metadata: { name: session, labels: { app: session } }
 spec:
   replicas: 1            # one: it is a process with one home, not a service to spread
   template:
+    pod: true            # the application can bind port 8443 on its own address
     containers:
       - name: dev
         image: ghcr.io/example/devbox:1
         ports: [{ name: session, port: 8443 }]
+        readiness: { tcp: { port: 8443 } }
         volumeMounts: [{ volume: home, path: /home/dev }]
         env:
           - { name: API_KEY, secret: { name: session-key, key: API_KEY } }
@@ -551,9 +553,16 @@ holds every Secret of the cluster (`docs/adr-workers.md`), so a key in a Secret 
 cluster's control nodes are.
 
 From a desktop with cluster DNS and mesh access, connect to `session.default.kith:8443`
-with the application's client. The [Service](cluster.md#services-across-nodes) follows the
-ready replica. An open connection drops on restart. Reconnect to the same name and have
-the application reopen its saved session. The example creates no public ingress.
+with the application's client. On kith OS the pod has its own network, so the application
+and the [Service](cluster.md#services-across-nodes) can listen on the same port. The Service
+waits for the new replica to accept TCP connections. An open connection drops on restart.
+Reconnect to the same name and have the application reopen its saved session. The example
+creates no public ingress.
+
+For a terminal workspace, see [developing from inside the cluster](development.md#developing-from-inside-the-cluster).
+With a resume command configured, run `kith exec dev-kith-dev-0 -- tmux attach -t resume`
+from your desktop. The development package keeps one copy of the home on its chosen node
+by default. Use a replicated home as above for a session that must move to another node.
 
 For [rolling OS updates](os.md#rolling-a-release-through-the-cluster), set both `drain: true`
 and `waitForIdleSeats: true` on the UpdatePlan. The plan waits for a busy desktop up to

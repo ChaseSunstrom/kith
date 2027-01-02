@@ -274,9 +274,11 @@ no credentials. If you need them, put them in a Secret and add it to the pod.
 
 - **After its node restarts** the pod starts again with the Volume's files, and nothing that ran in
   it. Name what goes on from there: `--set 'resume="claude --continue"'` runs that command from
-  `mountPath` in a tmux session (`resume`; the image has tmux and a UTF-8 locale, as `C.UTF-8`) each time the pod starts, and
-  `kith exec dev-kith-dev-0 -- tmux attach -t resume` is that session. What the command
-  itself kept on the Volume is what comes back.
+  `mountPath` in a tmux session called `resume` each time the pod starts. Include tmux, the
+  `xterm` terminfo entry and a UTF-8 locale such as `C.UTF-8` in your image. The package sets
+  `TERM=xterm` when you configure a resume command. From a desktop terminal, run
+  `kith exec dev-kith-dev-0 -- tmux attach -t resume`. Press Ctrl-B, then `d` to detach.
+  After a restart, attach again. The command can recover what it saved on the Volume.
 - **To update the cluster from it** give the pod an Identity of its own (`--set identity=dev-roller`)
   that may write one OSRelease and nothing else. You keep the UpdatePlan that names it: a changed
   OSRelease is what makes that plan roll again ([the
@@ -318,6 +320,13 @@ line, where a pipe into `kith apply` would not.
 kith package render packages/kith-dev --name dev --set node=alpha --set image=registry.example/me/dev:1 \
     --set user=1000 --set 'deviceClaims=[ci-kvm-alpha]' > dev.yaml && kith apply -f dev.yaml
 ```
+
+For a [workspace that can move](workloads.md#a-workload-that-outlives-its-node), replace
+`--set 'deviceClaims=[ci-kvm-alpha]'` with `--set 'deviceClaims=[]' --set replicas=2 --set sync=10s`.
+The KVM claim ties the pod to one node. Run builds that need that device as separate Jobs.
+Each sync copies the whole home. Both copies are plain on disk, so keep credentials in
+Secrets and check where your tools save their login data. After a crash you can lose work
+since the last successful sync. A planned drain asks for a final sync before the move.
 
 The release name and `-kith-dev` (the full name, `dev-kith-dev` here) is at most 58 characters.
 `--set` reads a value as YAML, so a node whose name is a number (`2`) is a number to it and the
