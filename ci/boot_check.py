@@ -11,7 +11,10 @@ import subprocess
 import sys
 
 
-COMMON = {"ci/boot_check.py", "ci/vm.sh", "os/build.sh", "os/kernel.config", "crates/kithd/src/init.rs"}
+COMMON = {
+    "ci/boot_check.py", "ci/vm.sh", "crates/kithd/src/init.rs",
+    "os/build.sh", "os/fetch.sh", "os/kernel.sh", "os/kernel.config", "os/media.sh",
+}
 INPUTS = {
     "image": COMMON | {"ci/vm/tests.sh"},
     "tpm": COMMON | {"ci/vm/netboot.sh", "ci/vm/machines.sh"} | {

@@ -66,6 +66,17 @@ class BootCheck(unittest.TestCase):
         script.unlink()
         self.assertEqual(self.check(), ["image"])
 
+    def test_os_build_inputs_run_both_guests(self):
+        # Keep the check on this worktree even if it overlooks an untracked input.
+        (self.root / "note").touch()
+        self.git("add", "note")
+        (self.root / "os").mkdir()
+        for name in ("build.sh", "kernel.sh", "media.sh", "fetch.sh"):
+            path = self.root / "os" / name
+            path.touch()
+            self.assertCountEqual(self.check(), ["image", "tpm"], name)
+            path.unlink()
+
     def test_shared_input_once_each_and_unrelated_edit(self):
         (self.root / "note").touch()
         self.git("add", "note")
