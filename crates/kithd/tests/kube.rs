@@ -2,8 +2,9 @@
 //! started, and no image is pulled (the node has an empty one under each name these
 //! manifests use, so little here runs: the one test that runs a replica (`kubectl exec` and
 //! `cp`) fills its own image from this host's `sh`, and skips where the host takes no container).
-//! Skips where there is no kubectl (`KITH_KUBECTL` names one, or the one on `PATH`); the
-//! tests of Helm skip where `KITH_HELM` names none (`helm3:helm4`, each is used).
+//! Tests that need kubectl use `KITH_KUBECTL` or the client on `PATH`. If it cannot run,
+//! they fail when `KITH_REQUIRE_KUBECTL=1` (as in CI) and skip otherwise.
+//! Helm tests skip where `KITH_HELM` names none (`helm3:helm4`, each is used).
 //! `sh ci/kube.sh` fetches all three and runs this:
 //!
 //! ```sh
