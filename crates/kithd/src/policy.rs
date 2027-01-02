@@ -226,7 +226,8 @@ pub struct Policy {
     off: BTreeSet<&'static str>,
     /// The classes of Device a DeviceClaim may hand a unit here; `None` is all of them.
     devices: Option<BTreeSet<&'static str>>,
-    /// The ports below 1024 a pod may publish here (`low-ports=25+53`): none by default.
+    /// The ports below 1024 a pod may publish here (`low-ports=25+123`), excluding kithd's own.
+    /// None by default.
     low_ports: BTreeSet<u16>,
     /// kithd is two processes (`--split`), and `vms` is off for that ([`Policy::apart`]).
     apart: bool,
@@ -475,7 +476,7 @@ pub fn needs(template: &Template, pci: bool, node_workload: bool) -> Vec<&'stati
 /// `--node-policy`: words with commas between, read left to right. `hardened` turns every
 /// key off and leaves a GPU the only Device handed out; `no-KEY` turns one off and `KEY`
 /// turns it on again; `devices=gpu+input` names the classes of Device a claim may hand out
-/// (`devices=all`, or `devices=` for none); `low-ports=25+53` names the ports below 1024 a pod
+/// (`devices=all`, or `devices=` for none); `low-ports=25+123` names the ports below 1024 a pod
 /// may publish (none by default, and none under `hardened`); `own-state` lets a workload be given kithd's
 /// own state, and `own-state=tools` a directory of the owner's in it (neither by default, nor under
 /// `hardened`). An unknown word is an error: a

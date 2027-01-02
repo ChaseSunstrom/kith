@@ -2119,6 +2119,27 @@ mod tests {
         assert!(own_listed.is_empty() && refused[0].contains("DNS"), "{refused:?}");
     }
 
+    /// Moving the LAN DNS listener leaves the pods' resolver on 53. Publishing either
+    /// protocol on the wildcard address would take that port from the resolver.
+    #[test]
+    fn a_port_below_1024_is_published_unless_kithd_has_it() {
+        use clap::Parser;
+        let args =
+            crate::Args::try_parse_from(["kithd", "--dns=0.0.0.0:5353", "--node-policy=low-ports=25+53"]).unwrap();
+        let policy = crate::policy::read(args.node_policy.as_deref(), false).unwrap();
+        for udp in [false, true] {
+            let pod = vec![("a".to_string(), 2, "n".to_string(), "Workload/n/web".to_string())];
+            let mut wanted = BTreeMap::from([((udp, 25), pod.clone()), ((udp, 53), pod)]);
+            // With only a listener on 5353 both listed ports would be available.
+            assert!(refuse_own(&mut wanted, &[(5353, "DNS")], policy.low_ports()).is_empty());
+            assert_eq!(wanted.len(), 2);
+            let refused = refuse_own(&mut wanted, &crate::own_ports(&args), policy.low_ports());
+            assert_eq!(wanted.into_keys().collect::<Vec<_>>(), [(udp, 25)]);
+            assert_eq!(refused.len(), 1);
+            assert!(refused[0].contains("the pods' DNS"), "{refused:?}");
+        }
+    }
+
     /// A replica rolled to a second generation answers through its live pod, `<id>b` here: the
     /// port is relayed to that pod's id and number, never to the canonical id, which this node
     /// has no pod for once the old one goes (a relay that enters it is refused, and drops all).

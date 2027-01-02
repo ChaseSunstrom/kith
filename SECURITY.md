@@ -293,10 +293,11 @@ Only the newest version is fixed. There are no security releases of older ones.
   away by hand on a running node is not seen. A published port (`publish: true`) is kithd listening on the node's IPv4
   addresses and passing what comes to the pod's own address (the app sees that address,
   not the client's; one listening on 127.0.0.1 alone is not reached): no rule of the
-  kernel's lets anything else in. No port below 1024 is published unless the node's policy lists
-  it (`--node-policy low-ports=`), nor kithd's own
-  (5000, 7443 and 51820 are refused at apply; the ports the node was started with, its
-  DNS and ingress among them, by the node, which says so in its log). The Workload's
+  kernel's lets anything else in. Anyone who can write a Workload can ask to publish a port.
+  For ports below 1024 the node's operator must also list the port in `--node-policy low-ports=`.
+  The API refuses 5000, 7443 and 51820 at apply. The node refuses and logs requests for ports
+  it serves, including DNS and ingress. The pods' resolver reserves TCP and UDP port 53
+  even with `--dns` set to a different port. The Workload's
   NetworkPolicy ingress rules hold each connection and each new UDP sender, as they hold a
   Service's caller (a LAN client by its IPv4 address; a sender the rules refuse gets no answer,
   and a live one they no longer admit is cut off when the policies change). A connection ends

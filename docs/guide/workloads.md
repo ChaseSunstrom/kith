@@ -455,9 +455,13 @@ spec:
   the pod; replies go back the same way, not through the tunnel. `publish` works for any pod. The
   app must listen on `0.0.0.0`, not 127.0.0.1 alone, and sees each client as the pod's own address.
   - A port belongs to the first pod of a namespace that has it; another of the same namespace
-    waits, one of another namespace is refused. At most 8 ports a pod and 64 a node, none below
-    1024 unless the node's policy lists it (`--node-policy low-ports=25+123`), nor one kithd serves on
-    (5000, 7443, 51820 and 53, the node's DNS: a pod asking for 53 is refused by the node, not at apply).
+    waits, one of another namespace is refused. At most 8 ports a pod and 64 a node.
+  - To publish a port below 1024, list it on the node first (`--node-policy low-ports=25+123`).
+    On systems that restrict low ports, kithd needs permission to bind them. If the bind fails,
+    kithd logs the error and retries every two seconds.
+  - Ports 5000, 7443 and 51820 are refused at apply. The node refuses any port kithd serves.
+    The pods' resolver always uses TCP and UDP port 53 on the gateway. Changing `--dns` only
+    moves the LAN listener, so listing 53 cannot make it available to a pod.
   - A NetworkPolicy's ingress rules apply to a published port: a LAN client, which is IPv4, is
     matched by an IPv4 `cidr`, and a connection the rules refuse is closed at once.
   - A connection ends after 10 seconds with nothing sent, or 10 minutes once something has been.
