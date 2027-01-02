@@ -538,7 +538,45 @@ struct Left {
     handle: Handle,
 }
 
-pub async fn run(
+pub fn run(
+    shared: std::sync::Arc<Shared>,
+    runtime: Result<Engine, String>,
+    log_cap: u64,
+    reserve: Option<u64>,
+    image_grace: Duration,
+    stopping: watch::Receiver<bool>,
+) -> impl std::future::Future<Output = ()> {
+    drive(crate::split::serving(), move || {
+        units(shared, runtime, log_cap, reserve, image_grace, stopping)
+    })
+}
+
+/// In split mode even a device change or a storage limit can wait on the root socket.
+/// Poll the controller in order on its own thread. The daemon keeps driving I/O and
+/// timers, and the blocking pool stays available for the starts the controller awaits.
+async fn drive<F: std::future::Future<Output = ()>>(split: bool, work: impl FnOnce() -> F + Send + 'static) {
+    if !split {
+        return work().await;
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new().name("units".into()).spawn(move || {
+        runtime.block_on(work());
+        let _ = finished.send(());
+    });
+    match worker {
+        Ok(thread) => {
+            // Wait for the controller to stop its units before the daemon shuts down.
+            let _ = done.await;
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+        Err(e) => eprintln!("kithd: workloads will not run: cannot start the unit controller: {e}"),
+    }
+}
+
+async fn units(
     shared: std::sync::Arc<Shared>,
     runtime: Result<Engine, String>,
     log_cap: u64,
@@ -7260,6 +7298,50 @@ spec: { replicas: 1, template: { containers: [{ name: run, image: img }] } }
         let left = wait_for_storage(jobs, Duration::from_millis(50)).await;
         assert_eq!(left, ["the removal of pod b"]);
         assert!(wait_for_storage(Vec::new(), Duration::from_millis(50)).await.is_empty());
+    }
+
+    #[test]
+    fn split_controller_socket_wait_leaves_the_event_loop_and_blocking_pool_free() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut unit, mut peer) = UnixStream::pair().unwrap();
+            unit.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (waiting, ready) = tokio::sync::oneshot::channel();
+            let (stopped, mut done) = tokio::sync::oneshot::channel();
+            let controller = drive(true, move || async move {
+                waiting.send(()).unwrap();
+                let mut reply = [0];
+                unit.read_exact(&mut reply).expect("the event loop must still answer");
+                assert_eq!(reply, [1]);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                stopped.send(()).unwrap();
+            });
+            let server = async move {
+                ready.await.unwrap();
+                tokio::task::spawn_blocking(move || peer.write_all(&[1]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+            tokio::join!(controller, server);
+            done.try_recv().expect("the controller must finish before shutdown");
+        });
+    }
+
+    #[tokio::test]
+    async fn unsplit_controller_stays_on_the_runtime_thread() {
+        let here = std::thread::current().id();
+        drive(false, move || async move {
+            assert_eq!(std::thread::current().id(), here);
+        })
+        .await;
     }
 
     #[tokio::test]
