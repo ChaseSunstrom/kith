@@ -2342,23 +2342,38 @@ fn share_prints_a_link_and_leaves_the_service_as_it_is() {
         "apiVersion: kith.dev/v1\nkind: Service\nmetadata: { name: web }\nspec: { selector: { app: web }, ports: [{ port: 80 }] }\n",
     );
     assert_eq!(sb.kith(&["apply", "-f", "web.yaml"]).0, 0);
-    let share = ["share", "web", "--host", "*.share.example.org", "--for", "2h"];
-    let (code, link, err) = sb.kith(&share);
-    assert_eq!(code, 0, "{err}");
-    let (host, key) = link
-        .trim()
-        .strip_prefix("https://")
-        .unwrap()
-        .split_once("/?kith-share=")
-        .unwrap();
-    assert!(host.ends_with(".share.example.org") && !host.starts_with('*'), "{link}");
-    assert!(key.len() == 32 && !err.contains(key), "{link}{err}");
-    let (_, all, _) = sb.kith(&["get", "service", "-o", "yaml"]);
-    assert!(all.contains(&format!("host: {host}")) && !all.contains(key), "{all}");
+    let share = |domain: &str| {
+        let (code, link, err) = sb.kith(&["share", "web", "--host", domain, "--for", "2h"]);
+        assert_eq!(code, 0, "{err}");
+        let (host, key) = link
+            .trim()
+            .strip_prefix("https://")
+            .unwrap()
+            .split_once("/?kith-share=")
+            .unwrap();
+        if let Some(suffix) = domain.strip_prefix('*') {
+            assert!(host.ends_with(suffix) && !host.starts_with('*'), "{host}");
+        } else {
+            assert_eq!(host, domain);
+        }
+        assert!(key.len() == 32 && !err.contains(key));
+        let (code, all, err) = sb.kith(&["get", "service", "-o", "yaml"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(!all.contains(key));
+        let mut services = kith_api::Resource::from_source(&all)
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap);
+        assert!(services.any(|s| s.spec["expose"]["host"] == host), "missing {host}");
+        link
+    };
+    let link = share("*.share.example.org");
     let (_, web, _) = sb.kith(&["get", "service/web", "-o", "yaml"]);
     assert!(!web.contains("expose"), "{web}");
     // Another is another link, and what is asked wrongly makes nothing.
-    assert_ne!(sb.kith(&share).1, link);
+    assert!(share("*.share.example.org") != link);
+    // A generated label can begin with 0b, which makes the YAML writer quote the host.
+    share("0b1234abcd.fixed.example.org");
     for (args, why) in [
         (["share", "none", "--host", "x.example.org", "--for", "2h"], "not found"),
         (
@@ -2374,7 +2389,7 @@ fn share_prints_a_link_and_leaves_the_service_as_it_is() {
         assert!(code != 0 && err.contains(why), "{why}: {err}");
     }
     let (_, out, _) = sb.kith(&["get", "service"]);
-    assert_eq!(out.matches("web-share-").count(), 2, "{out}");
+    assert_eq!(out.matches("web-share-").count(), 3, "{out}");
 }
 
 /// Against a store file: a launch in front has no logs to follow, `-d` works and numbers its
