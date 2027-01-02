@@ -520,25 +520,22 @@ fn beside_copy(dir: &Path, aside: Option<u64>) -> std::io::Result<PathBuf> {
 /// The copy a swap that died between its renames left beside `target`, removed once `target` is
 /// there with data in it. With no `target`, or an empty one that may have just been made, the
 /// copy beside it may be the only one, and stays.
-fn clear_leftover(target: &Path) -> std::io::Result<()> {
-    let filled = match std::fs::read_dir(target) {
-        Ok(mut entries) => entries.next().is_some(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+fn clear_leftover(target: &Destination) -> std::io::Result<()> {
+    match target.empty() {
+        Ok(false) => {}
+        Ok(true) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
-    };
-    if !filled {
-        return Ok(());
     }
-    let old = beside_copy(target, None)?;
+    let old = beside_copy(&target.path, None)?;
     match crate::controller::storage::remove_tree(&old, &|| false) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
 }
 
-/// What a sync does before it asks for anything: the copy a swap left beside the Volume that
-/// `open` names is removed.
-fn leftover_before_sync(open: impl FnOnce() -> Result<std::path::PathBuf, String>) -> Result<(), String> {
+/// Keep the parent descriptor alive until cleanup through its path is complete.
+fn leftover_before_sync(open: impl FnOnce() -> Result<Destination, String>) -> Result<(), String> {
     let target = open()?;
     clear_leftover(&target).map_err(|e| e.to_string())
 }
@@ -830,7 +827,7 @@ async fn sync(
     let leftover = tokio::task::spawn_blocking(move || {
         leftover_before_sync(|| {
             let into = crate::root_part::open(&state_path, &volume)?;
-            Ok(Destination::for_volume(&into)?.path)
+            Destination::for_volume(&into)
         })
     })
     .await
@@ -1475,8 +1472,15 @@ mod tests {
             matches!(&second[..], [(how, 200, size)] if how == "POST" && *size < 9 << 20),
             "{second:?}"
         );
+        // After a crash the old copy may still be beside the new one. Even a
+        // no-change reply must leave it cleaned up, without another swap.
+        let copy = crate::root_part::volume(&state(&replica), &to).unwrap();
+        let old = beside_copy(copy.real(), None).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("file"), "replaced").unwrap();
         let same = synced().await;
         assert!(matches!(&same[..], [(how, 304, _)] if how == "POST"), "{same:?}");
+        assert!(!old.try_exists().unwrap(), "stale copy left after an unchanged sync");
         for refused in [StatusCode::METHOD_NOT_ALLOWED, StatusCode::INTERNAL_SERVER_ERROR] {
             *instead.lock().unwrap() = Some(refused);
             change(refused.as_str());
@@ -2196,15 +2200,21 @@ mod tests {
         };
         fill(&old, "replaced");
         fill(&own, "own");
+        let target = Destination::open(&dir).unwrap();
+        // A link in place of the Volume is no evidence that a good copy is present.
+        std::os::unix::fs::symlink(&own, &dir).unwrap();
+        assert!(clear_leftover(&target).is_err(), "followed a replacement link");
+        assert!(old.exists());
+        std::fs::remove_file(&dir).unwrap();
         // No Volume, or one just made empty: the copy beside it may be the only one, and stays.
-        clear_leftover(&dir).unwrap();
+        clear_leftover(&target).unwrap();
         assert!(old.exists(), "the only copy was removed");
         std::fs::create_dir_all(&dir).unwrap();
-        clear_leftover(&dir).unwrap();
+        clear_leftover(&target).unwrap();
         assert!(old.exists(), "the only copy was removed beside an empty Volume");
         // The Volume is there: what the swap replaced goes; what was this node's own stays.
         fill(&dir, "volume");
-        clear_leftover(&dir).unwrap();
+        clear_leftover(&target).unwrap();
         assert!(!old.exists(), "the replaced copy is left behind");
         assert!(own.exists());
         assert_eq!(std::fs::read_to_string(dir.join("file")).unwrap(), "volume");
@@ -2219,7 +2229,7 @@ mod tests {
             std::fs::write(at.join("file"), text).unwrap();
         }
         // (The call sync makes: the Volume's directory as `root_part` names it.)
-        leftover_before_sync(|| Ok(dir.clone())).unwrap();
+        leftover_before_sync(|| Destination::open(&dir).map_err(|e| e.to_string())).unwrap();
         assert!(
             !old.exists(),
             "the copy a swap left is still there at the start of a sync"

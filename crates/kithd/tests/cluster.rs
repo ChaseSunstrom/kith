@@ -2567,6 +2567,17 @@ fn a_volumes_replica_has_its_files_and_takes_over_when_its_node_is_lost() {
     wait_for("the replica to have what the file became", || has(replica, "second"));
     assert!(!data(other).exists(), "a node that is no replica has no copy");
 
+    // A restart can leave the previous copy beside the current one. The next
+    // periodic sync must clean it up even when the primary has no new files.
+    let old = data(replica).with_file_name(".d.old");
+    wait_for("the second swap to finish", || matches!(old.try_exists(), Ok(false)));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("file"), "first").unwrap();
+    wait_for("an unchanged sync to remove the old copy", || {
+        matches!(old.try_exists(), Ok(false))
+    });
+    assert!(has(replica, "second"));
+
     // The volume's node is lost: the replica has the volume now, and the third node the copy.
     alpha.stop();
     wait_for("the replica to take over", || {
